@@ -94,7 +94,7 @@ static void run_single_trial(const tmt_config *cfg,
 
 #ifdef _WIN32
 typedef struct {
-  const tmt_config *cfg;
+  const tmt_config *config;
   const tmt_mutant *mutants;
   const uint32_t *mutant_file_idx;
   const loaded_file *loaded;
@@ -142,7 +142,7 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
       tr.mutant = p->mutants[idx];
     } else {
       uint32_t fi = p->mutant_file_idx[idx];
-      run_single_trial(p->cfg, &p->mutants[idx], p->loaded[fi].bytes, p->loaded[fi].len,
+      run_single_trial(p->config, &p->mutants[idx], p->loaded[fi].bytes, p->loaded[fi].len,
                        p->baseline_cache, wdir, p->trace_entries, p->trace_count, &tr);
     }
 
@@ -150,15 +150,15 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
     p->results->items[idx] = tr;
     if (tr.infra_error) {
       p->any_infra_error = true;
-    } else if (!prev && p->cfg->checkpoint_path[0]) {
-      tmt_checkpoint_append(p->cfg->checkpoint_path, p->ctx_hex, &p->results->items[idx]);
+    } else if (!prev && p->config->checkpoint_path[0]) {
+      tmt_checkpoint_append(p->config->checkpoint_path, p->ctx_hex, &p->results->items[idx]);
     }
     if (is_in_baseline(p->baseline_ids, p->baseline_count, p->mutants[idx].finding_id)) {
       p->results->items[idx].suppressed_by_baseline = true;
     }
     p->completed++;
     p->evaluated_count++;
-    if (!p->cfg->quiet) {
+    if (!p->config->quiet) {
       fprintf(stderr, "\r[%zu/%zu] %s", p->completed, p->mutant_count,
               tmt_verdict_name(p->results->items[idx].verdict));
     }
@@ -586,7 +586,7 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     win_pool_ctx pool;
     memset(&pool, 0, sizeof(pool));
-    pool.cfg = &cfg;
+    pool.config = cfg_ptr;
     pool.mutants = mutants;
     pool.mutant_file_idx = mutant_file_idx;
     pool.loaded = loaded;
