@@ -34,8 +34,8 @@ cat > "$SCRATCH/harness.c" <<'EOF'
 #include "tmt_c_probe.h"
 
 static bool is_adult(uint32_t age) {
-  /* Site 0 corresponds to candidate index 0 in ThresholdDemo.fst (U32.gte age 18ul) */
-  return tmt_probe_cmp(0, 4, (int64_t)age, 18);
+  /* Explicitly attributed to fixtures/ThresholdDemo.fst line 10 */
+  return tmt_probe_cmp_loc(0, "fixtures/ThresholdDemo.fst", 10, 4, (int64_t)age, 18);
 }
 
 int main(void) {
@@ -71,7 +71,7 @@ cat > "$SCRATCH/harness_assert.c" <<'EOF'
 #include "tmt_c_probe.h"
 
 static bool is_adult(uint32_t age) {
-  return tmt_probe_cmp(0, 4, (int64_t)age, 18);
+  return tmt_probe_cmp_loc(0, "fixtures/ThresholdDemo.fst", 10, 4, (int64_t)age, 18);
 }
 
 int main(void) {
@@ -97,5 +97,24 @@ gte = [r for r in d["results"] if r["original"] == "gte"][0]
 print("Layer 2 assertion-gap result:", gte)
 assert gte["verdict"] == "assertion_gap", f"expected assertion_gap, got {gte}"
 ' "$SCRATCH/l2_assert.json"
+
+echo "=== Layer 2 Test 4: Security & robustness regressions (--since injection, empty diff, missing fstar) ==="
+if "$BIN" list --since 'HEAD; touch /tmp/tmt-pwned' fixtures/ThresholdDemo.fst 2>/dev/null; then
+  echo "FAIL: --since accepted shell metacharacters" >&2
+  exit 1
+fi
+test ! -f /tmp/tmt-pwned
+
+# Empty diff against HEAD must yield 0 candidates (not all candidates!)
+"$BIN" list --format json --since HEAD fixtures/ThresholdDemo.fst > "$SCRATCH/empty_diff.json"
+python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["count"] == 0, d' "$SCRATCH/empty_diff.json"
+
+# Missing fstar executable with pre-existing cache-dir must fail (exit 1), NOT report proof_killed!
+mkdir -p "$SCRATCH/fake_cache"
+if "$BIN" analyze --quiet --fstar /nonexistent/fstar.exe --cache-dir "$SCRATCH/fake_cache" \
+     --lines fixtures/ThresholdDemo.fst:10-10 fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
+  echo "FAIL: missing fstar.exe returned exit 0" >&2
+  exit 1
+fi
 
 echo "ALL LAYER 2 TESTS PASSED"

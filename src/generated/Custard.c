@@ -445,6 +445,93 @@ TmtPulseExtractor_eq2(
 }
 
 bool
+TmtPulseExtractor_eq5(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop,
+  uint8_t c0,
+  uint8_t c1,
+  uint8_t c2,
+  uint8_t c3,
+  uint8_t c4
+)
+{
+  if (stop - start == 5U)
+  {
+    uint8_t b0 = TmtPulseLexer_peek(source, size, start);
+    uint8_t b1 = TmtPulseLexer_peek(source, size, start + 1U);
+    uint8_t b2 = TmtPulseLexer_peek(source, size, start + 2U);
+    uint8_t b3 = TmtPulseLexer_peek(source, size, start + 3U);
+    uint8_t b4 = TmtPulseLexer_peek(source, size, start + 4U);
+    return b0 == c0 && b1 == c1 && b2 == c2 && b3 == c3 && b4 == c4;
+  }
+  else
+    return false;
+}
+
+bool
+TmtPulseExtractor_is_decl_modifier(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+)
+{
+  uint32_t len = stop - start;
+  if (len == 7U)
+  {
+    uint8_t b0 = TmtPulseLexer_peek(source, size, start);
+    uint8_t b1 = TmtPulseLexer_peek(source, size, start + 1U);
+    uint8_t b2 = TmtPulseLexer_peek(source, size, start + 2U);
+    uint8_t b3 = TmtPulseLexer_peek(source, size, start + 3U);
+    uint8_t b4 = TmtPulseLexer_peek(source, size, start + 4U);
+    uint8_t b5 = TmtPulseLexer_peek(source, size, start + 5U);
+    uint8_t b6 = TmtPulseLexer_peek(source, size, start + 6U);
+    return
+      b0 == 112U && b1 == 114U && b2 == 105U && b3 == 118U && b4 == 97U && b5 == 116U && b6 == 101U;
+  }
+  else if (len == 9U)
+  {
+    uint8_t b0 = TmtPulseLexer_peek(source, size, start);
+    uint8_t b1 = TmtPulseLexer_peek(source, size, start + 1U);
+    uint8_t b2 = TmtPulseLexer_peek(source, size, start + 2U);
+    uint8_t b3 = TmtPulseLexer_peek(source, size, start + 3U);
+    uint8_t b4 = TmtPulseLexer_peek(source, size, start + 4U);
+    uint8_t b5 = TmtPulseLexer_peek(source, size, start + 5U);
+    uint8_t b6 = TmtPulseLexer_peek(source, size, start + 6U);
+    uint8_t b7 = TmtPulseLexer_peek(source, size, start + 7U);
+    uint8_t b8 = TmtPulseLexer_peek(source, size, start + 8U);
+    return
+      b0 == 110U && b1 == 111U && b2 == 101U && b3 == 120U && b4 == 116U && b5 == 114U && b6 == 97U
+      && b7 == 99U
+      && b8 == 116U;
+  }
+  else if (len == 21U)
+  {
+    uint8_t b0 = TmtPulseLexer_peek(source, size, start);
+    uint8_t b1 = TmtPulseLexer_peek(source, size, start + 1U);
+    uint8_t b2 = TmtPulseLexer_peek(source, size, start + 2U);
+    uint8_t b3 = TmtPulseLexer_peek(source, size, start + 3U);
+    uint8_t b4 = TmtPulseLexer_peek(source, size, start + 4U);
+    uint8_t b5 = TmtPulseLexer_peek(source, size, start + 5U);
+    uint8_t b6 = TmtPulseLexer_peek(source, size, start + 6U);
+    uint8_t b17 = TmtPulseLexer_peek(source, size, start + 17U);
+    uint8_t b18 = TmtPulseLexer_peek(source, size, start + 18U);
+    uint8_t b19 = TmtPulseLexer_peek(source, size, start + 19U);
+    uint8_t b20 = TmtPulseLexer_peek(source, size, start + 20U);
+    return
+      b0 == 105U && b1 == 110U && b2 == 108U && b3 == 105U && b4 == 110U && b5 == 101U && b6 == 95U
+      && b17 == 116U
+      && b18 == 105U
+      && b19 == 111U
+      && b20 == 110U;
+  }
+  else
+    return false;
+}
+
+bool
 TmtPulseExtractor_eq4(
   uint8_t *source,
   uint32_t size,
@@ -515,32 +602,6 @@ TmtPulseExtractor_is_non_exec_decl(
   bool
   k_unfold = TmtPulseExtractor_eq6(source, size, start, stop, 117U, 110U, 102U, 111U, 108U, 100U);
   return k_type || k_noeq || k_val || k_mod || k_open || k_assume || k_unfold;
-}
-
-bool
-TmtPulseExtractor_eq5(
-  uint8_t *source,
-  uint32_t size,
-  uint32_t start,
-  uint32_t stop,
-  uint8_t c0,
-  uint8_t c1,
-  uint8_t c2,
-  uint8_t c3,
-  uint8_t c4
-)
-{
-  if (stop - start == 5U)
-  {
-    uint8_t b0 = TmtPulseLexer_peek(source, size, start);
-    uint8_t b1 = TmtPulseLexer_peek(source, size, start + 1U);
-    uint8_t b2 = TmtPulseLexer_peek(source, size, start + 2U);
-    uint8_t b3 = TmtPulseLexer_peek(source, size, start + 3U);
-    uint8_t b4 = TmtPulseLexer_peek(source, size, start + 4U);
-    return b0 == c0 && b1 == c1 && b2 == c2 && b3 == c3 && b4 == c4;
-  }
-  else
-    return false;
 }
 
 bool
@@ -885,6 +946,7 @@ TmtPulseExtractor_extract_fst(
   uint32_t paren_depth = 0U;
   uint32_t brace_depth = 0U;
   bool expect_bind_eq = false;
+  bool at_decl_head = false;
   uint32_t ignore_line = 0U;
   while (true)
   {
@@ -1015,52 +1077,81 @@ TmtPulseExtractor_extract_fst(
       uint32_t stop = TmtPulseLexer_scan_ident_end(source, size, next1);
       bool is_let = TmtPulseExtractor_eq3(source, size, at, stop, 108U, 101U, 116U);
       bool is_fn = TmtPulseExtractor_eq2(source, size, at, stop, 102U, 110U);
+      bool
+      is_ghost_kw = TmtPulseExtractor_eq5(source, size, at, stop, 103U, 104U, 111U, 115U, 116U);
+      bool is_mod = TmtPulseExtractor_is_decl_modifier(source, size, at, stop);
       bool is_non_exec = TmtPulseExtractor_is_non_exec_decl(source, size, at, stop);
       bool is_spec = TmtPulseExtractor_is_spec_keyword(source, size, at, stop);
       bool is_wspec = TmtPulseExtractor_is_while_spec_kw(source, size, at, stop);
-      if (col == 1U && is_let)
+      bool __anf01 = at_decl_head;
+      bool is_top_head = col == 1U || __anf01;
+      if (is_top_head && is_mod)
+      {
+        region = 0U;
+        paren_depth = 0U;
+        brace_depth = 0U;
+        expect_bind_eq = false;
+        at_decl_head = true;
+        cursor = stop;
+      }
+      else if (is_top_head && is_ghost_kw)
+      {
+        region = 1U;
+        paren_depth = 0U;
+        brace_depth = 0U;
+        expect_bind_eq = false;
+        at_decl_head = false;
+        cursor = stop;
+      }
+      else if (is_top_head && is_let)
       {
         region = 2U;
         paren_depth = 0U;
         brace_depth = 0U;
         expect_bind_eq = false;
+        at_decl_head = false;
         cursor = stop;
       }
-      else if (col == 1U && is_fn)
+      else if (is_top_head && is_fn)
       {
         region = 3U;
         paren_depth = 0U;
         brace_depth = 0U;
         expect_bind_eq = false;
+        at_decl_head = false;
         cursor = stop;
       }
-      else if (col == 1U && is_non_exec)
+      else if (is_top_head && is_non_exec)
       {
         region = 1U;
         paren_depth = 0U;
         brace_depth = 0U;
         expect_bind_eq = false;
+        at_decl_head = false;
         cursor = stop;
       }
       else if (reg == 2U && is_spec)
       {
         region = 1U;
+        at_decl_head = false;
         cursor = stop;
       }
       else if (reg == 5U && is_wspec)
       {
         region = 6U;
+        at_decl_head = false;
         cursor = stop;
       }
       else if (in_exec && is_let)
       {
         expect_bind_eq = true;
+        at_decl_head = false;
         cursor = stop;
       }
       else
       {
-        bool __anf01 = TmtPulseExtractor_eq4(source, size, at, stop, 116U, 114U, 117U, 101U);
-        if (in_exec && __anf01)
+        bool __anf02 = TmtPulseExtractor_eq4(source, size, at, stop, 116U, 114U, 117U, 101U);
+        if (in_exec && __anf02)
         {
           TmtPulseTypes_span sp = { .first = at, .last = stop, .line = ln, .col = col };
           TmtPulseExtractor_emit_candidate(output,
@@ -1076,8 +1167,8 @@ TmtPulseExtractor_extract_fst(
         }
         else
         {
-          bool __anf02 = TmtPulseExtractor_eq5(source, size, at, stop, 102U, 97U, 108U, 115U, 101U);
-          if (in_exec && __anf02)
+          bool __anf03 = TmtPulseExtractor_eq5(source, size, at, stop, 102U, 97U, 108U, 115U, 101U);
+          if (in_exec && __anf03)
           {
             TmtPulseTypes_span sp = { .first = at, .last = stop, .line = ln, .col = col };
             TmtPulseExtractor_emit_candidate(output,
@@ -1094,12 +1185,12 @@ TmtPulseExtractor_extract_fst(
           else
           {
             bool __anf1 = TmtPulseExtractor_is_mach_int_mod(source, size, at, stop);
-            uint8_t __anf03 = TmtPulseLexer_peek(source, size, stop);
-            if (in_exec && __anf1 && stop < size && __anf03 == 46U)
+            uint8_t __anf04 = TmtPulseLexer_peek(source, size, stop);
+            if (in_exec && __anf1 && stop < size && __anf04 == 46U)
             {
               uint32_t member_start = stop + 1U;
-              uint8_t __anf04 = TmtPulseLexer_peek(source, size, member_start);
-              if (member_start < size && TmtPulseTypes_is_ident_start(__anf04))
+              uint8_t __anf05 = TmtPulseLexer_peek(source, size, member_start);
+              if (member_start < size && TmtPulseTypes_is_ident_start(__anf05))
               {
                 uint32_t
                 member_stop = TmtPulseLexer_scan_ident_end(source, size, member_start + 1U);

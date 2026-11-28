@@ -11,6 +11,8 @@
 #endif
 
 typedef struct tmt_site_obs_s {
+  const char *fst_file;
+  uint32_t fst_line;
   uint64_t count;
   bool has_below;
   int64_t max_below;
@@ -34,8 +36,10 @@ static void tmt_probe_dump(void) {
   for (uint32_t i = 0; i < TMT_MAX_SITES; i++) {
     const tmt_site_obs *s = &tmt_probe_sites[i];
     if (s->count == 0) continue;
-    fprintf(fp, "%u\t%llu\t%u\t%d\t%lld\t%d\t%d\t%lld\t%d\t%lld\n",
+    fprintf(fp, "%u\t%s\t%u\t%llu\t%u\t%d\t%lld\t%d\t%d\t%lld\t%d\t%lld\n",
       i,
+      s->fst_file ? s->fst_file : "",
+      (unsigned)s->fst_line,
       (unsigned long long)s->count,
       (unsigned)s->op,
       s->has_below ? 1 : 0,
@@ -49,13 +53,18 @@ static void tmt_probe_dump(void) {
   fclose(fp);
 }
 
-static inline void tmt_probe_record(uint32_t site, uint8_t op, int64_t lhs, int64_t rhs) {
+static inline void tmt_probe_record_loc(uint32_t site, const char *fst_file, uint32_t fst_line,
+                                        uint8_t op, int64_t lhs, int64_t rhs) {
   if (site >= TMT_MAX_SITES) return;
   if (!tmt_probe_registered) {
     tmt_probe_registered = true;
     atexit(tmt_probe_dump);
   }
   tmt_site_obs *s = &tmt_probe_sites[site];
+  if (s->count == 0) {
+    s->fst_file = fst_file;
+    s->fst_line = fst_line;
+  }
   s->count++;
   s->op = op;
   if (!s->rhs_init) {
@@ -80,8 +89,9 @@ static inline void tmt_probe_record(uint32_t site, uint8_t op, int64_t lhs, int6
   }
 }
 
-static inline bool tmt_probe_cmp(uint32_t site, uint8_t op, int64_t lhs, int64_t rhs) {
-  tmt_probe_record(site, op, lhs, rhs);
+static inline bool tmt_probe_cmp_loc(uint32_t site, const char *fst_file, uint32_t fst_line,
+                                     uint8_t op, int64_t lhs, int64_t rhs) {
+  tmt_probe_record_loc(site, fst_file, fst_line, op, lhs, rhs);
   switch (op) {
     case 1: return lhs < rhs;
     case 2: return lhs <= rhs;

@@ -67,11 +67,14 @@ bool tmt_baseline_save(const char *path, const tmt_result_list *results) {
   return fclose(fp) == 0;
 }
 
-bool tmt_checkpoint_load(const char *path, tmt_result_list *done) {
+bool tmt_checkpoint_load(const char *path, const char *expected_ctx, tmt_result_list *done) {
   FILE *fp = fopen(path, "r");
   if (!fp) return false;
   char line[1024];
+  char ctx_pat[96];
+  snprintf(ctx_pat, sizeof(ctx_pat), "\"ctx\":\"%s\"", expected_ctx ? expected_ctx : "");
   while (fgets(line, sizeof(line), fp)) {
+    if (expected_ctx && expected_ctx[0] && strstr(line, ctx_pat) == NULL) continue;
     const char *id_key = strstr(line, "\"id\":\"");
     const char *v_key = strstr(line, "\"verdictCode\":");
     if (!id_key || !v_key) continue;
@@ -98,10 +101,12 @@ bool tmt_checkpoint_load(const char *path, tmt_result_list *done) {
   return true;
 }
 
-bool tmt_checkpoint_append(const char *path, const tmt_trial_result *res) {
+bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res) {
   FILE *fp = fopen(path, "a");
   if (!fp) return false;
-  fprintf(fp, "{\"id\":");
+  fprintf(fp, "{\"ctx\":");
+  json_escape(fp, ctx ? ctx : "");
+  fprintf(fp, ",\"id\":");
   json_escape(fp, res->mutant.finding_id);
   fprintf(fp, ",\"verdictCode\":%u,\"verdict\":", (unsigned)res->verdict);
   json_escape(fp, tmt_verdict_name(res->verdict));

@@ -45,18 +45,28 @@ static void run_single_trial(const tmt_config *cfg,
   }
 
   bool proof_passed = false, timed_out = false;
-  tmt_fstar_check_mutant(cfg, m, src_bytes, src_len, baseline_cache, worker_dir,
-                         &proof_passed, &timed_out, out->detail, sizeof(out->detail));
+  if (!tmt_fstar_check_mutant(cfg, m, src_bytes, src_len, baseline_cache, worker_dir,
+                              &proof_passed, &timed_out, out->detail, sizeof(out->detail))) {
+    out->infra_error = true;
+    out->verdict = 7;
+    out->duration_ms = tmt_now_ms() - t0;
+    return;
+  }
   out->proof_passed = proof_passed;
 
   if (!timed_out && proof_passed && !cfg->proof_only && cfg->test_cmd[0]) {
     bool test_failed = false, test_to = false;
-    if (tmt_c_run_test_cmd_on_mutant(cfg, m, src_bytes, src_len, worker_dir,
-                                     &test_failed, &test_to)) {
-      out->test_ran = true;
-      out->test_failed = test_failed;
-      if (test_to) timed_out = true;
+    if (!tmt_c_run_test_cmd_on_mutant(cfg, m, src_bytes, src_len, worker_dir,
+                                      &test_failed, &test_to)) {
+      out->infra_error = true;
+      snprintf(out->detail, sizeof(out->detail), "failed to prepare isolated Layer 2 workspace");
+      out->verdict = 7;
+      out->duration_ms = tmt_now_ms() - t0;
+      return;
     }
+    out->test_ran = true;
+    out->test_failed = test_failed;
+    if (test_to) timed_out = true;
   }
 
   if (!timed_out && proof_passed && trace_count > 0) {
@@ -251,9 +261,25 @@ int main(int argc, char **argv) {
     tmt_baseline_load(cfg.baseline_in, baseline_ids, &baseline_count, 4096);
   }
 
+  /* Compute checkpoint context fingerprint across all inputs + oracle configuration */
+  uint64_t ch = tmt_fnv1a64_init();
+  for (uint32_t fi = 0; fi < file_count; fi++) {
+    ch = tmt_fnv1a64_update(ch, loaded[fi].path, strlen(loaded[fi].path));
+    ch = tmt_fnv1a64_update(ch, loaded[fi].bytes, loaded[fi].len);
+  }
+  ch = tmt_fnv1a64_update(ch, cfg.fstar_args, strlen(cfg.fstar_args));
+  ch = tmt_fnv1a64_update(ch, cfg.test_cmd, strlen(cfg.test_cmd));
+  ch = tmt_fnv1a64_update(ch, cfg.c_file, strlen(cfg.c_file));
+  ch = tmt_fnv1a64_update(ch, cfg.c_test_cmd, strlen(cfg.c_test_cmd));
+  char cfg_bits[64];
+  int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "%u:%d", cfg.z3rlimit, cfg.proof_only ? 1 : 0);
+  if (cbl > 0) ch = tmt_fnv1a64_update(ch, cfg_bits, (size_t)cbl);
+  char ctx_hex[32];
+  snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
+
   tmt_result_list checkpoint_done = {0};
   if (cfg.checkpoint_path[0] && tmt_file_exists(cfg.checkpoint_path)) {
-    tmt_checkpoint_load(cfg.checkpoint_path, &checkpoint_done);
+    tmt_checkpoint_load(cfg.checkpoint_path, ctx_hex, &checkpoint_done);
   }
 
   tmt_result_list results = {0};
@@ -264,6 +290,8 @@ int main(int argc, char **argv) {
   /* Parallel worker pool (fork + pipe, clean per-worker isolation) */
   uint32_t workers = cfg.concurrency > 0 ? cfg.concurrency : 1;
   if (workers > mutant_count && mutant_count > 0) workers = (uint32_t)mutant_count;
+  bool any_infra_error = false;
+  size_t evaluated_count = 0;
 
   if (!cfg.quiet) {
     fprintf(stderr, "Evaluating %zu mutant(s) with %u worker(s)...\n", mutant_count, workers);
@@ -281,8 +309,13 @@ int main(int argc, char **argv) {
         uint32_t fi = mutant_file_idx[i];
         run_single_trial(&cfg, &mutants[i], loaded[fi].bytes, loaded[fi].len,
                          baseline_cache, wdir, trace_entries, trace_count, &results.items[i]);
-        if (cfg.checkpoint_path[0]) tmt_checkpoint_append(cfg.checkpoint_path, &results.items[i]);
+        if (results.items[i].infra_error) {
+          any_infra_error = true;
+        } else if (cfg.checkpoint_path[0]) {
+          tmt_checkpoint_append(cfg.checkpoint_path, ctx_hex, &results.items[i]);
+        }
       }
+      evaluated_count++;
       if (is_in_baseline(baseline_ids, baseline_count, mutants[i].finding_id)) {
         results.items[i].suppressed_by_baseline = true;
       }
@@ -302,27 +335,38 @@ int main(int argc, char **argv) {
 
     worker_slot *slots = (worker_slot *)calloc(workers, sizeof(worker_slot));
     size_t next_idx = 0, completed = 0;
+    uint32_t active_workers = 0;
 
     while (completed < mutant_count) {
       /* Launch idle workers */
       for (uint32_t w = 0; w < workers && next_idx < mutant_count; w++) {
         if (slots[w].active) continue;
-        size_t idx = next_idx++;
+        size_t idx = next_idx;
         const tmt_trial_result *prev = find_checkpoint_result(&checkpoint_done, mutants[idx].finding_id);
         if (prev) {
+          next_idx++;
           results.items[idx] = *prev;
           results.items[idx].mutant = mutants[idx];
           if (is_in_baseline(baseline_ids, baseline_count, mutants[idx].finding_id)) {
             results.items[idx].suppressed_by_baseline = true;
           }
           completed++;
+          evaluated_count++;
           w--; /* reuse slot immediately */
           continue;
         }
         int pfd[2];
-        if (pipe(pfd) != 0) break;
+        if (pipe(pfd) != 0) {
+          any_infra_error = true;
+          break;
+        }
         snprintf(slots[w].wdir, sizeof(slots[w].wdir), "%s/worker-%u", scratch_dir, w);
         pid_t pid = fork();
+        if (pid < 0) {
+          close(pfd[0]); close(pfd[1]);
+          any_infra_error = true;
+          break;
+        }
         if (pid == 0) {
           close(pfd[0]);
           tmt_trial_result tr;
@@ -334,17 +378,24 @@ int main(int argc, char **argv) {
           close(pfd[1]);
           _exit(0);
         }
+        next_idx++;
         close(pfd[1]);
         slots[w].pid = pid;
         slots[w].pipe_fd = pfd[0];
         slots[w].mutant_idx = idx;
         slots[w].active = true;
+        active_workers++;
       }
+
+      if (active_workers == 0) break;
 
       /* Reap any finished worker */
       int status = 0;
       pid_t done_pid = waitpid(-1, &status, 0);
-      if (done_pid <= 0) break;
+      if (done_pid <= 0) {
+        any_infra_error = true;
+        break;
+      }
       for (uint32_t w = 0; w < workers; w++) {
         if (slots[w].active && slots[w].pid == done_pid) {
           tmt_trial_result tr;
@@ -352,18 +403,25 @@ int main(int argc, char **argv) {
           ssize_t rd = read(slots[w].pipe_fd, &tr, sizeof(tr));
           close(slots[w].pipe_fd);
           slots[w].active = false;
+          active_workers--;
           size_t idx = slots[w].mutant_idx;
           if (rd == (ssize_t)sizeof(tr)) {
             results.items[idx] = tr;
+            if (tr.infra_error) any_infra_error = true;
           } else {
             results.items[idx].mutant = mutants[idx];
-            results.items[idx].verdict = 7; /* timeout/error */
+            results.items[idx].verdict = 7;
+            results.items[idx].infra_error = true;
+            any_infra_error = true;
           }
-          if (cfg.checkpoint_path[0]) tmt_checkpoint_append(cfg.checkpoint_path, &results.items[idx]);
+          if (!results.items[idx].infra_error && cfg.checkpoint_path[0]) {
+            tmt_checkpoint_append(cfg.checkpoint_path, ctx_hex, &results.items[idx]);
+          }
           if (is_in_baseline(baseline_ids, baseline_count, mutants[idx].finding_id)) {
             results.items[idx].suppressed_by_baseline = true;
           }
           completed++;
+          evaluated_count++;
           if (!cfg.quiet) {
             fprintf(stderr, "\r[%zu/%zu] %s", completed, mutant_count,
                     tmt_verdict_name(results.items[idx].verdict));
@@ -383,11 +441,17 @@ int main(int argc, char **argv) {
   tmt_report_emit(&cfg, &results, stdout);
 
   int exit_code = 0;
-  for (size_t i = 0; i < results.count; i++) {
-    if (results.items[i].suppressed_by_baseline) continue;
-    uint8_t v = results.items[i].verdict;
-    if (cfg.fail_on_spec_gaps && v == 2) exit_code = 2;
-    if (cfg.fail_on_gaps && (v == 2 || v == 3 || v == 4 || v == 5)) exit_code = 2;
+  if (any_infra_error || evaluated_count != mutant_count) {
+    fprintf(stderr, "error: %zu/%zu mutant(s) completed with infrastructure errors\n",
+            evaluated_count, mutant_count);
+    exit_code = 1;
+  } else {
+    for (size_t i = 0; i < results.count; i++) {
+      if (results.items[i].suppressed_by_baseline) continue;
+      uint8_t v = results.items[i].verdict;
+      if (cfg.fail_on_spec_gaps && v == 2) exit_code = 2;
+      if (cfg.fail_on_gaps && (v == 2 || v == 3 || v == 4 || v == 5)) exit_code = 2;
+    }
   }
 
   tmt_rm_rf(scratch_dir);

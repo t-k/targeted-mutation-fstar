@@ -103,13 +103,20 @@ double tmt_now_ms(void) {
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
 }
 
-uint64_t tmt_fnv1a64(const char *data, size_t len) {
-  uint64_t h = 14695981039346656037ULL;
+uint64_t tmt_fnv1a64_init(void) {
+  return 14695981039346656037ULL;
+}
+
+uint64_t tmt_fnv1a64_update(uint64_t h, const char *data, size_t len) {
   for (size_t i = 0; i < len; i++) {
     h ^= (uint8_t)data[i];
     h *= 1099511628211ULL;
   }
   return h;
+}
+
+uint64_t tmt_fnv1a64(const char *data, size_t len) {
+  return tmt_fnv1a64_update(tmt_fnv1a64_init(), data, len);
 }
 
 const char *tmt_rule_name(uint32_t rule_id) {
@@ -229,11 +236,23 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
 void tmt_make_finding_id(const char *file, const TmtPulseTypes_candidate *c,
                          const char *orig_text, const char *repl_text,
                          char *out, size_t out_cap) {
-  char buf[512];
-  int n = snprintf(buf, sizeof(buf), "%s:%u:%u:%s:%s->%s",
-                   file, c->edit.line, c->edit.col,
-                   tmt_rule_name(c->rule_id), orig_text, repl_text);
-  uint64_t h = tmt_fnv1a64(buf, n > 0 ? (size_t)n : 0);
+  uint64_t h = tmt_fnv1a64_init();
+  const char sep = ':';
+  char num[64];
+  int nl = snprintf(num, sizeof(num), "%u:%u", c->edit.line, c->edit.col);
+  if (nl < 0) nl = 0;
+  if ((size_t)nl >= sizeof(num)) nl = (int)(sizeof(num) - 1);
+
+  h = tmt_fnv1a64_update(h, file, strlen(file));
+  h = tmt_fnv1a64_update(h, &sep, 1);
+  h = tmt_fnv1a64_update(h, num, (size_t)nl);
+  h = tmt_fnv1a64_update(h, &sep, 1);
+  const char *rname = tmt_rule_name(c->rule_id);
+  h = tmt_fnv1a64_update(h, rname, strlen(rname));
+  h = tmt_fnv1a64_update(h, &sep, 1);
+  h = tmt_fnv1a64_update(h, orig_text, strlen(orig_text));
+  h = tmt_fnv1a64_update(h, "->", 2);
+  h = tmt_fnv1a64_update(h, repl_text, strlen(repl_text));
   snprintf(out, out_cap, "tmt-%016llx", (unsigned long long)h);
 }
 
@@ -287,13 +306,23 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
   double deadline = tmt_now_ms() + (double)timeout_sec * 1000.0;
   int status = 0;
   size_t err_used = 0;
+  char discard[256];
 
   for (;;) {
-    if (err_pipe[0] >= 0 && err_used + 1 < err_cap) {
-      ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
-      if (r > 0) {
-        err_used += (size_t)r;
-        err_buf[err_used] = '\0';
+    if (err_pipe[0] >= 0) {
+      for (;;) {
+        if (err_used + 1 < err_cap) {
+          ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
+          if (r > 0) {
+            err_used += (size_t)r;
+            err_buf[err_used] = '\0';
+            continue;
+          }
+        } else {
+          ssize_t r = read(err_pipe[0], discard, sizeof(discard));
+          if (r > 0) continue;
+        }
+        break;
       }
     }
     pid_t w = waitpid(pid, &status, WNOHANG);
@@ -307,10 +336,9 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
       kill(-pid, SIGTERM);
       struct timespec ts = {0, 50000000}; /* 50ms */
       nanosleep(&ts, NULL);
-      if (waitpid(pid, &status, WNOHANG) == 0) {
-        kill(-pid, SIGKILL);
-        waitpid(pid, &status, 0);
-      }
+      /* Unconditionally SIGKILL entire process group so grandchildren (e.g. z3) cannot survive */
+      kill(-pid, SIGKILL);
+      waitpid(pid, &status, 0);
       break;
     }
     struct timespec ts = {0, 10000000}; /* 10ms */
@@ -318,11 +346,19 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
   }
 
   if (err_pipe[0] >= 0) {
-    while (err_used + 1 < err_cap) {
-      ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
-      if (r <= 0) break;
-      err_used += (size_t)r;
-      err_buf[err_used] = '\0';
+    for (;;) {
+      if (err_used + 1 < err_cap) {
+        ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
+        if (r > 0) {
+          err_used += (size_t)r;
+          err_buf[err_used] = '\0';
+          continue;
+        }
+      } else {
+        ssize_t r = read(err_pipe[0], discard, sizeof(discard));
+        if (r > 0) continue;
+      }
+      break;
     }
     close(err_pipe[0]);
   }
@@ -373,10 +409,8 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
       kill(-pid, SIGTERM);
       struct timespec ts = {0, 50000000};
       nanosleep(&ts, NULL);
-      if (waitpid(pid, &status, WNOHANG) == 0) {
-        kill(-pid, SIGKILL);
-        waitpid(pid, &status, 0);
-      }
+      kill(-pid, SIGKILL);
+      waitpid(pid, &status, 0);
       break;
     }
     struct timespec ts = {0, 10000000};

@@ -1,36 +1,77 @@
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "tmt_internal.h"
 
 #include <dirent.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
+static bool normalize_rel_path(const char *root, const char *file, char *out, size_t cap) {
+  char real_root[PATH_MAX], real_file[PATH_MAX];
+  if (realpath(root, real_root) && realpath(file, real_file)) {
+    size_t rlen = strlen(real_root);
+    if (strncmp(real_file, real_root, rlen) == 0 && real_file[rlen] == '/') {
+      snprintf(out, cap, "%s", real_file + rlen + 1);
+      return true;
+    }
+    return false;
+  }
+  const char *rel = file;
+  if (strncmp(rel, "./", 2) == 0) rel += 2;
+  if (rel[0] == '/') return false;
+  snprintf(out, cap, "%s", rel);
+  return true;
+}
+
 static bool create_isolated_workspace(const char *src_root, const char *dst_root,
                                       const char *rel_mut_file,
-                                      const char *mut_data, size_t mut_len) {
+                                      const char *mut_data, size_t mut_len,
+                                      bool *placed) {
   if (!tmt_mkdir_p(dst_root)) return false;
   DIR *d = opendir(src_root);
   if (!d) return false;
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
     if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-    if (strcmp(ent->d_name, ".git") == 0 || strcmp(ent->d_name, "build") == 0) continue;
+    if (strcmp(ent->d_name, ".git") == 0 || strcmp(ent->d_name, "build") == 0 ||
+        strcmp(ent->d_name, "docs.local") == 0 || strcmp(ent->d_name, "node_modules") == 0) {
+      continue;
+    }
 
     char src_item[TMT_MAX_PATH], dst_item[TMT_MAX_PATH];
     snprintf(src_item, sizeof(src_item), "%s/%s", src_root, ent->d_name);
     snprintf(dst_item, sizeof(dst_item), "%s/%s", dst_root, ent->d_name);
 
+    struct stat st;
+    if (lstat(src_item, &st) != 0) continue;
+
     size_t name_len = strlen(ent->d_name);
-    if (strncmp(rel_mut_file, ent->d_name, name_len) == 0 && rel_mut_file[name_len] == '/') {
-      /* Recurse into the directory containing the mutated file */
-      create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1, mut_data, mut_len);
-    } else if (strcmp(rel_mut_file, ent->d_name) == 0) {
-      tmt_write_file(dst_item, mut_data, mut_len);
-    } else {
-      if (symlink(src_item, dst_item) != 0) {
-        tmt_copy_file(src_item, dst_item);
+    if (rel_mut_file[0] && strncmp(rel_mut_file, ent->d_name, name_len) == 0 &&
+        rel_mut_file[name_len] == '/' && S_ISDIR(st.st_mode)) {
+      if (!create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1,
+                                     mut_data, mut_len, placed)) {
+        closedir(d);
+        return false;
+      }
+    } else if (rel_mut_file[0] && strcmp(rel_mut_file, ent->d_name) == 0) {
+      if (!tmt_write_file(dst_item, mut_data, mut_len)) {
+        closedir(d);
+        return false;
+      }
+      *placed = true;
+    } else if (S_ISDIR(st.st_mode)) {
+      /* Copy subdirectories into isolated workspace so test outputs never touch real checkout */
+      if (!create_isolated_workspace(src_item, dst_item, "", mut_data, mut_len, placed)) {
+        closedir(d);
+        return false;
+      }
+    } else if (S_ISREG(st.st_mode)) {
+      if (!tmt_copy_file(src_item, dst_item)) {
+        closedir(d);
+        return false;
       }
     }
   }
@@ -61,7 +102,6 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   mutated[new_len] = '\0';
 
   if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
-    /* Fast zero-copy path when test_cmd consumes $TMT_MUTANT_FILE */
     char mut_path[TMT_MAX_PATH];
     snprintf(mut_path, sizeof(mut_path), "%s/mutant.fst", worker_dir);
     tmt_mkdir_p(worker_dir);
@@ -75,16 +115,23 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
     return true;
   }
 
-  /* Isolated shallow workspace copy: never touches the real working tree */
+  char rel[TMT_MAX_PATH];
+  if (!normalize_rel_path(cfg->work_root, m->file, rel, sizeof(rel))) {
+    free(mutated);
+    return false;
+  }
+
   char iso_dir[TMT_MAX_PATH];
   snprintf(iso_dir, sizeof(iso_dir), "%s/workspace", worker_dir);
   tmt_rm_rf(iso_dir);
 
-  const char *rel = m->file;
-  if (strncmp(rel, "./", 2) == 0) rel += 2;
-  bool ok = create_isolated_workspace(cfg->work_root, iso_dir, rel, mutated, new_len);
+  bool placed = false;
+  bool ok = create_isolated_workspace(cfg->work_root, iso_dir, rel, mutated, new_len, &placed);
   free(mutated);
-  if (!ok) return false;
+  if (!ok || !placed) {
+    tmt_rm_rf(iso_dir);
+    return false;
+  }
 
   int rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
                                  cfg->timeout_sec * 2, timed_out);
@@ -105,7 +152,7 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
     return 0;
   }
 
-  /* Use verified Pulse C comparison scanner! */
+  /* Run verified Pulse C comparison scanner to validate C file structure */
   const uint32_t cap = 4096;
   TmtPulseTypes_span *spans = (TmtPulseTypes_span *)calloc(cap, sizeof(TmtPulseTypes_span));
   uint8_t *ops = (uint8_t *)calloc(cap, sizeof(uint8_t));
@@ -131,16 +178,19 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
   FILE *fp = fopen(trace_path, "r");
   if (!fp) return 0;
   size_t count = 0;
-  char line[256];
+  char line[1536];
   while (count < max_entries && fgets(line, sizeof(line), fp)) {
-    unsigned site = 0, op = 0;
+    unsigned site = 0, fst_line = 0, op = 0;
     unsigned long long evals = 0;
     int hb = 0, he = 0, ha = 0, rc_flag = 0;
     long long mb = 0, ma = 0, rv = 0;
-    if (sscanf(line, "%u\t%llu\t%u\t%d\t%lld\t%d\t%d\t%lld\t%d\t%lld",
-               &site, &evals, &op, &hb, &mb, &he, &ha, &ma, &rc_flag, &rv) == 10) {
+    char fst_file[TMT_MAX_PATH] = "";
+    if (sscanf(line, "%u\t%1023[^\t]\t%u\t%llu\t%u\t%d\t%lld\t%d\t%d\t%lld\t%d\t%lld",
+               &site, fst_file, &fst_line, &evals, &op, &hb, &mb, &he, &ha, &ma, &rc_flag, &rv) == 12) {
       tmt_trace_entry *e = &entries[count++];
       e->site_index = site;
+      snprintf(e->fst_file, sizeof(e->fst_file), "%s", fst_file);
+      e->fst_line = fst_line;
       e->eval_count = (uint64_t)evals;
       e->op = (uint8_t)op;
       e->has_below = hb != 0;
@@ -156,6 +206,15 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
   return count;
 }
 
+static bool paths_match_file(const char *a, const char *b) {
+  if (!a || !b || !a[0] || !b[0]) return false;
+  if (strcmp(a, b) == 0) return true;
+  size_t la = strlen(a), lb = strlen(b);
+  if (la > lb && a[la - lb - 1] == '/' && strcmp(a + la - lb, b) == 0) return true;
+  if (lb > la && b[lb - la - 1] == '/' && strcmp(b + lb - la, a) == 0) return true;
+  return false;
+}
+
 void tmt_c_enrich_with_trace(tmt_trial_result *res,
                              const tmt_trace_entry *entries, size_t entry_count) {
   if (!res || entry_count == 0) return;
@@ -164,7 +223,10 @@ void tmt_c_enrich_with_trace(tmt_trial_result *res,
 
   for (size_t i = 0; i < entry_count; i++) {
     const tmt_trace_entry *e = &entries[i];
-    if (e->site_index != res->mutant.index_in_file) continue;
+    /* Explicit attribution by BOTH source file AND exact line number! */
+    if (e->fst_line != res->mutant.cand.edit.line) continue;
+    if (!paths_match_file(res->mutant.file, e->fst_file)) continue;
+    if ((rule == 1 || rule == 2) && e->op != (uint8_t)res->mutant.cand.orig_kind) continue;
 
     res->has_trace = true;
     res->reached = (e->eval_count > 0);
@@ -178,7 +240,6 @@ void tmt_c_enrich_with_trace(tmt_trial_result *res,
         .has_above = e->has_above,
         .min_above = e->min_above
       };
-      /* Call F*-verified O(1) interval threshold synthesizer! */
       TmtPulseInterval_threshold_plan plan =
         TmtPulseInterval_synthesize_thresholds((uint32_t)e->op, e->rhs_val, obs);
 

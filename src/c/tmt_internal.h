@@ -72,6 +72,7 @@ typedef struct {
 
   tmt_line_filter line_filters[TMT_MAX_LINE_FILTERS];
   uint32_t line_filter_count;
+  bool has_line_scope;
 
   char targets[TMT_MAX_FILES][TMT_MAX_PATH];
   uint32_t target_count;
@@ -89,6 +90,8 @@ typedef struct {
 
 typedef struct {
   uint32_t site_index;
+  char fst_file[TMT_MAX_PATH];
+  uint32_t fst_line;
   uint64_t eval_count;
   uint8_t op;
   bool has_below;
@@ -111,6 +114,7 @@ typedef struct {
   bool reached;
   bool diverged;
   bool has_witness;
+  bool infra_error;
   int64_t witness_val;
   int64_t synthesized_threshold;
   bool suppressed_by_baseline;
@@ -132,6 +136,8 @@ bool tmt_mkdir_p(const char *path);
 bool tmt_copy_file(const char *src, const char *dst);
 void tmt_rm_rf(const char *path);
 double tmt_now_ms(void);
+uint64_t tmt_fnv1a64_init(void);
+uint64_t tmt_fnv1a64_update(uint64_t h, const char *data, size_t len);
 uint64_t tmt_fnv1a64(const char *data, size_t len);
 const char *tmt_rule_name(uint32_t rule_id);
 const char *tmt_verdict_name(uint8_t verdict);
@@ -189,8 +195,8 @@ void tmt_c_enrich_with_trace(tmt_trial_result *res,
 /* report.c */
 bool tmt_baseline_load(const char *path, char ids[][128], size_t *count, size_t max_ids);
 bool tmt_baseline_save(const char *path, const tmt_result_list *results);
-bool tmt_checkpoint_load(const char *path, tmt_result_list *done);
-bool tmt_checkpoint_append(const char *path, const tmt_trial_result *res);
+bool tmt_checkpoint_load(const char *path, const char *expected_ctx, tmt_result_list *done);
+bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res);
 void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out);
 
 #endif

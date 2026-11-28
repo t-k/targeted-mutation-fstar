@@ -171,6 +171,56 @@ fn is_non_exec_decl (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t
   k_type || k_noeq || k_val || k_mod || k_open || k_assume || k_unfold
 }
 
+// Check if word is a declaration visibility/extraction modifier (`private`, `noextract`, `inline_for_extraction`).
+fn is_decl_modifier (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let len = U32.sub stop start;
+  if (len = 7ul) {
+    // private
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    let b4 = L.peek source size (U32.add start 4ul);
+    let b5 = L.peek source size (U32.add start 5ul);
+    let b6 = L.peek source size (U32.add start 6ul);
+    b0 = 112uy && b1 = 114uy && b2 = 105uy && b3 = 118uy && b4 = 97uy && b5 = 116uy && b6 = 101uy
+  } else if (len = 9ul) {
+    // noextract
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    let b4 = L.peek source size (U32.add start 4ul);
+    let b5 = L.peek source size (U32.add start 5ul);
+    let b6 = L.peek source size (U32.add start 6ul);
+    let b7 = L.peek source size (U32.add start 7ul);
+    let b8 = L.peek source size (U32.add start 8ul);
+    b0 = 110uy && b1 = 111uy && b2 = 101uy && b3 = 120uy && b4 = 116uy &&
+    b5 = 114uy && b6 = 97uy && b7 = 99uy && b8 = 116uy
+  } else if (len = 21ul) {
+    // inline_for_extraction (check prefix `inline_` and suffix `tion`)
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    let b4 = L.peek source size (U32.add start 4ul);
+    let b5 = L.peek source size (U32.add start 5ul);
+    let b6 = L.peek source size (U32.add start 6ul);
+    let b17 = L.peek source size (U32.add start 17ul);
+    let b18 = L.peek source size (U32.add start 18ul);
+    let b19 = L.peek source size (U32.add start 19ul);
+    let b20 = L.peek source size (U32.add start 20ul);
+    b0 = 105uy && b1 = 110uy && b2 = 108uy && b3 = 105uy && b4 = 110uy && b5 = 101uy && b6 = 95uy &&
+    b17 = 116uy && b18 = 105uy && b19 = 111uy && b20 = 110uy
+  } else { false }
+}
+
 // Check if word is `invariant` (9) or `decreases` (9).
 fn is_while_spec_kw (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (size:U32.t{U32.v size == Seq.length bytes})
@@ -280,15 +330,16 @@ fn extract_fst
   let mut paren_depth : U32.t = 0ul;
   let mut brace_depth : U32.t = 0ul;
   let mut expect_bind_eq : bool = false;
+  let mut at_decl_head : bool = false;
   let mut ignore_line : U32.t = 0ul;
 
   while (U32.lt !cursor size)
   invariant exists* (at:U32.t) (ln:U32.t) (ls:U32.t) (cnt:U32.t) (reg:U8.t)
-                    (pd:U32.t) (bd:U32.t) (eb:bool) (igl:U32.t) (cs:Seq.seq T.candidate).
+                    (pd:U32.t) (bd:U32.t) (eb:bool) (dh:bool) (igl:U32.t) (cs:Seq.seq T.candidate).
     pts_to cursor at ** pts_to line ln ** pts_to line_start ls **
     pts_to count_ref cnt ** pts_to region reg **
     pts_to paren_depth pd ** pts_to brace_depth bd **
-    pts_to expect_bind_eq eb ** pts_to ignore_line igl **
+    pts_to expect_bind_eq eb ** pts_to at_decl_head dh ** pts_to ignore_line igl **
     pts_to source #p bytes ** pts_to output cs **
     pure (U32.v at <= U32.v size /\ U32.v ls <= U32.v at /\
           U32.v ln <= U32.v at + 1 /\
@@ -397,39 +448,62 @@ fn extract_fst
       let stop = L.scan_ident_end source size next1;
       let is_let = eq3 source size at stop 108uy 101uy 116uy; // let
       let is_fn = eq2 source size at stop 102uy 110uy;       // fn
+      let is_ghost_kw = eq5 source size at stop 103uy 104uy 111uy 115uy 116uy; // ghost
+      let is_mod = is_decl_modifier source size at stop;
       let is_non_exec = is_non_exec_decl source size at stop;
       let is_spec = is_spec_keyword source size at stop;
       let is_wspec = is_while_spec_kw source size at stop;
+      let is_top_head = (col = 1ul) || !at_decl_head;
 
-      if (col = 1ul && is_let) {
+      if (is_top_head && is_mod) {
+        region := 0uy;
+        paren_depth := 0ul;
+        brace_depth := 0ul;
+        expect_bind_eq := false;
+        at_decl_head := true;
+        cursor := stop;
+      } else if (is_top_head && is_ghost_kw) {
+        region := 1uy; // SPEC_DECL (e.g. `ghost fn`)
+        paren_depth := 0ul;
+        brace_depth := 0ul;
+        expect_bind_eq := false;
+        at_decl_head := false;
+        cursor := stop;
+      } else if (is_top_head && is_let) {
         region := 2uy; // LET_SIG
         paren_depth := 0ul;
         brace_depth := 0ul;
         expect_bind_eq := false;
+        at_decl_head := false;
         cursor := stop;
-      } else if (col = 1ul && is_fn) {
+      } else if (is_top_head && is_fn) {
         region := 3uy; // FN_HEADER
         paren_depth := 0ul;
         brace_depth := 0ul;
         expect_bind_eq := false;
+        at_decl_head := false;
         cursor := stop;
-      } else if (col = 1ul && is_non_exec) {
+      } else if (is_top_head && is_non_exec) {
         region := 1uy; // SPEC_DECL
         paren_depth := 0ul;
         brace_depth := 0ul;
         expect_bind_eq := false;
+        at_decl_head := false;
         cursor := stop;
       } else if (reg = 2uy && is_spec) {
         // `let foo ... : Lemma ...` or `: prop` -> mark as spec decl
         region := 1uy;
+        at_decl_head := false;
         cursor := stop;
       } else if (reg = 5uy && is_wspec) {
         // `invariant` or `decreases` inside Pulse fn
         region := 6uy;
+        at_decl_head := false;
         cursor := stop;
       } else if (in_exec && is_let) {
         // Local `let x = ...` or `let mut x = ...`
         expect_bind_eq := true;
+        at_decl_head := false;
         cursor := stop;
       } else if (in_exec && eq4 source size at stop 116uy 114uy 117uy 101uy) {
         // `true` -> `false`

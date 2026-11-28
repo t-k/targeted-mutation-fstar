@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 void tmt_config_init(tmt_config *cfg) {
@@ -199,6 +200,7 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         return false;
       }
       cfg->line_filter_count++;
+      cfg->has_line_scope = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
       const char *s = argv[++i];
       const char *slash = strchr(s, '/');
@@ -313,7 +315,8 @@ bool tmt_rule_selected(const tmt_config *cfg, uint32_t rule_id) {
 }
 
 bool tmt_line_selected(const tmt_config *cfg, const char *file, uint32_t line) {
-  if (cfg->line_filter_count == 0) return true;
+  if (!cfg->has_line_scope && cfg->line_filter_count == 0) return true;
+  if (cfg->line_filter_count == 0) return false;
   for (uint32_t i = 0; i < cfg->line_filter_count; i++) {
     const tmt_line_filter *lf = &cfg->line_filters[i];
     size_t flen = strlen(file);
@@ -326,14 +329,53 @@ bool tmt_line_selected(const tmt_config *cfg, const char *file, uint32_t line) {
   return false;
 }
 
+static bool valid_git_rev(const char *rev) {
+  if (!rev || !rev[0] || rev[0] == '-') return false;
+  for (const char *p = rev; *p; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c <= 0x20 || c == 0x7f || c == ';' || c == '|' || c == '&' ||
+        c == '$' || c == '`' || c == '(' || c == ')' || c == '<' || c == '>' || c == '\\') {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t err_cap) {
-  char cmd[512];
-  snprintf(cmd, sizeof(cmd), "git diff --unified=0 --no-color %s -- '*.fst'", rev);
-  FILE *fp = popen(cmd, "r");
-  if (!fp) {
-    snprintf(err, err_cap, "failed to run git diff");
+  if (!valid_git_rev(rev)) {
+    snprintf(err, err_cap, "invalid git revision '%s'", rev ? rev : "");
     return false;
   }
+  cfg->has_line_scope = true;
+
+  int pfd[2];
+  if (pipe(pfd) != 0) {
+    snprintf(err, err_cap, "failed to create pipe for git diff");
+    return false;
+  }
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pfd[0]); close(pfd[1]);
+    snprintf(err, err_cap, "failed to fork git diff");
+    return false;
+  }
+  if (pid == 0) {
+    close(pfd[0]);
+    dup2(pfd[1], STDOUT_FILENO);
+    close(pfd[1]);
+    char *const argv[] = {"git", "diff", "--unified=0", "--no-color", (char *)rev, "--", "*.fst", NULL};
+    execvp("git", argv);
+    _exit(127);
+  }
+  close(pfd[1]);
+  FILE *fp = fdopen(pfd[0], "r");
+  if (!fp) {
+    close(pfd[0]);
+    waitpid(pid, NULL, 0);
+    snprintf(err, err_cap, "failed to read git diff output");
+    return false;
+  }
+
   char line[1024];
   char cur_file[TMT_MAX_PATH] = "";
   while (fgets(line, sizeof(line), fp)) {
@@ -362,8 +404,10 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
       }
     }
   }
-  int rc = pclose(fp);
-  if (rc != 0) {
+  fclose(fp);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     snprintf(err, err_cap, "git diff failed for revision '%s'", rev);
     return false;
   }

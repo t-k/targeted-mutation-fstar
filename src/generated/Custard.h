@@ -108,6 +108,27 @@ TmtPulseExtractor_eq2(
 );
 
 bool
+TmtPulseExtractor_eq5(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop,
+  uint8_t c0,
+  uint8_t c1,
+  uint8_t c2,
+  uint8_t c3,
+  uint8_t c4
+);
+
+bool
+TmtPulseExtractor_is_decl_modifier(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+);
+
+bool
 TmtPulseExtractor_eq4(
   uint8_t *source,
   uint32_t size,
@@ -139,19 +160,6 @@ TmtPulseExtractor_is_non_exec_decl(
   uint32_t size,
   uint32_t start,
   uint32_t stop
-);
-
-bool
-TmtPulseExtractor_eq5(
-  uint8_t *source,
-  uint32_t size,
-  uint32_t start,
-  uint32_t stop,
-  uint8_t c0,
-  uint8_t c1,
-  uint8_t c2,
-  uint8_t c3,
-  uint8_t c4
 );
 
 bool

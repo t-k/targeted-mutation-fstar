@@ -200,6 +200,10 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
     return true;
   }
+  if (rc < 0 || rc == 127) {
+    snprintf(detail, detail_cap, "failed to launch F* executable '%s' (rc=%d)", cfg->fstar_exe, rc);
+    return false;
+  }
   if (rc == 0) {
     *proof_passed = true;
     snprintf(detail, detail_cap, "F* proof accepted mutant");

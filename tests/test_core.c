@@ -205,6 +205,40 @@ static void test_pict_interval_verdict(const char *tsv_path) {
   printf("PASS: PICT interval-verdict (%d rows verified)\n", rows);
 }
 
+static void test_decl_modifiers_and_long_finding_id(void) {
+  /* Regression test: `private let` and `inline_for_extraction let` bodies are extracted,
+     while their signatures and `ghost fn` are skipped! */
+  const char *src =
+    "module ModTest\n#lang-pulse\n"
+    "private let helper (x:U32.t{U32.v x <= 10}) : bool =\n"
+    "  U32.lt x 5ul\n"
+    "inline_for_extraction let fast_inc (x:U32.t) : U32.t =\n"
+    "  U32.add x 1ul\n"
+    "ghost fn g (x:U32.t) requires pure True returns r:unit ensures pure True { () }\n";
+  TmtPulseTypes_candidate out[32];
+  memset(out, 0, sizeof(out));
+  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 32, false);
+  bool saw_lt = false, saw_add = false, saw_sig_le = false;
+  for (uint32_t i = 0; i < n; i++) {
+    if (out[i].rule_id == 1 && out[i].orig_kind == 1) saw_lt = true;
+    if (out[i].rule_id == 6 && out[i].orig_kind == 11) saw_add = true;
+    if (out[i].rule_id == 2 && out[i].edit.line == 3) saw_sig_le = true;
+  }
+  assert(saw_lt && saw_add && !saw_sig_le);
+
+  /* Regression test: finding ID over >600-byte path must not read past buffer */
+  char long_path[700];
+  memset(long_path, 'a', sizeof(long_path) - 5);
+  memcpy(long_path + sizeof(long_path) - 5, ".fst", 5);
+  char id1[128], id2[128];
+  tmt_make_finding_id(long_path, &out[0], "lt", "lte", id1, sizeof(id1));
+  long_path[650] = 'b';
+  tmt_make_finding_id(long_path, &out[0], "lt", "lte", id2, sizeof(id2));
+  assert(strncmp(id1, "tmt-", 4) == 0);
+  assert(strcmp(id1, id2) != 0);
+  puts("PASS: decl modifiers (private/inline_for_extraction) & long finding ID");
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -212,6 +246,7 @@ int main(int argc, char **argv) {
   }
   test_flip_involution();
   test_c_probe_scanner();
+  test_decl_modifiers_and_long_finding_id();
   test_pict_lexer(argv[1]);
   test_pict_interval_verdict(argv[2]);
   puts("ALL CORE UNIT TESTS PASSED");
