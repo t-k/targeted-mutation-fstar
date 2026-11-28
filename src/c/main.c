@@ -177,6 +177,13 @@ int main(int argc, char **argv) {
     char mod_name[128];
     tmt_extract_module_name(loaded[fi].bytes, loaded[fi].len, mod_name, sizeof(mod_name));
 
+    /* Build O(L) SIMD line-offset + top-level-fn index ONCE per file (eliminates O(N*L) scan!) */
+    tmt_file_index fidx;
+    if (!tmt_file_index_build(&fidx, loaded[fi].bytes, loaded[fi].len)) {
+      fprintf(stderr, "error: out of memory indexing '%s'\n", files[fi]);
+      return 1;
+    }
+
     for (uint32_t ci = 0; ci < n; ci++) {
       const TmtPulseTypes_candidate *c = &cand_buf[ci];
       if (!tmt_rule_selected(&cfg, c->rule_id)) continue;
@@ -184,7 +191,7 @@ int main(int argc, char **argv) {
           !tmt_line_selected(&cfg, canonical, c->edit.line)) continue;
 
       char fn_name[128];
-      tmt_find_enclosing_fn(loaded[fi].bytes, loaded[fi].len, c->edit.first, fn_name, sizeof(fn_name));
+      tmt_file_index_enclosing_fn(&fidx, c->edit.first, fn_name, sizeof(fn_name));
       if (!tmt_fn_selected(&cfg, fn_name)) continue;
 
       char orig[64], repl[64];
@@ -205,17 +212,16 @@ int main(int argc, char **argv) {
       snprintf(m->canonical_file, sizeof(m->canonical_file), "%s", canonical);
       snprintf(m->module_name, sizeof(m->module_name), "%s", mod_name);
       snprintf(m->enclosing_fn, sizeof(m->enclosing_fn), "%s", fn_name);
-      tmt_extract_source_line(loaded[fi].bytes, loaded[fi].len, c->edit.line,
-                              m->source_line, sizeof(m->source_line));
+      tmt_file_index_source_line(&fidx, c->edit.line, m->source_line, sizeof(m->source_line));
       m->index_in_file = ci;
       m->cand = *c;
       snprintf(m->original_text, sizeof(m->original_text), "%s", orig);
       snprintf(m->replacement_text, sizeof(m->replacement_text), "%s", repl);
-      /* Hash canonical repo-relative path so relative vs absolute invocations share stable IDs! */
       tmt_make_finding_id(canonical, c, orig, repl, m->finding_id, sizeof(m->finding_id));
       mutant_file_idx[mutant_count] = fi;
       mutant_count++;
     }
+    tmt_file_index_free(&fidx);
   }
   free(cand_buf);
 

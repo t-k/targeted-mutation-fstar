@@ -328,6 +328,45 @@ static bool copy_checked_except(const char *src_cache, const char *dst_cache, co
   return true;
 }
 
+static int invoke_fstar_trial(const tmt_config *cfg,
+                              const char *mut_path,
+                              const char *wcache_dir,
+                              char inc_dirs[][TMT_MAX_PATH], uint32_t inc_count,
+                              char **extra_argv, int extra_argc,
+                              const char *admit_target,
+                              bool *timed_out,
+                              char *err_buf, size_t err_cap) {
+  char rlimit_buf[32];
+  snprintf(rlimit_buf, sizeof(rlimit_buf), "%u", cfg->z3rlimit);
+
+  char *argv[128];
+  int argc = 0;
+  argv[argc++] = (char *)cfg->fstar_exe;
+  if (!admit_target || !admit_target[0]) {
+    argv[argc++] = "--report_assumes";
+    argv[argc++] = "error";
+  }
+  argv[argc++] = "--z3rlimit";
+  argv[argc++] = rlimit_buf;
+  argv[argc++] = "--cache_dir";
+  argv[argc++] = (char *)wcache_dir;
+  if (admit_target && admit_target[0]) {
+    argv[argc++] = "--admit_except";
+    argv[argc++] = (char *)admit_target;
+  }
+  for (uint32_t j = 0; j < inc_count && argc < 100; j++) {
+    argv[argc++] = "--include";
+    argv[argc++] = inc_dirs[j];
+  }
+  for (int j = 0; j < extra_argc && argc < 120; j++) {
+    argv[argc++] = extra_argv[j];
+  }
+  argv[argc++] = (char *)mut_path;
+  argv[argc] = NULL;
+
+  return tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec, timed_out, err_buf, err_cap);
+}
+
 bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const tmt_mutant *m,
                             const char *src_bytes, size_t src_len,
@@ -339,16 +378,31 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
   *timed_out = false;
   if (detail && detail_cap > 0) detail[0] = '\0';
 
-  tmt_rm_rf(worker_dir);
-  char overlay_dir[TMT_MAX_PATH], wcache_dir[TMT_MAX_PATH];
+  char overlay_dir[TMT_MAX_PATH], wcache_dir[TMT_MAX_PATH], marker_path[TMT_MAX_PATH];
   snprintf(overlay_dir, sizeof(overlay_dir), "%s/src", worker_dir);
   snprintf(wcache_dir, sizeof(wcache_dir), "%s/cache", worker_dir);
-  if (!tmt_mkdir_p(overlay_dir) || !tmt_mkdir_p(wcache_dir)) return false;
+  snprintf(marker_path, sizeof(marker_path), "%s/.cache_for", worker_dir);
 
   const char *fname = base_name(m->file);
-  char skip_checked[TMT_MAX_PATH];
-  snprintf(skip_checked, sizeof(skip_checked), "%s.checked", fname);
-  copy_checked_except(baseline_cache_dir, wcache_dir, skip_checked);
+
+  /* Reuse worker symlink cache across mutants of the same file (zero rm -rf / opendir overhead!) */
+  bool cache_reused = false;
+  size_t mlen = 0;
+  char *prev_fname = tmt_read_file(marker_path, &mlen);
+  if (prev_fname) {
+    if (strcmp(prev_fname, fname) == 0 && tmt_dir_exists(overlay_dir) && tmt_dir_exists(wcache_dir)) {
+      cache_reused = true;
+    }
+    free(prev_fname);
+  }
+  if (!cache_reused) {
+    tmt_rm_rf(worker_dir);
+    if (!tmt_mkdir_p(overlay_dir) || !tmt_mkdir_p(wcache_dir)) return false;
+    char skip_checked[TMT_MAX_PATH];
+    snprintf(skip_checked, sizeof(skip_checked), "%s.checked", fname);
+    copy_checked_except(baseline_cache_dir, wcache_dir, skip_checked);
+    tmt_write_file(marker_path, fname, strlen(fname));
+  }
 
   size_t rlen = strlen(m->replacement_text);
   size_t first = m->cand.edit.first;
@@ -368,9 +422,6 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
   free(mutated);
   if (!wrote) return false;
 
-  char rlimit_buf[32];
-  snprintf(rlimit_buf, sizeof(rlimit_buf), "%u", cfg->z3rlimit);
-
   char extra_storage[1024];
   char *extra_argv[32];
   int extra_argc = split_extra_args(cfg->fstar_args, extra_storage, sizeof(extra_storage), extra_argv, 32);
@@ -386,36 +437,45 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     add_unique_include(inc_dirs, &inc_count, TMT_MAX_INCLUDES + 4, cfg->includes[j]);
   }
 
-  char admit_target[256] = "";
-  if (cfg->fast_fn && m->module_name[0] && m->enclosing_fn[0]) {
-    snprintf(admit_target, sizeof(admit_target), "%s.%s", m->module_name, m->enclosing_fn);
-  }
-
-  char *argv[128];
-  int argc = 0;
-  argv[argc++] = (char *)cfg->fstar_exe;
-  argv[argc++] = "--report_assumes";
-  argv[argc++] = "error";
-  argv[argc++] = "--z3rlimit";
-  argv[argc++] = rlimit_buf;
-  argv[argc++] = "--cache_dir";
-  argv[argc++] = wcache_dir;
-  if (admit_target[0]) {
-    argv[argc++] = "--admit_except";
-    argv[argc++] = admit_target;
-  }
-  for (uint32_t j = 0; j < inc_count && argc < 100; j++) {
-    argv[argc++] = "--include";
-    argv[argc++] = inc_dirs[j];
-  }
-  for (int j = 0; j < extra_argc && argc < 120; j++) {
-    argv[argc++] = extra_argv[j];
-  }
-  argv[argc++] = mut_path;
-  argv[argc] = NULL;
-
   char err_buf[512];
-  int rc = tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec, timed_out, err_buf, sizeof(err_buf));
+  int rc = 0;
+
+  /* Sound 2-stage proof oracle:
+     Stage 1 checks only the enclosing binding via `--admit_except Module.fn`.
+     If Stage 1 rejects -> mathematically guaranteed PROOF_KILLED (no Stage 2 needed!).
+     If Stage 1 accepts and not `--fast-fn` -> Stage 2 confirms against full module! */
+  if (!cfg->no_fast_stage && m->module_name[0] && m->enclosing_fn[0]) {
+    char admit_target[256];
+    snprintf(admit_target, sizeof(admit_target), "%s.%s", m->module_name, m->enclosing_fn);
+    rc = invoke_fstar_trial(cfg, mut_path, wcache_dir, inc_dirs, inc_count,
+                            extra_argv, extra_argc, admit_target,
+                            timed_out, err_buf, sizeof(err_buf));
+    if (*timed_out) {
+      snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
+      return true;
+    }
+    if (rc < 0 || rc == 127) {
+      snprintf(detail, detail_cap, "failed to launch F* executable '%s' (rc=%d)", cfg->fstar_exe, rc);
+      return false;
+    }
+    if (rc != 0) {
+      *proof_passed = false;
+      char *nl = strchr(err_buf, '\n');
+      if (nl) *nl = '\0';
+      snprintf(detail, detail_cap, "%.200s", err_buf[0] ? err_buf : "F* verification rejected mutant");
+      return true;
+    }
+    if (cfg->fast_fn) {
+      *proof_passed = true;
+      snprintf(detail, detail_cap, "F* proof accepted mutant (--fast-fn)");
+      return true;
+    }
+  }
+
+  /* Stage 2 (or single-stage when --no-fast-stage): full-module verification */
+  rc = invoke_fstar_trial(cfg, mut_path, wcache_dir, inc_dirs, inc_count,
+                          extra_argv, extra_argc, NULL,
+                          timed_out, err_buf, sizeof(err_buf));
   if (*timed_out) {
     snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
     return true;

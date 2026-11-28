@@ -16,6 +16,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "tmt_simd_scan.h"
+
 char *tmt_read_file(const char *path, size_t *out_len) {
   FILE *fp = fopen(path, "rb");
   if (!fp) return NULL;
@@ -277,6 +279,116 @@ void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out
   }
 }
 
+bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len) {
+  memset(idx, 0, sizeof(*idx));
+  idx->src = src;
+  idx->len = len;
+  if (!src) return true;
+
+  /* 1. SIMD-accelerated line start indexing (16 bytes/cycle via NEON / SSE2) */
+  size_t lcap = (len / 32) + 64;
+  uint32_t *ls = (uint32_t *)malloc(lcap * sizeof(uint32_t));
+  if (!ls) return false;
+  size_t lcnt = tmt_simd_index_lines((const uint8_t *)src, len, ls, lcap);
+  while (lcnt == lcap && lcap < len + 2) {
+    lcap *= 2;
+    uint32_t *nls = (uint32_t *)realloc(ls, lcap * sizeof(uint32_t));
+    if (!nls) { free(ls); return false; }
+    ls = nls;
+    lcnt = tmt_simd_index_lines((const uint8_t *)src, len, ls, lcap);
+  }
+  idx->line_starts = ls;
+  idx->line_count = lcnt;
+
+  /* 2. Single O(lines) pass over column-1 line starts to record all top-level fn/let declarations */
+  size_t fcap = 64;
+  tmt_fn_entry *fns = (tmt_fn_entry *)malloc(fcap * sizeof(tmt_fn_entry));
+  if (!fns) { free(ls); idx->line_starts = NULL; return false; }
+  size_t fcnt = 0;
+
+  for (size_t li = 0; li < lcnt; li++) {
+    size_t lstart = ls[li];
+    size_t lend = (li + 1 < lcnt) ? (size_t)ls[li + 1] : len;
+    if (lstart >= len) break;
+    /* Fast reject: top-level declarations start with lowercase ASCII at col 1 */
+    unsigned char c0 = (unsigned char)src[lstart];
+    if (c0 != 'f' && c0 != 'l' && c0 != 'p' && c0 != 'i' && c0 != 'n' && c0 != 'u') continue;
+
+    size_t p = lstart;
+    while (p < lend) {
+      if (match_kw_at(src, lend, p, "private")) { p += 7; }
+      else if (match_kw_at(src, lend, p, "inline_for_extraction")) { p += 21; }
+      else if (match_kw_at(src, lend, p, "noextract")) { p += 9; }
+      else if (match_kw_at(src, lend, p, "unfold")) { p += 6; }
+      else break;
+      while (p < lend && (src[p] == ' ' || src[p] == '\t')) p++;
+    }
+    bool is_decl = false;
+    if (match_kw_at(src, lend, p, "fn")) {
+      p += 2; is_decl = true;
+    } else if (match_kw_at(src, lend, p, "let")) {
+      p += 3; is_decl = true;
+      while (p < lend && (src[p] == ' ' || src[p] == '\t')) p++;
+      if (match_kw_at(src, lend, p, "rec")) p += 3;
+    }
+    if (!is_decl) continue;
+    while (p < lend && (src[p] == ' ' || src[p] == '\t')) p++;
+    size_t ns = p;
+    while (p < lend && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '\'')) p++;
+    if (p > ns) {
+      if (fcnt >= fcap) {
+        fcap *= 2;
+        tmt_fn_entry *nfns = (tmt_fn_entry *)realloc(fns, fcap * sizeof(tmt_fn_entry));
+        if (!nfns) break;
+        fns = nfns;
+      }
+      fns[fcnt].offset = (uint32_t)lstart;
+      size_t n = p - ns;
+      if (n >= sizeof(fns[fcnt].name)) n = sizeof(fns[fcnt].name) - 1;
+      memcpy(fns[fcnt].name, src + ns, n);
+      fns[fcnt].name[n] = '\0';
+      fcnt++;
+    }
+  }
+  idx->fns = fns;
+  idx->fn_count = fcnt;
+  return true;
+}
+
+void tmt_file_index_free(tmt_file_index *idx) {
+  free(idx->line_starts);
+  free(idx->fns);
+  memset(idx, 0, sizeof(*idx));
+}
+
+void tmt_file_index_enclosing_fn(const tmt_file_index *idx, uint32_t offset, char *out, size_t cap) {
+  out[0] = '\0';
+  if (!idx || idx->fn_count == 0) return;
+  /* O(log F) binary search for largest entry with entry.offset <= offset */
+  size_t lo = 0, hi = idx->fn_count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2;
+    if (idx->fns[mid].offset <= offset) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo > 0) {
+    snprintf(out, cap, "%s", idx->fns[lo - 1].name);
+  }
+}
+
+void tmt_file_index_source_line(const tmt_file_index *idx, uint32_t line_no, char *out, size_t cap) {
+  out[0] = '\0';
+  if (!idx || !idx->src || line_no == 0 || line_no > idx->line_count || cap == 0) return;
+  size_t i = idx->line_starts[line_no - 1];
+  size_t end = (line_no < idx->line_count) ? (size_t)idx->line_starts[line_no] : idx->len;
+  while (i < end && (idx->src[i] == ' ' || idx->src[i] == '\t')) i++;
+  while (end > i && (idx->src[end - 1] == '\n' || idx->src[end - 1] == '\r')) end--;
+  size_t n = end - i;
+  if (n >= cap) n = cap - 1;
+  memcpy(out, idx->src + i, n);
+  out[n] = '\0';
+}
+
 void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap) {
   out[0] = '\0';
   if (line_no == 0 || cap == 0) return;
@@ -504,7 +616,7 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
       waitpid(pid, &status, 0);
       break;
     }
-    struct timespec ts = {0, 10000000}; /* 10ms */
+    struct timespec ts = {0, 2000000}; /* 2ms low-latency poll */
     nanosleep(&ts, NULL);
   }
 

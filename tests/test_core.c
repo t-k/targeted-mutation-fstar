@@ -6,6 +6,40 @@
 #include <string.h>
 
 #include "tmt_internal.h"
+#include "tmt_simd_scan.h"
+
+static void test_simd_kernels(void) {
+  /* Exhaustive 16-lane x 256-byte equivalence test against scalar reference */
+  uint8_t buf[33];
+  for (unsigned lane = 0; lane < 16; lane++) {
+    for (unsigned b = 0; b < 256; b++) {
+      memset(buf, 'a', sizeof(buf));
+      buf[lane] = (uint8_t)b;
+      size_t got_nl = tmt_simd_next_newline(buf, 32, 0);
+      size_t exp_nl = (b == '\n') ? lane : 32;
+      assert(got_nl == exp_nl);
+
+      size_t got_c = tmt_simd_next_c_token(buf, 32, 0);
+      bool is_c = (b == '\n' || b == '#' || b == '/' || b == '"' || b == '\'' ||
+                   b == '{' || b == '}' || b == '-' || b == '<' || b == '>' ||
+                   b == '=' || b == '!');
+      size_t exp_c = is_c ? lane : 32;
+      assert(got_c == exp_c);
+    }
+  }
+
+  /* Multi-newline SIMD indexer check across 16-byte boundaries */
+  const char *sample = "line1\nline2_long_0123456789\n\nline4\n";
+  uint32_t starts[16];
+  size_t cnt = tmt_simd_index_lines((const uint8_t *)sample, strlen(sample), starts, 16);
+  assert(cnt == 5);
+  assert(starts[0] == 0);
+  assert(starts[1] == 6);
+  assert(starts[2] == 28);
+  assert(starts[3] == 29);
+  assert(starts[4] == 35);
+  puts("PASS: SIMD kernels (16-lane x 256-byte exhaustive equivalence)");
+}
 
 static void test_flip_involution(void) {
   for (uint32_t k = 1; k <= 18; k++) {
@@ -278,6 +312,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
     return 1;
   }
+  test_simd_kernels();
   test_flip_involution();
   test_c_probe_scanner();
   test_decl_modifiers_and_long_finding_id();

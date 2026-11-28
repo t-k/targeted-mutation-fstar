@@ -43,6 +43,7 @@ typedef struct {
   bool quiet;
   bool timeout_explicit;
   bool fast_fn;
+  bool no_fast_stage;
 
   tmt_format format;
   uint32_t z3rlimit;
@@ -155,6 +156,25 @@ void tmt_print_rules(FILE *out);
 const char *tmt_verdict_name(uint8_t verdict);
 bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap);
 void tmt_normalize_display_path(const char *work_root, const char *path, char *out, size_t cap);
+typedef struct {
+  uint32_t offset;
+  char name[128];
+} tmt_fn_entry;
+
+typedef struct {
+  const char *src;
+  size_t len;
+  uint32_t *line_starts;
+  size_t line_count;
+  tmt_fn_entry *fns;
+  size_t fn_count;
+} tmt_file_index;
+
+bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len);
+void tmt_file_index_free(tmt_file_index *idx);
+void tmt_file_index_enclosing_fn(const tmt_file_index *idx, uint32_t offset, char *out, size_t cap);
+void tmt_file_index_source_line(const tmt_file_index *idx, uint32_t line_no, char *out, size_t cap);
+
 void tmt_extract_module_name(const char *src, size_t len, char *out, size_t cap);
 void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out, size_t cap);
 void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap);

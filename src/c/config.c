@@ -1,3 +1,4 @@
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "tmt_internal.h"
 
@@ -12,7 +13,10 @@ void tmt_config_init(tmt_config *cfg) {
   cfg->format = TMT_FMT_AUTO;
   cfg->z3rlimit = 20;
   cfg->timeout_sec = 30;
-  cfg->concurrency = 2;
+  long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+  if (ncpu < 1) ncpu = 2;
+  if (ncpu > 8) ncpu = 8;
+  cfg->concurrency = (uint32_t)ncpu;
   cfg->shard_index = -1;
   cfg->shard_total = 0;
   if (!getcwd(cfg->work_root, sizeof(cfg->work_root))) {
@@ -147,6 +151,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->proof_only = true;
     } else if (strcmp(a, "--fast-fn") == 0) {
       cfg->fast_fn = true;
+    } else if (strcmp(a, "--no-fast-stage") == 0) {
+      cfg->no_fast_stage = true;
     } else if (strcmp(a, "--include-specs") == 0) {
       cfg->include_specs = true;
     } else if (strcmp(a, "--fail-on-gaps") == 0) {
