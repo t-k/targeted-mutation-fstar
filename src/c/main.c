@@ -84,7 +84,9 @@ static void run_single_trial(const tmt_config *cfg,
 int main(int argc, char **argv) {
   tmt_config cfg;
   tmt_config_init(&cfg);
-  if (tmt_file_exists("targeted-mutation-pulse.json")) {
+  if (tmt_file_exists("targeted-mutation-fstar.json")) {
+    tmt_config_load_project_file(&cfg, "targeted-mutation-fstar.json");
+  } else if (tmt_file_exists("targeted-mutation-pulse.json")) {
     tmt_config_load_project_file(&cfg, "targeted-mutation-pulse.json");
   }
 
@@ -102,7 +104,7 @@ int main(int argc, char **argv) {
     return 0;
   }
   if (cfg.cmd_version) {
-    printf("targeted-mutation-pulse %s\n", TMT_VERSION);
+    printf("targeted-mutation-fstar %s\n", TMT_VERSION);
     return 0;
   }
   tmt_config_autodiscover(&cfg);

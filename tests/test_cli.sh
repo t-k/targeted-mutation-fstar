@@ -5,7 +5,7 @@ BIN="$1"
 PICT_TSV="$2"
 
 echo "=== CLI Test 1: --version / --help / --list ==="
-"$BIN" --version | grep -q "targeted-mutation-pulse"
+"$BIN" --version | grep -q "targeted-mutation-fstar"
 "$BIN" --help | grep -q "Usage:"
 "$BIN" list --format json fixtures/ThresholdDemo.fst | grep -q '"schemaVersion":1'
 "$BIN" list --format text fixtures/ThresholdDemo.fst | grep -q '\[ignored\]'

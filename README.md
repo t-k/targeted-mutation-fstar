@@ -1,22 +1,23 @@
-# targeted-mutation-pulse
+# targeted-mutation-fstar
 
+[![CI](https://github.com/t-k/targeted-mutation-fstar/actions/workflows/ci.yml/badge.svg)](https://github.com/t-k/targeted-mutation-fstar/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**Targeted mutation testing for F\* and Pulse** — with its own core lexer, candidate extractor, interval threshold synthesizer, verdict classifier, and C probe scanner **written and formally verified in F\* and Pulse**, extracted to standalone C11 via KaRaMeL.
+**Targeted mutation testing for F\* and Pulse** — with its own core lexer, candidate extractor, interval threshold synthesizer, verdict classifier, and C probe scanner **written and formally verified in F\* and Pulse**, extracted to standalone C11 via KaRaMeL, and cross-verified in Lean 4.
 
 > Other languages: [Rust](https://github.com/t-k/targeted-mutation) · [JavaScript and TypeScript](https://github.com/t-k/targeted-mutation-ts) · [Go](https://github.com/t-k/targeted-mutation-go) · [Swift](https://github.com/t-k/targeted-mutation-swift) · [Python](https://github.com/t-k/targeted-mutation-python)
 
 ## Why Targeted Mutation Testing for F\* and Pulse?
 
-In proof-carrying code, *"F\* verified it"* only proves that the implementation satisfies what you wrote in `requires` / `ensures` / refinement types — not that your specification is strong enough. `targeted-mutation-pulse` combines two complementary oracles:
+In proof-carrying code, *"F\* verified it"* only proves that the implementation satisfies what you wrote in `requires` / `ensures` / refinement types — not that your specification is strong enough. `targeted-mutation-fstar` (`tmfstar`) combines two complementary oracles:
 
 1. **Layer 1 — Incremental F\* Proof Oracle (`SPEC GAP` detection):**
-   - Mutates executable code inside Pulse `fn` bodies and pure F\* `let` bodies while automatically skipping specification/proof regions (`requires`, `ensures`, `invariant`, `decreases`, `Lemma`, `Ghost`, `GTot`, `prop`, `slprop`, `type`, `val`, comments, strings).
-   - Builds a baseline `.checked` cache once in an isolated temporary directory and re-verifies only the single mutated module per worker (`--z3rlimit` + process-group timeout kills both `fstar.exe` and child `z3`).
+   - Mutates executable code inside Pulse `fn` bodies and pure F\* `let`/`let rec` bodies while automatically skipping specification/proof regions (`requires`, `ensures`, `invariant`, `decreases`, `Lemma`, `Ghost`, `GTot`, `prop`, `slprop`, `type`, `val`, Pulse `fold`/`unfold`/`rewrite`/`assert`, comments, strings).
+   - Resolves local `.fst` dependencies in topological order (`fstar.exe --dep full`), builds a baseline `.checked` cache once in an isolated temporary directory, and uses a **sound 2-stage `--admit_except` oracle** (proved equivalent in Lean 4) with process-group timeout cleanup.
    - Mutants rejected by F\* are **`PROOF KILLED`**; mutants accepted by F\* reveal a **`SPEC GAP`** where the contract is too weak to reject the wrong implementation.
 2. **Layer 2 — Extracted-C Test & Operand Trace Oracle (`INPUT GAP` / `ASSERTION GAP`):**
-   - For mutants that survive F\*'s proof, runs `--test-cmd` in an isolated workspace copy (never modifying your checkout) and optionally records runtime comparison operands via `src/runtime/tmt_c_probe.h`.
-   - Feeds recorded extrema into `TmtPulseInterval.synthesize_thresholds` (proved sound in F\*) to distinguish **`INPUT GAP`** (naming the exact missing boundary witness) from **`ASSERTION GAP`** (a test diverged at runtime without failing).
+   - For mutants that survive F\*'s proof, runs `--test-cmd` in an isolated workspace copy (with baseline pre-check, never modifying your checkout) and optionally records runtime comparison operands via `tmt_c_probe.h`.
+   - Feeds recorded extrema into `TmtPulseInterval.synthesize_thresholds` (proved sound in both F\* and Lean 4) to distinguish **`INPUT GAP`** (naming the exact missing boundary witness) from **`ASSERTION GAP`** (a test diverged at runtime without failing).
 
 | Verdict | Meaning |
 |---|---|
@@ -29,62 +30,76 @@ In proof-carrying code, *"F\* verified it"* only proves that the implementation 
 | `TIMEOUT` | F\* SMT or Layer 2 test exceeded `--timeout` |
 | `IGNORED` | Suppressed via `// tmt:ignore <reason>` or `(* tmt:ignore <reason> *)` |
 
-## Verified F\* / Pulse Core Architecture
+## Install
+
+### Prebuilt binaries (GitHub Releases)
+
+Download the matching archive for `darwin-arm64`, `darwin-x64`, `linux-arm64`, or `linux-x64` from [GitHub Releases](https://github.com/t-k/targeted-mutation-fstar/releases).
+
+### Nix Flake
+
+```sh
+nix run github:t-k/targeted-mutation-fstar -- --help
+# or install to your profile:
+nix profile install github:t-k/targeted-mutation-fstar
+```
+
+### Build from source (requires only a C11 compiler)
+
+```sh
+make build
+make install PREFIX=/usr/local
+```
+
+## Verified F\* / Pulse Core & Lean 4 Cross-Proofs
 
 Every core algorithm lives in `src/fstar/`, verifies with `fstar.exe --report_assumes error` (zero `admit`, zero `assume`), and extracts via KaRaMeL (`krml -minimal`) to zero-dependency C11 in `src/generated/Custard.{c,h}` with no shared mutable globals:
 
-- `src/fstar/TmtPulseTypes.fst` — Rule/verdict taxonomy, `flip_kind` involution lemma, and `classify_verdict` soundness lemmas.
-- `src/fstar/TmtPulseInterval.fst` — $O(1)$ overflow-safe threshold synthesizer with F\* proofs (`boundary_flip_diverges_iff_eq`, `lower_threshold_sound`, `upper_threshold_sound`).
-- `src/fstar/TmtPulseLexer.fst` — Pulse (`#lang-pulse`) bounds-proved, terminating byte scanner handling line comments, nested `(* ... *)` block comments, strings, char literals vs. `'a` type variables, and `tmt:ignore` markers.
-- `src/fstar/TmtPulseExtractor.fst` — Pulse (`#lang-pulse`) single-pass candidate extractor separating executable code from specification clauses.
+- `src/fstar/TmtPulseTypes.fst` — 18 mutation rules, verdict taxonomy, involution & soundness lemmas.
+- `src/fstar/TmtPulseInterval.fst` — $O(1)$ overflow-safe threshold synthesizer with F\* soundness proofs.
+- `src/fstar/TmtPulseLexer.fst` — Pulse (`#lang-pulse`) bounds-proved, terminating byte scanner.
+- `src/fstar/TmtPulseExtractor.fst` — Pulse (`#lang-pulse`) single-pass candidate extractor for `--mutators targeted` (12 rules) and `--mutators full` (18 rules).
 - `src/fstar/TmtPulseCProbe.fst` — Pulse (`#lang-pulse`) C comparison scanner for Layer 2 KaRaMeL-extracted C instrumentation.
-
-## Build & Verify
-
-```sh
-# Build the native binary (uses checked-in KaRaMeL-extracted src/generated/Custard.{c,h})
-make build
-
-# Run PICT-driven unit tests, CLI matrix tests, and Layer 2 trace tests
-make test
-
-# Re-verify all F*/Pulse proofs and check bit-for-bit reproducible KaRaMeL extraction
-FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
-
-# Re-verify Lean 4 cross-prover proofs (2-stage oracle soundness, interval synthesis, SIMD newline equivalence)
-make verify-lean
-```
+- `proof/lean/TmtPulseProof.lean` — Lean 4 (`v4.36.0`, zero `sorry`) cross-prover verification of 2-stage `--admit_except` soundness, interval threshold synthesis, and chunked SIMD newline indexing.
 
 ## Usage
 
 ```sh
 # Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe)
-./build/targeted-mutation-pulse list --format text src/fstar
+targeted-mutation-fstar list --format text src/fstar
+
+# List all 18 supported mutation rules
+targeted-mutation-fstar --list-rules
+
+# Layer 1: F* proof oracle (auto-builds topological dependency .checked cache)
+targeted-mutation-fstar analyze -I src/fstar --z3rlimit 20 src/fstar/TmtPulseInterval.fst
 
 # Run full mutation set (12 targeted + 6 conventional rules = 18 rules)
-./build/targeted-mutation-pulse analyze --mutators full -I src/fstar src/fstar/TmtPulseInterval.fst
+targeted-mutation-fstar analyze --mutators full -I src/fstar src/fstar/TmtPulseInterval.fst
 
-# List all supported mutation rule names
-./build/targeted-mutation-pulse --list-rules
-
-# Layer 1: F* proof oracle with 4 parallel workers (auto-builds topological dependency .checked cache)
-./build/targeted-mutation-pulse analyze -I src/fstar --z3rlimit 20 -j 4 src/fstar/TmtPulseInterval.fst
-
-# Focus on a specific function and skip literal-threshold noise (`--profile logic`), with fast per-fn verification
-./build/targeted-mutation-pulse analyze -I proof/fstar --fn unicode_line_separator --profile logic --fast-fn proof/fstar/TmtPulseScan.fst
+# Focus on a specific function and skip literal-threshold noise (`--profile logic`)
+targeted-mutation-fstar analyze -I proof/fstar --fn unicode_line_separator --profile logic proof/fstar/TmtPulseScan.fst
 
 # Layer 1 + Layer 2: test PROOF_SURVIVED mutants and emit SARIF 2.1.0 for CI
-./build/targeted-mutation-pulse analyze -I proof/fstar \
+targeted-mutation-fstar analyze -I proof/fstar \
   --test-cmd 'sh scripts/verify-fstar.sh' \
   --format sarif --fail-on-gaps proof/fstar/TmtPulseScan.fst
 
 # Diff-scoped PR analysis with baseline and crash-safe checkpoint resume
-./build/targeted-mutation-pulse analyze --since origin/main \
+targeted-mutation-fstar analyze --since origin/main \
   --baseline tmt-baseline.json --checkpoint .tmt-checkpoint.jsonl \
   --shard 0/4 src/fstar
 ```
 
-Project defaults can be stored in `targeted-mutation-pulse.json` at the repository root (`fstar`, `krml`, `include`, `fstarArgs`, `z3rlimit`, `timeout`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `failOnGaps`, `failOnSpecGaps`).
+Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `fstarArgs`, `z3rlimit`, `timeout`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `failOnGaps`, `failOnSpecGaps`).
+
+## Development & Verification
+
+```sh
+make build && make test
+FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
+make verify-lean
+```
 
 ## License
 

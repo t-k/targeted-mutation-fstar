@@ -218,7 +218,7 @@ static void emit_json(const tmt_result_list *results, FILE *out) {
     }
   }
   fprintf(out,
-    "{\n  \"schemaVersion\": %d,\n  \"tool\": \"targeted-mutation-pulse\",\n  \"version\": \"%s\",\n"
+    "{\n  \"schemaVersion\": %d,\n  \"tool\": \"targeted-mutation-fstar\",\n  \"version\": \"%s\",\n"
     "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"inputGap\": %zu, "
     "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu},\n"
     "  \"results\": [\n",
@@ -249,9 +249,9 @@ static void emit_sarif(const tmt_result_list *results, FILE *out) {
     "  \"runs\": [{\n"
     "    \"tool\": {\n"
     "      \"driver\": {\n"
-    "        \"name\": \"targeted-mutation-pulse\",\n"
+    "        \"name\": \"targeted-mutation-fstar\",\n"
     "        \"version\": \"%s\",\n"
-    "        \"informationUri\": \"https://github.com/t-k/targeted-mutation-pulse\"\n"
+    "        \"informationUri\": \"https://github.com/t-k/targeted-mutation-fstar\"\n"
     "      }\n"
     "    },\n"
     "    \"results\": [\n",

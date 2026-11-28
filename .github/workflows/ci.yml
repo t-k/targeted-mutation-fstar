@@ -5,17 +5,62 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
-    runs-on: ubuntu-latest
+    name: Build & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Build native binary and core unit tests
         run: make build build/test_core
-      - name: Run verified core PICT unit tests
+
+      - name: Run verified core SIMD, 18-rule, and PICT unit tests
         run: build/test_core verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
-      - name: Verify CLI list/help/version without F*
+
+      - name: Verify CLI commands and install target
         run: |
-          build/targeted-mutation-pulse --version
-          build/targeted-mutation-pulse --help
-          build/targeted-mutation-pulse list --format json fixtures/ThresholdDemo.fst
+          build/targeted-mutation-fstar --version
+          build/targeted-mutation-fstar --help
+          build/targeted-mutation-fstar --list-rules
+          build/targeted-mutation-fstar list --format json fixtures/ThresholdDemo.fst
+          build/targeted-mutation-fstar list --mutators full --format json fixtures/ThresholdDemo.fst
+          make install PREFIX="$RUNNER_TEMP/prefix"
+          "$RUNNER_TEMP/prefix/bin/targeted-mutation-fstar" --version
+          "$RUNNER_TEMP/prefix/bin/tmfstar" --version
+
+  verify-lean:
+    name: Verify Lean 4 Proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Lean 4 toolchain and verify proofs
+        uses: leanprover/lean-action@v1.7.1
+        with:
+          auto-config: false
+          build: true
+          use-github-cache: false
+          lake-package-directory: proof/lean
+
+      - name: Run Lean 4 decision self-test
+        run: proof/lean/.lake/build/bin/tmt-pulse-decide --self-test

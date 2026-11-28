@@ -309,9 +309,9 @@ void tmt_config_autodiscover(tmt_config *cfg) {
 
 void tmt_print_help(FILE *out) {
   fprintf(out,
-    "targeted-mutation-pulse %s - Verified F* & Pulse targeted mutation testing\n\n"
+    "targeted-mutation-fstar %s - Verified F* & Pulse targeted mutation testing\n\n"
     "Usage:\n"
-    "  targeted-mutation-pulse [analyze|list] [OPTIONS] [FILES_OR_DIRS...]\n\n"
+    "  targeted-mutation-fstar [analyze|list] [OPTIONS] [FILES_OR_DIRS...]\n\n"
     "Options:\n"
     "  --fstar PATH            Path to fstar.exe (default: $FSTAR_EXE or auto-discover)\n"
     "  --krml PATH             Path to krml (default: $KARAMEL_EXE or auto-discover)\n"

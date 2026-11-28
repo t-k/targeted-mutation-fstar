@@ -1,0 +1,86 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    name: Package (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: linux-arm64 }
+          - { os: macos-15, target: darwin-arm64 }
+          - { os: macos-15-intel, target: darwin-x64 }
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build and run core unit tests
+        run: |
+          make build build/test_core
+          build/test_core verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+
+      - name: Package release archive
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          STAGE="$RUNNER_TEMP/targeted-mutation-fstar-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
+          cp build/targeted-mutation-fstar "$STAGE/"
+          ln -sf targeted-mutation-fstar "$STAGE/tmfstar"
+          cp src/runtime/tmt_c_probe.h LICENSE README.md CHANGELOG.md "$STAGE/"
+          mkdir -p dist
+          tar -C "$RUNNER_TEMP" -czf "dist/targeted-mutation-fstar-${TAG}-${TARGET}.tar.gz" "targeted-mutation-fstar-${TAG}-${TARGET}"
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Compute checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          gh release create "$TAG" *.tar.gz SHA256SUMS.txt \
+            --title "targeted-mutation-fstar $TAG" \
+            --generate-notes
