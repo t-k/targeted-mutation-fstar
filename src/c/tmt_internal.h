@@ -32,6 +32,7 @@ typedef struct {
 
 typedef struct {
   bool cmd_list;
+  bool cmd_list_rules;
   bool cmd_version;
   bool cmd_help;
   bool proof_only;
@@ -40,6 +41,8 @@ typedef struct {
   bool fail_on_spec_gaps;
   bool undo_changes;
   bool quiet;
+  bool timeout_explicit;
+  bool fast_fn;
 
   tmt_format format;
   uint32_t z3rlimit;
@@ -70,6 +73,9 @@ typedef struct {
   char only_rules[TMT_MAX_RULES][64];
   uint32_t only_rule_count;
 
+  char fn_filters[32][128];
+  uint32_t fn_filter_count;
+
   tmt_line_filter line_filters[TMT_MAX_LINE_FILTERS];
   uint32_t line_filter_count;
   bool has_line_scope;
@@ -80,6 +86,10 @@ typedef struct {
 
 typedef struct {
   char file[TMT_MAX_PATH];
+  char canonical_file[TMT_MAX_PATH];
+  char module_name[128];
+  char enclosing_fn[128];
+  char source_line[160];
   uint32_t index_in_file;
   TmtPulseTypes_candidate cand;
   char original_text[64];
@@ -140,7 +150,14 @@ uint64_t tmt_fnv1a64_init(void);
 uint64_t tmt_fnv1a64_update(uint64_t h, const char *data, size_t len);
 uint64_t tmt_fnv1a64(const char *data, size_t len);
 const char *tmt_rule_name(uint32_t rule_id);
+bool tmt_is_valid_rule_name(const char *name);
+void tmt_print_rules(FILE *out);
 const char *tmt_verdict_name(uint8_t verdict);
+bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap);
+void tmt_normalize_display_path(const char *work_root, const char *path, char *out, size_t cap);
+void tmt_extract_module_name(const char *src, size_t len, char *out, size_t cap);
+void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out, size_t cap);
+void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap);
 bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
                              const char *src, size_t src_len,
                              char *orig_out, size_t orig_cap,
@@ -164,6 +181,7 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
 void tmt_config_autodiscover(tmt_config *cfg);
 void tmt_print_help(FILE *out);
 bool tmt_rule_selected(const tmt_config *cfg, uint32_t rule_id);
+bool tmt_fn_selected(const tmt_config *cfg, const char *fn_name);
 bool tmt_line_selected(const tmt_config *cfg, const char *file, uint32_t line);
 bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t err_cap);
 
@@ -171,6 +189,7 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
 bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     char files[][TMT_MAX_PATH], uint32_t file_count,
                                     const char *cache_dir,
+                                    double *max_file_sec,
                                     char *err, size_t err_cap);
 bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const tmt_mutant *m,
@@ -181,6 +200,11 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             char *detail, size_t detail_cap);
 
 /* c_oracle.c */
+bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
+                                   const char *sample_file,
+                                   const char *sample_bytes, size_t sample_len,
+                                   const char *scratch_dir,
+                                   char *err, size_t err_cap);
 bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const tmt_mutant *m,
                                   const char *src_bytes, size_t src_len,

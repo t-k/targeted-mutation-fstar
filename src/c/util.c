@@ -1,3 +1,4 @@
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "tmt_internal.h"
 
@@ -5,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -131,6 +133,167 @@ const char *tmt_rule_name(uint32_t rule_id) {
     case 8: return "bitwise-op-swap/v1";
     default: return "unknown-rule/v1";
   }
+}
+
+bool tmt_is_valid_rule_name(const char *name) {
+  if (!name || !name[0]) return false;
+  for (uint32_t r = 1; r <= 8; r++) {
+    if (strcmp(name, tmt_rule_name(r)) == 0) return true;
+  }
+  return false;
+}
+
+void tmt_print_rules(FILE *out) {
+  fprintf(out, "Available mutation rules:\n");
+  for (uint32_t r = 1; r <= 8; r++) {
+    fprintf(out, "  %s\n", tmt_rule_name(r));
+  }
+}
+
+bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap) {
+  if (!exe || !exe[0]) {
+    snprintf(err, err_cap, "F* executable is not configured; pass --fstar PATH or set FSTAR_EXE");
+    return false;
+  }
+  if (strchr(exe, '/') != NULL) {
+    if (access(exe, X_OK) == 0) return true;
+    snprintf(err, err_cap,
+             "F* executable '%s' not found or not executable; pass --fstar PATH or set FSTAR_EXE",
+             exe);
+    return false;
+  }
+  const char *path_env = getenv("PATH");
+  if (path_env) {
+    const char *p = path_env;
+    while (*p) {
+      const char *colon = strchr(p, ':');
+      size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
+      if (dlen > 0 && dlen + strlen(exe) + 2 < TMT_MAX_PATH) {
+        char cand[TMT_MAX_PATH];
+        memcpy(cand, p, dlen);
+        cand[dlen] = '/';
+        strcpy(cand + dlen + 1, exe);
+        if (access(cand, X_OK) == 0) return true;
+      }
+      if (!colon) break;
+      p = colon + 1;
+    }
+  }
+  snprintf(err, err_cap,
+           "F* executable '%s' not found in PATH or docs.local/toolchains/fstar/bin/fstar.exe; "
+           "pass --fstar PATH or set FSTAR_EXE",
+           exe);
+  return false;
+}
+
+void tmt_normalize_display_path(const char *work_root, const char *path, char *out, size_t cap) {
+  char real_root[PATH_MAX], real_path[PATH_MAX];
+  if (work_root && work_root[0] && realpath(work_root, real_root) && realpath(path, real_path)) {
+    size_t rlen = strlen(real_root);
+    if (strncmp(real_path, real_root, rlen) == 0 && real_path[rlen] == '/') {
+      snprintf(out, cap, "%s", real_path + rlen + 1);
+      return;
+    }
+    snprintf(out, cap, "%s", real_path);
+    return;
+  }
+  const char *s = path;
+  while (strncmp(s, "./", 2) == 0) s += 2;
+  snprintf(out, cap, "%s", s);
+}
+
+void tmt_extract_module_name(const char *src, size_t len, char *out, size_t cap) {
+  out[0] = '\0';
+  size_t i = 0;
+  while (i < len) {
+    size_t ls = i;
+    while (i < len && src[i] != '\n') i++;
+    size_t le = i;
+    if (i < len) i++;
+    if (le - ls > 7 && strncmp(src + ls, "module ", 7) == 0) {
+      size_t p = ls + 7;
+      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
+      size_t start = p;
+      while (p < le && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '.')) p++;
+      if (p > start) {
+        size_t n = p - start;
+        if (n >= cap) n = cap - 1;
+        memcpy(out, src + start, n);
+        out[n] = '\0';
+        return;
+      }
+    }
+  }
+}
+
+static bool match_kw_at(const char *s, size_t len, size_t pos, const char *kw) {
+  size_t klen = strlen(kw);
+  if (pos + klen > len) return false;
+  if (memcmp(s + pos, kw, klen) != 0) return false;
+  if (pos + klen < len && (isalnum((unsigned char)s[pos + klen]) || s[pos + klen] == '_')) return false;
+  return true;
+}
+
+void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out, size_t cap) {
+  out[0] = '\0';
+  if (offset > len) offset = len;
+  size_t pos = 0;
+  while (pos <= offset && pos < len) {
+    size_t ls = pos;
+    while (pos < len && src[pos] != '\n') pos++;
+    size_t le = pos;
+    if (pos < len) pos++;
+    if (ls > offset) break;
+
+    size_t p = ls;
+    /* Skip optional modifiers at column 1 */
+    while (p < le) {
+      if (match_kw_at(src, le, p, "private")) { p += 7; }
+      else if (match_kw_at(src, le, p, "inline_for_extraction")) { p += 21; }
+      else if (match_kw_at(src, le, p, "noextract")) { p += 9; }
+      else if (match_kw_at(src, le, p, "unfold")) { p += 6; }
+      else break;
+      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
+    }
+    bool is_decl = false;
+    if (match_kw_at(src, le, p, "fn")) {
+      p += 2; is_decl = true;
+    } else if (match_kw_at(src, le, p, "let")) {
+      p += 3; is_decl = true;
+      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
+      if (match_kw_at(src, le, p, "rec")) p += 3;
+    }
+    if (is_decl) {
+      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
+      size_t ns = p;
+      while (p < le && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '\'')) p++;
+      if (p > ns) {
+        size_t n = p - ns;
+        if (n >= cap) n = cap - 1;
+        memcpy(out, src + ns, n);
+        out[n] = '\0';
+      }
+    }
+  }
+}
+
+void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap) {
+  out[0] = '\0';
+  if (line_no == 0 || cap == 0) return;
+  uint32_t cur = 1;
+  size_t i = 0;
+  while (i < len && cur < line_no) {
+    if (src[i] == '\n') cur++;
+    i++;
+  }
+  if (cur != line_no) return;
+  while (i < len && (src[i] == ' ' || src[i] == '\t')) i++;
+  size_t j = i;
+  while (j < len && src[j] != '\n' && src[j] != '\r') j++;
+  size_t n = j - i;
+  if (n >= cap) n = cap - 1;
+  memcpy(out, src + i, n);
+  out[n] = '\0';
 }
 
 const char *tmt_verdict_name(uint8_t verdict) {

@@ -79,6 +79,53 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
   return true;
 }
 
+bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
+                                   const char *sample_file,
+                                   const char *sample_bytes, size_t sample_len,
+                                   const char *scratch_dir,
+                                   char *err, size_t err_cap) {
+  if (!cfg->test_cmd[0]) return true;
+  bool timed_out = false;
+  int rc = 0;
+  if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
+    char base_path[TMT_MAX_PATH];
+    snprintf(base_path, sizeof(base_path), "%s/baseline_unmutated.fst", scratch_dir);
+    if (!tmt_write_file(base_path, sample_bytes, sample_len)) {
+      snprintf(err, err_cap, "failed to write baseline file for --test-cmd pre-check");
+      return false;
+    }
+    rc = tmt_run_shell_timeout(cfg->test_cmd, cfg->work_root,
+                               "TMT_MUTANT_FILE", base_path,
+                               cfg->timeout_sec * 2, &timed_out);
+  } else {
+    char rel[TMT_MAX_PATH];
+    if (!normalize_rel_path(cfg->work_root, sample_file, rel, sizeof(rel))) {
+      snprintf(err, err_cap, "cannot resolve '%s' relative to workspace root for --test-cmd", sample_file);
+      return false;
+    }
+    char iso_dir[TMT_MAX_PATH];
+    snprintf(iso_dir, sizeof(iso_dir), "%s/baseline_workspace", scratch_dir);
+    bool placed = false;
+    if (!create_isolated_workspace(cfg->work_root, iso_dir, rel, sample_bytes, sample_len, &placed) || !placed) {
+      tmt_rm_rf(iso_dir);
+      snprintf(err, err_cap, "failed to prepare isolated baseline workspace for --test-cmd");
+      return false;
+    }
+    rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
+                               cfg->timeout_sec * 2, &timed_out);
+    tmt_rm_rf(iso_dir);
+  }
+  if (timed_out) {
+    snprintf(err, err_cap, "baseline --test-cmd timed out before mutation analysis");
+    return false;
+  }
+  if (rc != 0) {
+    snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source", rc);
+    return false;
+  }
+  return true;
+}
+
 bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const tmt_mutant *m,
                                   const char *src_bytes, size_t src_len,

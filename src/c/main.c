@@ -97,6 +97,10 @@ int main(int argc, char **argv) {
     tmt_print_help(stdout);
     return 0;
   }
+  if (cfg.cmd_list_rules) {
+    tmt_print_rules(stdout);
+    return 0;
+  }
   if (cfg.cmd_version) {
     printf("targeted-mutation-pulse %s\n", TMT_VERSION);
     return 0;
@@ -127,13 +131,13 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  /* Load files and run verified Pulse extractor */
+  /* Load files and run verified Pulse extractor with dynamic capacity (zero silent truncation!) */
   loaded_file *loaded = (loaded_file *)calloc(file_count, sizeof(loaded_file));
   tmt_mutant *mutants = NULL;
   size_t mutant_count = 0, mutant_cap = 0;
   uint32_t *mutant_file_idx = NULL;
 
-  const uint32_t cand_cap = 4096;
+  uint32_t cand_cap = 4096;
   TmtPulseTypes_candidate *cand_buf = (TmtPulseTypes_candidate *)calloc(cand_cap, sizeof(*cand_buf));
 
   for (uint32_t fi = 0; fi < file_count; fi++) {
@@ -148,14 +152,40 @@ int main(int argc, char **argv) {
       return 1;
     }
 
-    uint32_t n = TmtPulseExtractor_extract_fst(
-      (uint8_t *)loaded[fi].bytes, (uint32_t)loaded[fi].len,
-      cand_buf, cand_cap, cfg.include_specs);
+    uint32_t n = 0;
+    for (;;) {
+      n = TmtPulseExtractor_extract_fst(
+        (uint8_t *)loaded[fi].bytes, (uint32_t)loaded[fi].len,
+        cand_buf, cand_cap, cfg.include_specs);
+      if (n < cand_cap) break;
+      if (cand_cap >= 1048576) {
+        fprintf(stderr, "error: candidate limit exceeded on '%s' (>%u candidates)\n", files[fi], cand_cap);
+        return 1;
+      }
+      cand_cap *= 2;
+      TmtPulseTypes_candidate *nbuf = (TmtPulseTypes_candidate *)calloc(cand_cap, sizeof(*nbuf));
+      if (!nbuf) {
+        fprintf(stderr, "error: out of memory growing candidate buffer\n");
+        return 1;
+      }
+      free(cand_buf);
+      cand_buf = nbuf;
+    }
+
+    char canonical[TMT_MAX_PATH];
+    tmt_normalize_display_path(cfg.work_root, files[fi], canonical, sizeof(canonical));
+    char mod_name[128];
+    tmt_extract_module_name(loaded[fi].bytes, loaded[fi].len, mod_name, sizeof(mod_name));
 
     for (uint32_t ci = 0; ci < n; ci++) {
       const TmtPulseTypes_candidate *c = &cand_buf[ci];
       if (!tmt_rule_selected(&cfg, c->rule_id)) continue;
-      if (!tmt_line_selected(&cfg, files[fi], c->edit.line)) continue;
+      if (!tmt_line_selected(&cfg, files[fi], c->edit.line) &&
+          !tmt_line_selected(&cfg, canonical, c->edit.line)) continue;
+
+      char fn_name[128];
+      tmt_find_enclosing_fn(loaded[fi].bytes, loaded[fi].len, c->edit.first, fn_name, sizeof(fn_name));
+      if (!tmt_fn_selected(&cfg, fn_name)) continue;
 
       char orig[64], repl[64];
       if (!tmt_compute_replacement(c, loaded[fi].bytes, loaded[fi].len,
@@ -172,11 +202,17 @@ int main(int argc, char **argv) {
       tmt_mutant *m = &mutants[mutant_count];
       memset(m, 0, sizeof(*m));
       snprintf(m->file, sizeof(m->file), "%s", files[fi]);
+      snprintf(m->canonical_file, sizeof(m->canonical_file), "%s", canonical);
+      snprintf(m->module_name, sizeof(m->module_name), "%s", mod_name);
+      snprintf(m->enclosing_fn, sizeof(m->enclosing_fn), "%s", fn_name);
+      tmt_extract_source_line(loaded[fi].bytes, loaded[fi].len, c->edit.line,
+                              m->source_line, sizeof(m->source_line));
       m->index_in_file = ci;
       m->cand = *c;
       snprintf(m->original_text, sizeof(m->original_text), "%s", orig);
       snprintf(m->replacement_text, sizeof(m->replacement_text), "%s", repl);
-      tmt_make_finding_id(files[fi], c, orig, repl, m->finding_id, sizeof(m->finding_id));
+      /* Hash canonical repo-relative path so relative vs absolute invocations share stable IDs! */
+      tmt_make_finding_id(canonical, c, orig, repl, m->finding_id, sizeof(m->finding_id));
       mutant_file_idx[mutant_count] = fi;
       mutant_count++;
     }
@@ -225,6 +261,38 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  /* Compute checkpoint context fingerprint & load checkpoint BEFORE baseline build */
+  uint64_t ch = tmt_fnv1a64_init();
+  for (uint32_t fi = 0; fi < file_count; fi++) {
+    char cpath[TMT_MAX_PATH];
+    tmt_normalize_display_path(cfg.work_root, loaded[fi].path, cpath, sizeof(cpath));
+    ch = tmt_fnv1a64_update(ch, cpath, strlen(cpath));
+    ch = tmt_fnv1a64_update(ch, loaded[fi].bytes, loaded[fi].len);
+  }
+  ch = tmt_fnv1a64_update(ch, cfg.fstar_args, strlen(cfg.fstar_args));
+  ch = tmt_fnv1a64_update(ch, cfg.test_cmd, strlen(cfg.test_cmd));
+  ch = tmt_fnv1a64_update(ch, cfg.c_file, strlen(cfg.c_file));
+  ch = tmt_fnv1a64_update(ch, cfg.c_test_cmd, strlen(cfg.c_test_cmd));
+  char cfg_bits[64];
+  int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "%u:%d:%d",
+                     cfg.z3rlimit, cfg.proof_only ? 1 : 0, cfg.fast_fn ? 1 : 0);
+  if (cbl > 0) ch = tmt_fnv1a64_update(ch, cfg_bits, (size_t)cbl);
+  char ctx_hex[32];
+  snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
+
+  tmt_result_list checkpoint_done = {0};
+  if (cfg.checkpoint_path[0] && tmt_file_exists(cfg.checkpoint_path)) {
+    tmt_checkpoint_load(cfg.checkpoint_path, ctx_hex, &checkpoint_done);
+  }
+
+  size_t remaining_trials = 0;
+  for (size_t i = 0; i < mutant_count; i++) {
+    if (!mutants[i].cand.ignored &&
+        !find_checkpoint_result(&checkpoint_done, mutants[i].finding_id)) {
+      remaining_trials++;
+    }
+  }
+
   /* Create isolated scratch workspace for baseline cache & workers */
   char scratch_tpl[] = "/tmp/tmt-pulse-XXXXXX";
   char *scratch_dir = mkdtemp(scratch_tpl);
@@ -233,53 +301,64 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  char baseline_cache[TMT_MAX_PATH];
-  if (cfg.cache_dir[0]) {
-    snprintf(baseline_cache, sizeof(baseline_cache), "%s", cfg.cache_dir);
-  } else {
-    snprintf(baseline_cache, sizeof(baseline_cache), "%s/baseline-cache", scratch_dir);
-    if (!cfg.quiet) fprintf(stderr, "Building baseline F* cache for %u file(s)...\n", file_count);
-    if (!tmt_fstar_build_baseline_cache(&cfg, files, file_count, baseline_cache, err, sizeof(err))) {
+  char baseline_cache[TMT_MAX_PATH] = "";
+  if (remaining_trials > 0) {
+    /* Pre-flight check that fstar.exe actually exists before baseline build */
+    if (!tmt_check_executable_available(cfg.fstar_exe, err, sizeof(err))) {
       fprintf(stderr, "error: %s\n", err);
       tmt_rm_rf(scratch_dir);
       return 1;
+    }
+
+    if (cfg.cache_dir[0]) {
+      snprintf(baseline_cache, sizeof(baseline_cache), "%s", cfg.cache_dir);
+    } else {
+      snprintf(baseline_cache, sizeof(baseline_cache), "%s/baseline-cache", scratch_dir);
+      if (!cfg.quiet) fprintf(stderr, "Building baseline F* cache for %u file(s)...\n", file_count);
+      double max_base_sec = 0.0;
+      if (!tmt_fstar_build_baseline_cache(&cfg, files, file_count, baseline_cache,
+                                          &max_base_sec, err, sizeof(err))) {
+        fprintf(stderr, "error: %s\n", err);
+        tmt_rm_rf(scratch_dir);
+        return 1;
+      }
+      uint32_t recommended = (uint32_t)(max_base_sec * 2.0 + 10.0);
+      if (!cfg.timeout_explicit && recommended > cfg.timeout_sec) {
+        if (!cfg.quiet) {
+          fprintf(stderr, "Baseline took %.1fs; auto-scaling per-trial timeout to %us\n",
+                  max_base_sec, recommended);
+        }
+        cfg.timeout_sec = recommended;
+      } else if (cfg.timeout_explicit && max_base_sec > (double)cfg.timeout_sec && !cfg.quiet) {
+        fprintf(stderr, "warning: baseline took %.1fs which exceeds --timeout %us\n",
+                max_base_sec, cfg.timeout_sec);
+      }
+    }
+
+    /* Pre-check --test-cmd on unmodified baseline so broken commands abort immediately */
+    if (!cfg.proof_only && cfg.test_cmd[0]) {
+      if (!tmt_c_check_baseline_test_cmd(&cfg, loaded[0].path, loaded[0].bytes, loaded[0].len,
+                                         scratch_dir, err, sizeof(err))) {
+        fprintf(stderr, "error: %s\n", err);
+        tmt_rm_rf(scratch_dir);
+        return 1;
+      }
     }
   }
 
   /* Optional Layer 2 C baseline trace */
   tmt_trace_entry trace_entries[4096];
   size_t trace_count = 0;
-  if (!cfg.proof_only && cfg.c_file[0] && cfg.c_test_cmd[0]) {
+  if (remaining_trials > 0 && !cfg.proof_only && cfg.c_file[0] && cfg.c_test_cmd[0]) {
     if (!cfg.quiet) fprintf(stderr, "Running Layer 2 C operand trace baseline...\n");
     trace_count = tmt_c_run_trace_baseline(&cfg, scratch_dir, trace_entries, 4096);
   }
 
-  /* Load baseline & checkpoint if provided */
+  /* Load baseline if provided */
   char baseline_ids[4096][128];
   size_t baseline_count = 0;
   if (cfg.baseline_in[0]) {
     tmt_baseline_load(cfg.baseline_in, baseline_ids, &baseline_count, 4096);
-  }
-
-  /* Compute checkpoint context fingerprint across all inputs + oracle configuration */
-  uint64_t ch = tmt_fnv1a64_init();
-  for (uint32_t fi = 0; fi < file_count; fi++) {
-    ch = tmt_fnv1a64_update(ch, loaded[fi].path, strlen(loaded[fi].path));
-    ch = tmt_fnv1a64_update(ch, loaded[fi].bytes, loaded[fi].len);
-  }
-  ch = tmt_fnv1a64_update(ch, cfg.fstar_args, strlen(cfg.fstar_args));
-  ch = tmt_fnv1a64_update(ch, cfg.test_cmd, strlen(cfg.test_cmd));
-  ch = tmt_fnv1a64_update(ch, cfg.c_file, strlen(cfg.c_file));
-  ch = tmt_fnv1a64_update(ch, cfg.c_test_cmd, strlen(cfg.c_test_cmd));
-  char cfg_bits[64];
-  int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "%u:%d", cfg.z3rlimit, cfg.proof_only ? 1 : 0);
-  if (cbl > 0) ch = tmt_fnv1a64_update(ch, cfg_bits, (size_t)cbl);
-  char ctx_hex[32];
-  snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
-
-  tmt_result_list checkpoint_done = {0};
-  if (cfg.checkpoint_path[0] && tmt_file_exists(cfg.checkpoint_path)) {
-    tmt_checkpoint_load(cfg.checkpoint_path, ctx_hex, &checkpoint_done);
   }
 
   tmt_result_list results = {0};

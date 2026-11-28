@@ -221,6 +221,32 @@ fn is_decl_modifier (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t
   } else { false }
 }
 
+// Check if word is a Pulse proof statement keyword (`fold`, `unfold`, `rewrite`, `assert`).
+fn is_pulse_proof_stmt (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let k_fold = eq4 source size start stop 102uy 111uy 108uy 100uy; // fold
+  let k_unfold = eq6 source size start stop 117uy 110uy 102uy 111uy 108uy 100uy; // unfold
+  let k_assert = eq6 source size start stop 97uy 115uy 115uy 101uy 114uy 116uy; // assert
+  let len = U32.sub stop start;
+  let k_rewrite =
+    if (len = 7ul) {
+      let b0 = L.peek source size start;
+      let b1 = L.peek source size (U32.add start 1ul);
+      let b2 = L.peek source size (U32.add start 2ul);
+      let b3 = L.peek source size (U32.add start 3ul);
+      let b4 = L.peek source size (U32.add start 4ul);
+      let b5 = L.peek source size (U32.add start 5ul);
+      let b6 = L.peek source size (U32.add start 6ul);
+      b0 = 114uy && b1 = 101uy && b2 = 119uy && b3 = 114uy && b4 = 105uy && b5 = 116uy && b6 = 101uy
+    } else { false };
+  k_fold || k_unfold || k_assert || k_rewrite
+}
+
 // Check if word is `invariant` (9) or `decreases` (9).
 fn is_while_spec_kw (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (size:U32.t{U32.v size == Seq.length bytes})
@@ -439,10 +465,14 @@ fn extract_fst
       if (U32.gt bd 0ul) {
         let nb = U32.sub bd 1ul;
         brace_depth := nb;
-        if (reg = 5uy && nb = 0ul) {
+        if ((reg = 5uy || reg = 7uy) && nb = 0ul) {
           region := 0uy;
         };
       };
+      cursor := next1;
+    } else if (c0 = 59uy && reg = 7uy && !paren_depth = 0ul) {
+      // ';' ends a Pulse proof statement (`fold ...;`, `rewrite ...;`, `assert ...;`)
+      region := 5uy;
       cursor := next1;
     } else if (T.is_ident_start c0) {
       let stop = L.scan_ident_end source size next1;
@@ -453,6 +483,7 @@ fn extract_fst
       let is_non_exec = is_non_exec_decl source size at stop;
       let is_spec = is_spec_keyword source size at stop;
       let is_wspec = is_while_spec_kw source size at stop;
+      let is_pproof = is_pulse_proof_stmt source size at stop;
       let is_top_head = (col = 1ul) || !at_decl_head;
 
       if (is_top_head && is_mod) {
@@ -484,20 +515,26 @@ fn extract_fst
         at_decl_head := false;
         cursor := stop;
       } else if (is_top_head && is_non_exec) {
-        region := 1uy; // SPEC_DECL
+        region := 1uy; // SPEC_DECL (`module X = Y`, `type t = ...`, etc.)
         paren_depth := 0ul;
         brace_depth := 0ul;
-        expect_bind_eq := false;
+        expect_bind_eq := true;
         at_decl_head := false;
         cursor := stop;
-      } else if (reg = 2uy && is_spec) {
-        // `let foo ... : Lemma ...` or `: prop` -> mark as spec decl
+      } else if (reg = 2uy && !paren_depth = 0ul && is_spec) {
+        // Only treat `Lemma`/`prop`/`slprop`/`Ghost`/`GTot` outside `( ... )` parameter lists as spec-only!
+        // This preserves Pulse `let rec f (input:tape) (#frame:slprop) : Tot (stt ...) = ...`.
         region := 1uy;
         at_decl_head := false;
         cursor := stop;
       } else if (reg = 5uy && is_wspec) {
         // `invariant` or `decreases` inside Pulse fn
         region := 6uy;
+        at_decl_head := false;
+        cursor := stop;
+      } else if (reg = 5uy && is_pproof) {
+        // Pulse proof statement (`fold`, `unfold`, `rewrite`, `assert`) inside fn body
+        region := 7uy;
         at_decl_head := false;
         cursor := stop;
       } else if (in_exec && is_let) {

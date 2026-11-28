@@ -239,6 +239,40 @@ static void test_decl_modifiers_and_long_finding_id(void) {
   puts("PASS: decl modifiers (private/inline_for_extraction) & long finding ID");
 }
 
+static void test_pulsec_dogfood_regressions(void) {
+  /* 1. `let rec` with `(#frame:slprop)` parameter MUST be extracted; `: slprop` return MUST be skipped!
+     2. Pulse `fold (...)` statement inside `fn` MUST be skipped!
+     3. `--include-specs` MUST NOT mutate `module U8 = FStar.UInt8`! */
+  const char *src =
+    "module PulsecReg\n#lang-pulse\n"
+    "module U32 = FStar.UInt32\n"
+    "let ready (x:U32.t) : slprop = pure (U32.lt x 10ul)\n"
+    "let rec scan (x:U32.t) (#frame:slprop) : Tot bool =\n"
+    "  U32.lt x 5ul\n"
+    "fn step (x:U32.t) requires pure True returns r:U32.t ensures pure True {\n"
+    "  fold (ready 0ul);\n"
+    "  U32.add x 1ul\n"
+    "}\n";
+  TmtPulseTypes_candidate out[64];
+  memset(out, 0, sizeof(out));
+  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, false);
+  bool saw_ready = false, saw_scan_lt = false, saw_fold_lit = false, saw_add = false;
+  for (uint32_t i = 0; i < n; i++) {
+    if (out[i].edit.line == 4) saw_ready = true;
+    if (out[i].edit.line == 6 && out[i].rule_id == 1) saw_scan_lt = true;
+    if (out[i].edit.line == 8) saw_fold_lit = true;
+    if (out[i].edit.line == 9 && out[i].rule_id == 6) saw_add = true;
+  }
+  assert(!saw_ready && saw_scan_lt && !saw_fold_lit && saw_add);
+
+  /* With include_specs=true, `module U32 = FStar.UInt32` (line 3) must NOT emit `=` -> `<>` */
+  uint32_t n_spec = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, true);
+  for (uint32_t i = 0; i < n_spec; i++) {
+    assert(!(out[i].edit.line == 3 && out[i].rule_id == 3));
+  }
+  puts("PASS: pulsec dogfood regressions (slprop param, fold stmt, module alias)");
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -247,6 +281,7 @@ int main(int argc, char **argv) {
   test_flip_involution();
   test_c_probe_scanner();
   test_decl_modifiers_and_long_finding_id();
+  test_pulsec_dogfood_regressions();
   test_pict_lexer(argv[1]);
   test_pict_interval_verdict(argv[2]);
   puts("ALL CORE UNIT TESTS PASSED");

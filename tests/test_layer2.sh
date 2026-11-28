@@ -117,4 +117,22 @@ if "$BIN" analyze --quiet --fstar /nonexistent/fstar.exe --cache-dir "$SCRATCH/f
   exit 1
 fi
 
+# Unknown --only-rule must fail with exit 1
+if "$BIN" list --only-rule nonexistent-rule fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
+  echo "FAIL: unknown --only-rule succeeded" >&2
+  exit 1
+fi
+
+# Broken --test-cmd must fail baseline pre-check with exit 1
+if "$BIN" analyze --quiet --z3rlimit 20 --lines fixtures/ThresholdDemo.fst:10-10 \
+     --test-cmd 'exit 1' fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
+  echo "FAIL: broken --test-cmd succeeded" >&2
+  exit 1
+fi
+
+# Relative vs absolute path must produce identical finding IDs
+ID_REL=$("$BIN" list --format json --fn is_adult_weak fixtures/ThresholdDemo.fst | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["count"]==3; print(d["candidates"][0]["id"])')
+ID_ABS=$("$BIN" list --format json --fn is_adult_weak "$(pwd)/fixtures/ThresholdDemo.fst" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["count"]==3; print(d["candidates"][0]["id"])')
+test "$ID_REL" = "$ID_ABS"
+
 echo "ALL LAYER 2 TESTS PASSED"

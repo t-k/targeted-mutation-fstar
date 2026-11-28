@@ -140,8 +140,13 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       return true;
     } else if (strcmp(a, "--list") == 0) {
       cfg->cmd_list = true;
+    } else if (strcmp(a, "--list-rules") == 0) {
+      cfg->cmd_list_rules = true;
+      return true;
     } else if (strcmp(a, "--proof-only") == 0) {
       cfg->proof_only = true;
+    } else if (strcmp(a, "--fast-fn") == 0) {
+      cfg->fast_fn = true;
     } else if (strcmp(a, "--include-specs") == 0) {
       cfg->include_specs = true;
     } else if (strcmp(a, "--fail-on-gaps") == 0) {
@@ -174,6 +179,21 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->z3rlimit = (uint32_t)strtoul(argv[++i], NULL, 10);
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = (uint32_t)strtoul(argv[++i], NULL, 10);
+      cfg->timeout_explicit = true;
+    } else if (strcmp(a, "--profile") == 0 && i + 1 < argc) {
+      const char *prof = argv[++i];
+      if (strcmp(prof, "logic") == 0) {
+        if (cfg->exclude_rule_count < TMT_MAX_RULES) {
+          snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "int-literal-threshold/v1");
+        }
+      } else if (strcmp(prof, "all") != 0) {
+        snprintf(err, err_cap, "unknown --profile '%s' (expected all|logic)", prof);
+        return false;
+      }
+    } else if (strcmp(a, "--fn") == 0 && i + 1 < argc) {
+      if (cfg->fn_filter_count < 32) {
+        snprintf(cfg->fn_filters[cfg->fn_filter_count++], 128, "%s", argv[++i]);
+      } else { i++; }
     } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--concurrency") == 0) && i + 1 < argc) {
       uint32_t c = (uint32_t)strtoul(argv[++i], NULL, 10);
       cfg->concurrency = c > 0 ? c : 1;
@@ -186,13 +206,23 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--checkpoint") == 0 && i + 1 < argc) {
       snprintf(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), "%s", argv[++i]);
     } else if (strcmp(a, "--exclude-rule") == 0 && i + 1 < argc) {
+      const char *rname = argv[++i];
+      if (!tmt_is_valid_rule_name(rname)) {
+        snprintf(err, err_cap, "unknown rule '%s' (run --list-rules to see valid rules)", rname);
+        return false;
+      }
       if (cfg->exclude_rule_count < TMT_MAX_RULES) {
-        snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "%s", argv[++i]);
-      } else { i++; }
+        snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "%s", rname);
+      }
     } else if (strcmp(a, "--only-rule") == 0 && i + 1 < argc) {
+      const char *rname = argv[++i];
+      if (!tmt_is_valid_rule_name(rname)) {
+        snprintf(err, err_cap, "unknown rule '%s' (run --list-rules to see valid rules)", rname);
+        return false;
+      }
       if (cfg->only_rule_count < TMT_MAX_RULES) {
-        snprintf(cfg->only_rules[cfg->only_rule_count++], 64, "%s", argv[++i]);
-      } else { i++; }
+        snprintf(cfg->only_rules[cfg->only_rule_count++], 64, "%s", rname);
+      }
     } else if (strcmp(a, "--lines") == 0 && i + 1 < argc) {
       if (cfg->line_filter_count >= TMT_MAX_LINE_FILTERS ||
           !parse_line_filter(argv[++i], &cfg->line_filters[cfg->line_filter_count])) {
@@ -274,20 +304,24 @@ void tmt_print_help(FILE *out) {
     "  --cache-dir DIR         Reuse existing baseline .checked cache directory\n"
     "  --fstar-args ARGS       Extra flags for fstar.exe (e.g. \"--warn_error -288\")\n"
     "  --z3rlimit N            Z3 rlimit per mutant trial (default: 20)\n"
-    "  --timeout SEC           Per-trial timeout in seconds (default: 30)\n"
+    "  --timeout SEC           Per-trial timeout in seconds (default: auto >= 30s / 2x baseline)\n"
     "  -j, --concurrency N     Parallel workers (default: 2)\n"
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
+    "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
     "  --c-file PATH           Layer 2 KaRaMeL-extracted C file for operand tracing\n"
     "  --c-test-cmd CMD        Command running C test binary for operand tracing\n"
     "  --include-specs         Also mutate specification/proof regions\n"
+    "  --profile all|logic     Rule profile (`logic` skips int-literal-threshold noise)\n"
+    "  --fn NAME               Restrict to enclosing top-level fn/let name (repeatable)\n"
     "  --lines FILE:S[-E]      Restrict to line range (repeatable)\n"
     "  --since REV             Restrict to lines changed since Git revision\n"
-    "  --exclude-rule RULE     Exclude mutation rule (repeatable)\n"
+    "  --exclude-rule RULE     Exclude mutation rule (repeatable; see --list-rules)\n"
     "  --only-rule RULE        Run only specified mutation rule (repeatable)\n"
+    "  --list-rules            Print all supported mutation rule names\n"
     "  --shard IDX/TOTAL       Run only shard IDX of TOTAL\n"
     "  --list                  List extracted candidates without running F*\n"
-    "  --format FMT            Output format: text | json | jsonl | sarif\n"
+    "  --format FMT            Output format: text | json | jsonl | sarif (auto: text on TTY, json on pipe)\n"
     "  --baseline FILE         Suppress findings recorded in baseline JSON\n"
     "  --write-baseline FILE   Write current gap finding IDs to baseline JSON\n"
     "  --checkpoint FILE       JSONL checkpoint for crash-safe resume\n"
@@ -295,8 +329,21 @@ void tmt_print_help(FILE *out) {
     "  --fail-on-spec-gaps     Exit 2 when any SPEC GAP remains\n"
     "  -q, --quiet             Suppress progress output on stderr\n"
     "  -V, --version           Print version\n"
-    "  -h, --help              Print this help\n",
+    "  -h, --help              Print this help\n\n"
+    "Rules:\n"
+    "  mach-cmp-boundary/v1, infix-cmp-boundary/v1, equality-negation/v1,\n"
+    "  boolean-op-swap/v1, boolean-literal-flip/v1, mach-arith-swap/v1,\n"
+    "  int-literal-threshold/v1, bitwise-op-swap/v1\n",
     TMT_VERSION);
+}
+
+bool tmt_fn_selected(const tmt_config *cfg, const char *fn_name) {
+  if (cfg->fn_filter_count == 0) return true;
+  if (!fn_name || !fn_name[0]) return false;
+  for (uint32_t i = 0; i < cfg->fn_filter_count; i++) {
+    if (strcmp(cfg->fn_filters[i], fn_name) == 0) return true;
+  }
+  return false;
 }
 
 bool tmt_rule_selected(const tmt_config *cfg, uint32_t rule_id) {

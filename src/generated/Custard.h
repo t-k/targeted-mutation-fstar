@@ -178,6 +178,14 @@ TmtPulseExtractor_is_while_spec_kw(
   uint32_t stop
 );
 
+bool
+TmtPulseExtractor_is_pulse_proof_stmt(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+);
+
 void
 TmtPulseExtractor_emit_candidate(
   TmtPulseTypes_candidate *output,

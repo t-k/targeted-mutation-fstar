@@ -148,10 +148,13 @@ static void emit_text(const tmt_result_list *results, FILE *out) {
             r->mutant.cand.edit.line, r->mutant.cand.edit.col,
             tmt_rule_name(r->mutant.cand.rule_id),
             r->mutant.original_text, r->mutant.replacement_text);
+    if (r->mutant.source_line[0]) {
+      fprintf(out, "  | %s\n", r->mutant.source_line);
+    }
     if (r->verdict == 2) {
       fprintf(out, "  F* proof accepted the mutated implementation%s\n",
               r->test_failed ? " (caught by Layer 2 test)" : "");
-      fprintf(out, "  strengthen `ensures` / refinement contract to reject this change\n");
+      fprintf(out, "  strengthen `ensures` / refinement contract (or suppress if equivalent: `// tmt:ignore equivalent`)\n");
     } else if (r->verdict == 3 && r->has_witness) {
       fprintf(out, "  F* proof and tests accepted mutant; missing witness input = %lld\n",
               (long long)r->witness_val);

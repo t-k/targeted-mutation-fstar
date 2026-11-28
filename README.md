@@ -55,11 +55,17 @@ FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
 ## Usage
 
 ```sh
-# Preview extracted mutation candidates without running F*
-./build/targeted-mutation-pulse list src/fstar
+# Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe)
+./build/targeted-mutation-pulse list --format text src/fstar
 
-# Layer 1: F* proof oracle with 4 parallel workers
+# List all supported mutation rule names
+./build/targeted-mutation-pulse --list-rules
+
+# Layer 1: F* proof oracle with 4 parallel workers (auto-builds topological dependency .checked cache)
 ./build/targeted-mutation-pulse analyze -I src/fstar --z3rlimit 20 -j 4 src/fstar/TmtPulseInterval.fst
+
+# Focus on a specific function and skip literal-threshold noise (`--profile logic`), with fast per-fn verification
+./build/targeted-mutation-pulse analyze -I proof/fstar --fn unicode_line_separator --profile logic --fast-fn proof/fstar/TmtPulseScan.fst
 
 # Layer 1 + Layer 2: test PROOF_SURVIVED mutants and emit SARIF 2.1.0 for CI
 ./build/targeted-mutation-pulse analyze -I proof/fstar \
