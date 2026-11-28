@@ -1,0 +1,5 @@
+Format: Text, Json, Jsonl, Sarif
+Shard: All, FirstHalf, SecondHalf
+Baseline: None, Match, NoMatch
+Checkpoint: Fresh, ResumePartial, ResumeComplete
+FailGate: Off, FailOnGaps, FailOnSpecGaps

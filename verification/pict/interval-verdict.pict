@@ -1,0 +1,8 @@
+Op: LT, LE, GT, GE
+ObservedEq: True, False
+GapBelow: Open, Tight, NoBelow
+GapAbove: Open, Tight, NoAbove
+ProofResult: Killed, Passed, Timeout
+TestMode: ProofOnly, TestFailed, TestPassed
+
+IF [ProofResult] <> "Passed" THEN [TestMode] = "ProofOnly";

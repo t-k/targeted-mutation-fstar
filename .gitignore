@@ -1,0 +1,24 @@
+# Local agent & tool artifacts
+CLAUDE.local.md
+AGENTS.override.md
+.superpowers/
+docs/superpowers/
+docs.local/
+.worktree/
+
+# Build & verification caches
+build/
+*.checked
+*.krml
+*.o
+*.d
+*.a
+*.dylib
+*.so
+.tmt-checkpoint.jsonl
+states/
+
+# OS & editor files
+.DS_Store
+*.swp
+*~

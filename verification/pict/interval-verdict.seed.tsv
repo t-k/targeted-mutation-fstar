@@ -1,0 +1,7 @@
+Op	ObservedEq	GapBelow	GapAbove	ProofResult	TestMode
+GE	False	Open	Tight	Passed	TestPassed
+GE	True	Tight	Tight	Passed	TestPassed
+LT	False	Tight	Open	Passed	TestPassed
+LE	False	Open	Open	Passed	TestFailed
+GT	True	NoBelow	NoAbove	Killed	ProofOnly
+GE	False	Open	Open	Timeout	ProofOnly

@@ -1,0 +1,5 @@
+Format	Shard	Baseline	Checkpoint	FailGate
+Text	All	None	Fresh	Off
+Json	All	None	Fresh	FailOnGaps
+Sarif	FirstHalf	Match	ResumePartial	FailOnSpecGaps
+Jsonl	SecondHalf	NoMatch	ResumeComplete	Off

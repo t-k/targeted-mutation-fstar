@@ -1,0 +1,7 @@
+LangMode: Pulse, PureFStar
+Region: FnBody, LetBody, Requires, Ensures, Invariant, Lemma, TypeDecl, LineComment, NestedBlockComment, StringLiteral, CharLiteral, TypeVar
+Construct: MachCmp, InfixCmp, Equality, BoolOp, BoolLit, MachArith, IntLit
+Ignore: None, SameLine, PrevLine
+
+IF [LangMode] = "PureFStar" THEN [Region] <> "FnBody" AND [Region] <> "Invariant";
+IF [Region] = "TypeVar" THEN [Construct] = "InfixCmp" OR [Construct] = "Equality";

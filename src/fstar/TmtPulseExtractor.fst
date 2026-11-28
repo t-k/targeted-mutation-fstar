@@ -1,0 +1,586 @@
+module TmtPulseExtractor
+#lang-pulse
+
+open Pulse.Lib.Pervasives
+open Pulse.Lib.Array
+module U8 = FStar.UInt8
+module U32 = FStar.UInt32
+module Size = FStar.SizeT
+module Seq = FStar.Seq
+module T = TmtPulseTypes
+module L = TmtPulseLexer
+
+// Helper: check if source[start..stop) equals 2-byte ASCII literal (c0, c1).
+fn eq2 (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size})
+  (c0 c1:U8.t) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  if (U32.sub stop start = 2ul) {
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    b0 = c0 && b1 = c1
+  } else { false }
+}
+
+fn eq3 (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size})
+  (c0 c1 c2:U8.t) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  if (U32.sub stop start = 3ul) {
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    b0 = c0 && b1 = c1 && b2 = c2
+  } else { false }
+}
+
+fn eq4 (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size})
+  (c0 c1 c2 c3:U8.t) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  if (U32.sub stop start = 4ul) {
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    b0 = c0 && b1 = c1 && b2 = c2 && b3 = c3
+  } else { false }
+}
+
+fn eq5 (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size})
+  (c0 c1 c2 c3 c4:U8.t) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  if (U32.sub stop start = 5ul) {
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    let b4 = L.peek source size (U32.add start 4ul);
+    b0 = c0 && b1 = c1 && b2 = c2 && b3 = c3 && b4 = c4
+  } else { false }
+}
+
+fn eq6 (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size})
+  (c0 c1 c2 c3 c4 c5:U8.t) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  if (U32.sub stop start = 6ul) {
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    let b4 = L.peek source size (U32.add start 4ul);
+    let b5 = L.peek source size (U32.add start 5ul);
+    b0 = c0 && b1 = c1 && b2 = c2 && b3 = c3 && b4 = c4 && b5 = c5
+  } else { false }
+}
+
+// Classify machine-integer module alias (U8, U16, U32, U64, I8, I16, I32, I64, Size).
+fn is_mach_int_mod (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let u8 = eq2 source size start stop 85uy 56uy;
+  let i8 = eq2 source size start stop 73uy 56uy;
+  let u16 = eq3 source size start stop 85uy 49uy 54uy;
+  let u32 = eq3 source size start stop 85uy 51uy 50uy;
+  let u64 = eq3 source size start stop 85uy 54uy 52uy;
+  let i16 = eq3 source size start stop 73uy 49uy 54uy;
+  let i32 = eq3 source size start stop 73uy 51uy 50uy;
+  let i64 = eq3 source size start stop 73uy 54uy 52uy;
+  let sz = eq4 source size start stop 83uy 105uy 122uy 101uy;
+  u8 || i8 || u16 || u32 || u64 || i16 || i32 || i64 || sz
+}
+
+// Classify member name after `<MachMod>.`: returns kind_id (0ul if not a mutable operator).
+fn classify_mach_op (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns kind:U32.t
+  ensures pts_to source #p bytes
+{
+  if (eq2 source size start stop 108uy 116uy) { T.kind_lt }        // lt
+  else if (eq3 source size start stop 108uy 116uy 101uy) { T.kind_le } // lte
+  else if (eq2 source size start stop 103uy 116uy) { T.kind_gt }       // gt
+  else if (eq3 source size start stop 103uy 116uy 101uy) { T.kind_ge } // gte
+  else if (eq3 source size start stop 97uy 100uy 100uy) { T.kind_add } // add
+  else if (eq3 source size start stop 115uy 117uy 98uy) { T.kind_sub } // sub
+  else if (eq3 source size start stop 109uy 117uy 108uy) { T.kind_mul } // mul
+  else if (eq3 source size start stop 100uy 105uy 118uy) { T.kind_div } // div
+  else if (eq6 source size start stop 108uy 111uy 103uy 97uy 110uy 100uy) { T.kind_logand } // logand
+  else if (eq5 source size start stop 108uy 111uy 103uy 111uy 114uy) { T.kind_logor } // logor
+  else { 0ul }
+}
+
+// Check if word is a spec-only keyword (Lemma, GTot, Ghost, prop, slprop).
+fn is_spec_keyword (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let k_lemma = eq5 source size start stop 76uy 101uy 109uy 109uy 97uy; // Lemma
+  let k_gtot = eq4 source size start stop 71uy 84uy 111uy 116uy;       // GTot
+  let k_ghost = eq5 source size start stop 71uy 104uy 111uy 115uy 116uy; // Ghost
+  let k_prop = eq4 source size start stop 112uy 114uy 111uy 112uy;     // prop
+  let k_slprop = eq6 source size start stop 115uy 108uy 112uy 114uy 111uy 112uy; // slprop
+  k_lemma || k_gtot || k_ghost || k_prop || k_slprop
+}
+
+// Check if word is a top-level non-executable declaration keyword (type, noeq, val, module, open, assume, unfold).
+fn is_non_exec_decl (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let k_type = eq4 source size start stop 116uy 121uy 112uy 101uy;     // type
+  let k_noeq = eq4 source size start stop 110uy 111uy 101uy 113uy;     // noeq
+  let k_val = eq3 source size start stop 118uy 97uy 108uy;             // val
+  let k_mod = eq6 source size start stop 109uy 111uy 100uy 117uy 108uy 101uy; // module
+  let k_open = eq4 source size start stop 111uy 112uy 101uy 110uy;     // open
+  let k_assume = eq6 source size start stop 97uy 115uy 115uy 117uy 109uy 101uy; // assume
+  let k_unfold = eq6 source size start stop 117uy 110uy 102uy 111uy 108uy 100uy; // unfold
+  k_type || k_noeq || k_val || k_mod || k_open || k_assume || k_unfold
+}
+
+// Check if word is `invariant` (9) or `decreases` (9).
+fn is_while_spec_kw (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  if (U32.sub stop start = 9ul) {
+    let b0 = L.peek source size start;
+    let b1 = L.peek source size (U32.add start 1ul);
+    let b2 = L.peek source size (U32.add start 2ul);
+    let b3 = L.peek source size (U32.add start 3ul);
+    let b4 = L.peek source size (U32.add start 4ul);
+    let b5 = L.peek source size (U32.add start 5ul);
+    let b6 = L.peek source size (U32.add start 6ul);
+    let b7 = L.peek source size (U32.add start 7ul);
+    let b8 = L.peek source size (U32.add start 8ul);
+    let is_inv = b0 = 105uy && b1 = 110uy && b2 = 118uy && b3 = 97uy && b4 = 114uy &&
+                 b5 = 105uy && b6 = 97uy && b7 = 110uy && b8 = 116uy;
+    let is_dec = b0 = 100uy && b1 = 101uy && b2 = 99uy && b3 = 114uy && b4 = 101uy &&
+                 b5 = 97uy && b6 = 115uy && b7 = 101uy && b8 = 115uy;
+    is_inv || is_dec
+  } else { false }
+}
+
+// Emit a candidate if `cond` is true and capacity allows.
+fn emit_candidate
+  (output:array T.candidate) (#cands:FStar.Ghost.erased (Seq.seq T.candidate))
+  (capacity:U32.t{U32.v capacity == Seq.length cands})
+  (count_ref:ref U32.t) (#cur_count:FStar.Ghost.erased U32.t)
+  (cond:bool)
+  (cand:T.candidate)
+  requires pts_to output cands ** pts_to count_ref cur_count ** pure (U32.v cur_count <= U32.v capacity)
+  returns _:unit
+  ensures exists* (cands':Seq.seq T.candidate) (n':U32.t).
+    pts_to output cands' ** pts_to count_ref n' **
+    pure (Seq.length cands' == U32.v capacity /\ U32.v n' <= U32.v capacity)
+{
+  pts_to_len output;
+  let n = !count_ref;
+  if (cond && U32.lt n capacity) {
+    output.(Size.uint32_to_sizet n) <- cand;
+    count_ref := U32.add n 1ul;
+  }
+}
+
+// Mark all already-emitted candidates on `target_line` as ignored (handles same-line `// tmt:ignore`).
+fn mark_line_ignored
+  (output:array T.candidate) (#cands:FStar.Ghost.erased (Seq.seq T.candidate))
+  (capacity:U32.t{U32.v capacity == Seq.length cands})
+  (count:U32.t{U32.v count <= U32.v capacity})
+  (target_line:U32.t)
+  requires pts_to output cands
+  returns marked_any:bool
+  ensures exists* (cands':Seq.seq T.candidate).
+    pts_to output cands' ** pure (Seq.length cands' == U32.v capacity)
+{
+  pts_to_len output;
+  let mut idx = count;
+  let mut any = false;
+  while (
+    let i = !idx;
+    U32.gt i 0ul
+  )
+  invariant exists* (i:U32.t) (a:bool) (cs:Seq.seq T.candidate).
+    pts_to idx i ** pts_to any a ** pts_to output cs ** pure (
+      U32.v i <= U32.v count /\ Seq.length cs == U32.v capacity)
+  decreases (U32.v !idx)
+  {
+    let i = U32.sub !idx 1ul;
+    let c = output.(Size.uint32_to_sizet i);
+    if (c.edit.line = target_line) {
+      output.(Size.uint32_to_sizet i) <- { c with ignored = true };
+      any := true;
+      idx := i;
+    } else {
+      idx := 0ul;
+    }
+  };
+  !any
+}
+
+// Region state constants:
+// 0 = TOP, 1 = SPEC_DECL, 2 = LET_SIG, 3 = FN_HEADER, 4 = EXEC_LET, 5 = EXEC_FN, 6 = WHILE_SPEC
+
+// Verified single-pass F*/Pulse mutation candidate extractor.
+// Guarantees memory safety, termination, and `count <= capacity`.
+fn extract_fst
+  (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes /\ U32.v size <= 16777216})
+  (output:array T.candidate) (#cands:FStar.Ghost.erased (Seq.seq T.candidate))
+  (capacity:U32.t{U32.v capacity == Seq.length cands})
+  (include_specs:bool)
+  (#p:perm)
+  requires pts_to source #p bytes ** pts_to output cands
+  returns count:U32.t
+  ensures exists* (cands':Seq.seq T.candidate).
+    pts_to source #p bytes ** pts_to output cands' **
+    pure (Seq.length cands' == U32.v capacity /\ U32.v count <= U32.v capacity)
+{
+  let mut cursor : U32.t = 0ul;
+  let mut line : U32.t = 1ul;
+  let mut line_start : U32.t = 0ul;
+  let mut count_ref : U32.t = 0ul;
+  let mut region : U8.t = 0uy;
+  let mut paren_depth : U32.t = 0ul;
+  let mut brace_depth : U32.t = 0ul;
+  let mut expect_bind_eq : bool = false;
+  let mut ignore_line : U32.t = 0ul;
+
+  while (U32.lt !cursor size)
+  invariant exists* (at:U32.t) (ln:U32.t) (ls:U32.t) (cnt:U32.t) (reg:U8.t)
+                    (pd:U32.t) (bd:U32.t) (eb:bool) (igl:U32.t) (cs:Seq.seq T.candidate).
+    pts_to cursor at ** pts_to line ln ** pts_to line_start ls **
+    pts_to count_ref cnt ** pts_to region reg **
+    pts_to paren_depth pd ** pts_to brace_depth bd **
+    pts_to expect_bind_eq eb ** pts_to ignore_line igl **
+    pts_to source #p bytes ** pts_to output cs **
+    pure (U32.v at <= U32.v size /\ U32.v ls <= U32.v at /\
+          U32.v ln <= U32.v at + 1 /\
+          U32.v cnt <= U32.v capacity /\ Seq.length cs == U32.v capacity)
+  decreases (U32.v size - U32.v !cursor)
+  {
+    let at = !cursor;
+    let c0 = L.peek source size at;
+    let next1 = U32.add at 1ul;
+    let c1 = L.peek source size next1;
+    let ln = !line;
+    let ls = !line_start;
+    let col = U32.add (U32.sub at ls) 1ul;
+    let reg = !region;
+    let in_exec = include_specs || reg = 4uy || reg = 5uy;
+    let is_ign = (!ignore_line = ln);
+
+    if (c0 = 10uy) {
+      // Newline
+      line := U32.add ln 1ul;
+      line_start := next1;
+      cursor := next1;
+    } else if (c0 = 32uy || c0 = 9uy || c0 = 13uy) {
+      cursor := next1;
+    } else if (c0 = 47uy && c1 = 47uy && U32.lt next1 size) {
+      // Line comment `// ...`
+      let stop = L.skip_line_comment source size (U32.add at 2ul);
+      let has_ign = L.contains_tmt_ignore source size at stop;
+      if (has_ign) {
+        let marked = mark_line_ignored output capacity !count_ref ln;
+        if (not marked) { ignore_line := U32.add ln 1ul; };
+      };
+      cursor := stop;
+    } else if (c0 = 40uy && c1 = 42uy && U32.lt next1 size) {
+      // Nested block comment `(* ... *)`
+      let stop = L.skip_nested_block_comment source size (U32.add at 2ul);
+      let has_ign = L.contains_tmt_ignore source size at stop;
+      if (has_ign) {
+        let marked = mark_line_ignored output capacity !count_ref ln;
+        if (not marked) { ignore_line := U32.add ln 1ul; };
+      };
+      // Update line count inside block comment
+      let mut scan = at;
+      while (U32.lt !scan stop)
+      invariant exists* (sc:U32.t) (l2:U32.t) (ls2:U32.t).
+        pts_to scan sc ** pts_to line l2 ** pts_to line_start ls2 ** pts_to source #p bytes **
+        pure (U32.v at <= U32.v sc /\ U32.v sc <= U32.v stop /\
+              U32.v ls2 <= U32.v sc /\ U32.v l2 <= U32.v sc + 1)
+      decreases (U32.v stop - U32.v !scan)
+      {
+        let s = !scan;
+        let b = L.peek source size s;
+        if (b = 10uy) {
+          line := U32.add !line 1ul;
+          line_start := U32.add s 1ul;
+        };
+        scan := U32.add s 1ul;
+      };
+      cursor := stop;
+    } else if (c0 = 34uy) {
+      // String literal `"..."`
+      let stop = L.skip_string_literal source size next1;
+      cursor := stop;
+    } else if (c0 = 39uy) {
+      // Character literal `'x'` vs F* type variable `'a`
+      let stop = L.try_skip_char_literal source size at;
+      if (U32.gt stop at) { cursor := stop; }
+      else { cursor := next1; }
+    } else if (c0 = 40uy) {
+      // '('
+      let pd = !paren_depth;
+      if (U32.lt pd 1000000ul) { paren_depth := U32.add pd 1ul; };
+      cursor := next1;
+    } else if (c0 = 41uy) {
+      // ')'
+      let pd = !paren_depth;
+      if (U32.gt pd 0ul) { paren_depth := U32.sub pd 1ul; };
+      cursor := next1;
+    } else if (c0 = 123uy) {
+      // '{'
+      let bd = !brace_depth;
+      if (reg = 3uy && !paren_depth = 0ul) {
+        // Opening `{` of Pulse `fn` body!
+        region := 5uy;
+        brace_depth := 1ul;
+      } else if (reg = 6uy) {
+        // Opening `{` of Pulse `while` loop body after `invariant`/`decreases`!
+        region := 5uy;
+        if (U32.lt bd 1000000ul) { brace_depth := U32.add bd 1ul; };
+      } else {
+        if (U32.lt bd 1000000ul) { brace_depth := U32.add bd 1ul; };
+      };
+      cursor := next1;
+    } else if (c0 = 125uy) {
+      // '}'
+      let bd = !brace_depth;
+      if (U32.gt bd 0ul) {
+        let nb = U32.sub bd 1ul;
+        brace_depth := nb;
+        if (reg = 5uy && nb = 0ul) {
+          region := 0uy;
+        };
+      };
+      cursor := next1;
+    } else if (T.is_ident_start c0) {
+      let stop = L.scan_ident_end source size next1;
+      let is_let = eq3 source size at stop 108uy 101uy 116uy; // let
+      let is_fn = eq2 source size at stop 102uy 110uy;       // fn
+      let is_non_exec = is_non_exec_decl source size at stop;
+      let is_spec = is_spec_keyword source size at stop;
+      let is_wspec = is_while_spec_kw source size at stop;
+
+      if (col = 1ul && is_let) {
+        region := 2uy; // LET_SIG
+        paren_depth := 0ul;
+        brace_depth := 0ul;
+        expect_bind_eq := false;
+        cursor := stop;
+      } else if (col = 1ul && is_fn) {
+        region := 3uy; // FN_HEADER
+        paren_depth := 0ul;
+        brace_depth := 0ul;
+        expect_bind_eq := false;
+        cursor := stop;
+      } else if (col = 1ul && is_non_exec) {
+        region := 1uy; // SPEC_DECL
+        paren_depth := 0ul;
+        brace_depth := 0ul;
+        expect_bind_eq := false;
+        cursor := stop;
+      } else if (reg = 2uy && is_spec) {
+        // `let foo ... : Lemma ...` or `: prop` -> mark as spec decl
+        region := 1uy;
+        cursor := stop;
+      } else if (reg = 5uy && is_wspec) {
+        // `invariant` or `decreases` inside Pulse fn
+        region := 6uy;
+        cursor := stop;
+      } else if (in_exec && is_let) {
+        // Local `let x = ...` or `let mut x = ...`
+        expect_bind_eq := true;
+        cursor := stop;
+      } else if (in_exec && eq4 source size at stop 116uy 114uy 117uy 101uy) {
+        // `true` -> `false`
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_boolean_literal_flip T.kind_true T.kind_false sp is_ign);
+        cursor := stop;
+      } else if (in_exec && eq5 source size at stop 102uy 97uy 108uy 115uy 101uy) {
+        // `false` -> `true`
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_boolean_literal_flip T.kind_false T.kind_true sp is_ign);
+        cursor := stop;
+      } else if (in_exec && is_mach_int_mod source size at stop &&
+                 U32.lt stop size && L.peek source size stop = 46uy) {
+        // Qualified machine-int operator e.g. `U32.lt`, `U32.add`, `Size.lte`
+        let member_start = U32.add stop 1ul;
+        if (U32.lt member_start size && T.is_ident_start (L.peek source size member_start)) {
+          let member_stop = L.scan_ident_end source size (U32.add member_start 1ul);
+          let kind = classify_mach_op source size member_start member_stop;
+          let rule =
+            if (U32.lte kind 4ul) { T.rule_mach_cmp_boundary }
+            else if (U32.lte kind 14ul) { T.rule_mach_arith_swap }
+            else { T.rule_bitwise_op_swap };
+          let mcol = U32.add (U32.sub member_start ls) 1ul;
+          let sp : T.span = { first = member_start; last = member_stop; line = ln; col = mcol };
+          emit_candidate output capacity count_ref (U32.gt kind 0ul)
+            (T.make_candidate rule kind (T.flip_kind kind) sp is_ign);
+          cursor := member_stop;
+        } else {
+          cursor := stop;
+        }
+      } else {
+        cursor := stop;
+      }
+    } else if (in_exec && T.is_digit c0) {
+      // Suffixed integer literal e.g. `1ul`, `226uy`, `0sz` -> emit threshold dec/inc
+      let stop = L.scan_int_literal_end source size next1;
+      let last_ch = L.peek source size (U32.sub stop 1ul);
+      let is_typed_lit =
+        U32.gt stop next1 &&
+        (last_ch = 108uy || last_ch = 121uy || last_ch = 115uy || last_ch = 76uy || last_ch = 122uy);
+      let sp : T.span = { first = at; last = stop; line = ln; col = col };
+      emit_candidate output capacity count_ref is_typed_lit
+        (T.make_candidate T.rule_int_literal_threshold T.kind_threshold_dec T.kind_threshold_dec sp is_ign);
+      emit_candidate output capacity count_ref is_typed_lit
+        (T.make_candidate T.rule_int_literal_threshold T.kind_threshold_inc T.kind_threshold_inc sp is_ign);
+      cursor := stop;
+    } else if (c0 = 61uy) {
+      // '='
+      if (c1 = 61uy && U32.lt next1 size) {
+        // '==' (propositional equality, skip)
+        cursor := U32.add at 2ul;
+      } else if (c1 = 62uy && U32.lt next1 size) {
+        // '=>'
+        cursor := U32.add at 2ul;
+      } else if (reg = 2uy && !paren_depth = 0ul && !brace_depth = 0ul) {
+        // Top-level `let f ... =` transitions to EXEC_LET!
+        region := 4uy;
+        cursor := next1;
+      } else if (!expect_bind_eq) {
+        expect_bind_eq := false;
+        cursor := next1;
+      } else if (in_exec && !brace_depth = 0ul) {
+        // Equality comparison `a = b` (or `=^`)
+        let op_end = if (c1 = 94uy && U32.lt next1 size) { U32.add at 2ul } else { next1 };
+        let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_equality_negation T.kind_eq T.kind_neq sp is_ign);
+        cursor := op_end;
+      } else if (in_exec && reg = 5uy) {
+        // Inside Pulse fn body `{ ... }`: `=` is equality comparison (assignments use `:=`)
+        let op_end = if (c1 = 94uy && U32.lt next1 size) { U32.add at 2ul } else { next1 };
+        let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_equality_negation T.kind_eq T.kind_neq sp is_ign);
+        cursor := op_end;
+      } else {
+        cursor := next1;
+      }
+    } else if (c0 = 58uy && c1 = 61uy && U32.lt next1 size) {
+      // ':=' Pulse assignment (not equality)
+      cursor := U32.add at 2ul;
+    } else if (c0 = 45uy && c1 = 62uy && U32.lt next1 size) {
+      // '->' arrow (not '>')
+      cursor := U32.add at 2ul;
+    } else if (c0 = 60uy && c1 = 45uy && U32.lt next1 size) {
+      // '<-' array write (not '<')
+      cursor := U32.add at 2ul;
+    } else if (in_exec && c0 = 60uy) {
+      // '<', '<=', '<>', '<^', '<=^', '<>^'
+      if (c1 = 62uy && U32.lt next1 size) {
+        let next2 = U32.add at 2ul;
+        let op_end = if (U32.lt next2 size && L.peek source size next2 = 94uy) { U32.add at 3ul } else { next2 };
+        let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_equality_negation T.kind_neq T.kind_eq sp is_ign);
+        cursor := op_end;
+      } else if (c1 = 61uy && U32.lt next1 size) {
+        let next2 = U32.add at 2ul;
+        let c2 = L.peek source size next2;
+        if (c2 = 61uy && U32.lt next2 size) {
+          // '<==' skip
+          cursor := U32.add at 3ul;
+        } else {
+          let op_end = if (c2 = 94uy && U32.lt next2 size) { U32.add at 3ul } else { next2 };
+          let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+          emit_candidate output capacity count_ref true
+            (T.make_candidate T.rule_infix_cmp_boundary T.kind_le T.kind_lt sp is_ign);
+          cursor := op_end;
+        }
+      } else {
+        let op_end = if (c1 = 94uy && U32.lt next1 size) { U32.add at 2ul } else { next1 };
+        let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_infix_cmp_boundary T.kind_lt T.kind_le sp is_ign);
+        cursor := op_end;
+      }
+    } else if (in_exec && c0 = 62uy) {
+      // '>', '>=', '>^', '>=^'
+      if (c1 = 61uy && U32.lt next1 size) {
+        let next2 = U32.add at 2ul;
+        let op_end = if (U32.lt next2 size && L.peek source size next2 = 94uy) { U32.add at 3ul } else { next2 };
+        let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_infix_cmp_boundary T.kind_ge T.kind_gt sp is_ign);
+        cursor := op_end;
+      } else {
+        let op_end = if (c1 = 94uy && U32.lt next1 size) { U32.add at 2ul } else { next1 };
+        let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_infix_cmp_boundary T.kind_gt T.kind_ge sp is_ign);
+        cursor := op_end;
+      }
+    } else if (in_exec && c0 = 38uy && c1 = 38uy && U32.lt next1 size) {
+      // '&&' -> '||'
+      let op_end = U32.add at 2ul;
+      let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+      emit_candidate output capacity count_ref true
+        (T.make_candidate T.rule_boolean_op_swap T.kind_and T.kind_or sp is_ign);
+      cursor := op_end;
+    } else if (in_exec && c0 = 124uy && c1 = 124uy && U32.lt next1 size) {
+      // '||' -> '&&'
+      let op_end = U32.add at 2ul;
+      let sp : T.span = { first = at; last = op_end; line = ln; col = col };
+      emit_candidate output capacity count_ref true
+        (T.make_candidate T.rule_boolean_op_swap T.kind_or T.kind_and sp is_ign);
+      cursor := op_end;
+    } else {
+      cursor := next1;
+    }
+  };
+  !count_ref
+}

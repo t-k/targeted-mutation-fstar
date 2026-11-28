@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build native binary and core unit tests
+        run: make build build/test_core
+      - name: Run verified core PICT unit tests
+        run: build/test_core verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+      - name: Verify CLI list/help/version without F*
+        run: |
+          build/targeted-mutation-pulse --version
+          build/targeted-mutation-pulse --help
+          build/targeted-mutation-pulse list --format json fixtures/ThresholdDemo.fst
