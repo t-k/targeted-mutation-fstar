@@ -2,6 +2,24 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.4.0] - 2026-11-29
+
+### Added
+
+- **Full F\* machine-integer syntax coverage in verified Pulse core (`TmtPulseExtractor.fst`)**: Extracts comparisons and operators across fully qualified modules (`FStar.UInt32.gte`, `FStar.SizeT.lte`, etc.), custom module aliases (`module Money = FStar.UInt32` and chained aliases), and opened modules (`open FStar.UInt32` followed by unqualified `gte`), in addition to conventional aliases (`U32.gte`).
+- **Reverse-dependent module re-verification (`--check-dependents`, config `checkDependents`)**: Reuses the `fstar.exe --dep full` dependency graph to re-verify downstream local modules in topological order inside an isolated overlay when a mutant survives its own module, surfacing downstream proof breakage as `PROOF KILLED` and reporting `verificationScope` (`module` vs `module+dependents`) in text and JSON output.
+- **Layer 2 checkpoint invalidation & `--retest` (`--checkpoint-input`, `--retest`)**: Automatically hashes workspace test/build inputs (excluding the tool's own checkpoint and baseline outputs) and explicit `--checkpoint-input` files into the `v4` checkpoint fingerprint so editing C tests invalidates stale `survived` verdicts. `--retest` reuses Layer 1 `proofPassed` verdicts (`proofCtx`) while re-running Layer 2 tests.
+- **Timeout & completion-rate CI gates (`--fail-on-timeout`, `--min-completion-rate PCT`)**: Allows CI to exit `2` when any trial times out or when non-ignored completion rate drops below a configured percentage.
+- **Strict selector validation & `--require-candidates`**: Rejects unknown `--fn` names, unmatched `--lines` files, and out-of-range `--lines` start lines with exit code `1`; suggests closest valid rule names on unknown `--only-rule` / `--exclude-rule`; supports `--require-candidates` to fail with exit code `1` on zero selected candidates.
+- **`list --format jsonl` & explicit `list --format sarif` rejection**: `list` now emits valid JSONL per candidate and rejects `--format sarif` with exit code `1`.
+- **Partial-scope baseline protection (`--replace-baseline`)**: Filtered or empty-scope `--write-baseline` runs now merge and preserve out-of-scope baseline entries and their human-written `reason` strings by default (pass `--replace-baseline` to force full replacement).
+
+### Fixed
+
+- **Layer 2 C trace failure visibility**: Captures stderr and exit code from `--c-test-cmd` (and missing `$TMT_TRACE_OUT`), emits a clear warning on stderr and text output, and records `traceBaselineFailed` and `traceWarning` in JSON reports instead of silently falling back to `survived`.
+- **`fstar.exe --dep full` continuation-line parsing**: Properly handles Makefile backslash-continued dependency lines so topological build order and reverse-dependent resolution work across multi-line dependency lists.
+- **Runnable README examples & Layer 2 Quick Start**: Replaced stale paths in `README.md` with runnable `fixtures/ThresholdDemo.fst` commands and a complete Layer 2 quick start.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added

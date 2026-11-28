@@ -159,4 +159,137 @@ assert "0000000000000000" not in open(stale_cp).read()
 print("PASS: v0.3.0 dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 5: v0.4.0 dogfood fixes (list formats, selector validation, syntax forms, --check-dependents, partial baseline merge) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path, scratch = sys.argv[1], sys.argv[2]
+
+# 1. ISSUE-002: list --format jsonl emits valid JSONL; list --format sarif exits 1
+res = subprocess.run([bin_path, "list", "--format", "jsonl", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+lines = [l for l in res.stdout.strip().splitlines() if l.strip()]
+assert len(lines) >= 6
+for l in lines:
+    obj = json.loads(l)
+    assert "id" in obj and "rule" in obj and "file" in obj
+
+res = subprocess.run([bin_path, "list", "--format", "sarif", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "sarif" in res.stderr.lower(), (res.returncode, res.stderr)
+
+# 2. ISSUE-003 + cross-language: --fn typo, --lines missing file, --lines out of range, --only-rule suggestion, --require-candidates
+res = subprocess.run([bin_path, "analyze", "--fn", "is_adult_wek", "--fail-on-gaps", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "not found" in res.stderr, (res.returncode, res.stderr)
+
+res = subprocess.run([bin_path, "list", "--lines", "MissingFile.fst:1", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "did not match" in res.stderr, (res.returncode, res.stderr)
+
+res = subprocess.run([bin_path, "list", "--lines", "fixtures/ThresholdDemo.fst:999", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "exceeds file length" in res.stderr, (res.returncode, res.stderr)
+
+res = subprocess.run([bin_path, "list", "--only-rule", "mach-cmp-boundry", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "Did you mean" in res.stderr and "mach-cmp-boundary/v1" in res.stderr, (res.returncode, res.stderr)
+
+res = subprocess.run([bin_path, "list", "--since", "HEAD", "--require-candidates", "fixtures/ThresholdDemo.fst"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "zero mutation candidates" in res.stderr, (res.returncode, res.stderr)
+
+# 3. ISSUE-006: all 4 F* syntax forms extracted
+syn_fst = os.path.join(scratch, "SyntaxForms.fst")
+with open(syn_fst, "w") as f:
+    f.write(
+        "module SyntaxForms\n"
+        "module Money = FStar.UInt32\n"
+        "open FStar.UInt32\n"
+        "let qualified (a: Money.t) : Tot bool = FStar.UInt32.gte a 5000ul\n"
+        "let aliased (a: Money.t) : Tot bool = Money.gte a 5000ul\n"
+        "let opened (a: Money.t) : Tot bool = gte a 5000ul\n"
+        "module U32 = FStar.UInt32\n"
+        "let conventional (a: U32.t) : Tot bool = U32.gte a 5000ul\n"
+    )
+res = subprocess.run([bin_path, "list", "--format", "json", "--only-rule", "mach-cmp-boundary/v1", syn_fst],
+                     capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+cands = json.loads(res.stdout)["candidates"]
+assert len(cands) == 4, f"expected 4 mach-cmp-boundary candidates, got {len(cands)}: {cands}"
+
+# 4. Partial-scope --write-baseline preserves out-of-scope entries & reasons
+partial_base = os.path.join(scratch, "partial_base.json")
+with open(os.path.join(scratch, "base.json")) as src, open(partial_base, "w") as dst:
+    dst.write(src.read())
+b_before = json.load(open(partial_base))
+assert len(b_before["findings"]) >= 2
+b_before["findings"][-1]["reason"] = "keep out-of-scope reason"
+with open(partial_base, "w") as f:
+    json.dump(b_before, f)
+kept_id = b_before["findings"][-1]["id"]
+
+res = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json",
+    "--fn", "is_adult_strong",
+    "--baseline", partial_base, "--write-baseline", partial_base,
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+b_after = json.load(open(partial_base))
+ids_after = {x["id"]: x["reason"] for x in b_after["findings"]}
+assert kept_id in ids_after and ids_after[kept_id] == "keep out-of-scope reason", b_after
+
+# 5. ISSUE-004: --check-dependents catches mutant that breaks downstream caller proof
+dep_dir = os.path.join(scratch, "dep_case")
+os.makedirs(dep_dir, exist_ok=True)
+with open(os.path.join(dep_dir, "Policy.fst"), "w") as f:
+    f.write(
+        "module Policy\n"
+        "module U32 = FStar.UInt32\n"
+        "let free_ship (amount: U32.t) : bool = U32.gte amount 5000ul\n"
+    )
+with open(os.path.join(dep_dir, "Caller.fst"), "w") as f:
+    f.write(
+        "module Caller\n"
+        "module U32 = FStar.UInt32\n"
+        "open Policy\n"
+        "let boundary_is_free () : Lemma (free_ship 5000ul == true) = ()\n"
+    )
+res_mod = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--z3rlimit", "20", "-j", "1",
+    "--only-rule", "mach-cmp-boundary/v1",
+    os.path.join(dep_dir, "Policy.fst"), os.path.join(dep_dir, "Caller.fst")
+], capture_output=True, text=True)
+assert res_mod.returncode == 0, res_mod.stderr
+d_mod = json.loads(res_mod.stdout)
+assert d_mod["verificationScope"] == "module"
+assert d_mod["summary"]["specGap"] == 1, d_mod
+
+res_dep = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--z3rlimit", "20", "-j", "1",
+    "--check-dependents", "--only-rule", "mach-cmp-boundary/v1",
+    os.path.join(dep_dir, "Policy.fst"), os.path.join(dep_dir, "Caller.fst")
+], capture_output=True, text=True)
+assert res_dep.returncode == 0, res_dep.stderr
+d_dep = json.loads(res_dep.stdout)
+assert d_dep["verificationScope"] == "module+dependents"
+assert d_dep["summary"]["proofKilled"] == 1, d_dep
+assert "Caller.fst" in d_dep["results"][0].get("detail", ""), d_dep["results"][0]
+
+# Also verify single-file target discovers sibling Caller.fst under --check-dependents
+res_single = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--z3rlimit", "20", "-j", "1",
+    "--check-dependents", "--only-rule", "mach-cmp-boundary/v1",
+    os.path.join(dep_dir, "Policy.fst")
+], capture_output=True, text=True)
+assert res_single.returncode == 0, res_single.stderr
+d_single = json.loads(res_single.stdout)
+assert d_single["summary"]["proofKilled"] == 1, d_single
+assert "Caller.fst" in d_single["results"][0].get("detail", ""), d_single["results"][0]
+
+print("PASS: v0.4.0 dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

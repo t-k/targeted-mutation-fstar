@@ -1,0 +1,11 @@
+# PICT model for v0.4.0 dogfooding fixes
+# Covers: syntax forms, selector validation, list formats, baseline merge, checkpoint invalidation, timeout/trace gates
+SyntaxForm: QualifiedFStar, CustomAlias, OpenedMod, ConventionalAlias
+ListFormat: Text, Json, Jsonl, Sarif
+Selector: Valid, UnknownFn, UnknownLineFile, OutOfRangeLine
+BaselineUpdate: FullReplace, PartialMerge, EmptyScopeProtect
+CheckpointState: Fresh, TestFileEdited, RetestProofReuse
+CiGate: Default, FailOnTimeout, MinCompletionRate, RequireCandidates
+
+# Invalid combinations / meaningful focus:
+IF [ListFormat] = "Sarif" THEN [Selector] = "Valid";

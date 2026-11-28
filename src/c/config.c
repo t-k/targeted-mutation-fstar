@@ -145,6 +145,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   if (find_json_string(json, "baseline", tmp, sizeof(tmp))) snprintf(cfg->baseline_in, sizeof(cfg->baseline_in), "%s", tmp);
   find_json_string_list(json, "include", cfg->includes, &cfg->include_count, TMT_MAX_INCLUDES);
   find_json_string_list(json, "exclude", cfg->exclude_patterns, &cfg->exclude_pattern_count, TMT_MAX_EXCLUDES);
+  find_json_string_list(json, "checkpointInputs", cfg->checkpoint_inputs, &cfg->checkpoint_input_count, TMT_MAX_CHECKPOINT_INPUTS);
   find_json_uint(json, "z3rlimit", &cfg->z3rlimit);
   find_json_uint(json, "timeout", &cfg->timeout_sec);
   find_json_uint(json, "killGrace", &cfg->kill_grace_sec);
@@ -152,6 +153,14 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_bool(json, "proofOnly", &cfg->proof_only);
   find_json_bool(json, "failOnGaps", &cfg->fail_on_gaps);
   find_json_bool(json, "failOnSpecGaps", &cfg->fail_on_spec_gaps);
+  find_json_bool(json, "failOnTimeout", &cfg->fail_on_timeout);
+  if (find_json_uint(json, "minCompletionRate", &cfg->min_completion_rate)) {
+    if (cfg->min_completion_rate <= 100) cfg->has_min_completion_rate = true;
+  }
+  find_json_bool(json, "requireCandidates", &cfg->require_candidates);
+  find_json_bool(json, "checkDependents", &cfg->check_dependents);
+  find_json_bool(json, "retest", &cfg->retest);
+  find_json_bool(json, "replaceBaseline", &cfg->replace_baseline);
   find_json_bool(json, "checkpointResetOnMismatch", &cfg->checkpoint_reset_on_mismatch);
 
   free(json);
@@ -166,14 +175,16 @@ static bool parse_line_filter(const char *arg, tmt_line_filter *out) {
   out->file[flen] = '\0';
 
   const char *range = colon + 1;
+  if (!isdigit((unsigned char)range[0])) return false;
   char *end = NULL;
   unsigned long s = strtoul(range, &end, 10);
-  if (end == range || s == 0) return false;
+  if (end == range || s == 0 || s > 4294967295UL) return false;
   unsigned long e = s;
   if (*end == '-') {
+    if (!isdigit((unsigned char)end[1])) return false;
     char *end2 = NULL;
     e = strtoul(end + 1, &end2, 10);
-    if (end2 == end + 1 || e < s) return false;
+    if (end2 == end + 1 || *end2 != '\0' || e < s || e > 4294967295UL) return false;
   } else if (*end != '\0') {
     return false;
   }
@@ -224,6 +235,37 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->fail_on_gaps = true;
     } else if (strcmp(a, "--fail-on-spec-gaps") == 0) {
       cfg->fail_on_spec_gaps = true;
+    } else if (strcmp(a, "--fail-on-timeout") == 0) {
+      cfg->fail_on_timeout = true;
+    } else if (strcmp(a, "--min-completion-rate") == 0 && i + 1 < argc) {
+      const char *val = argv[++i];
+      if (!isdigit((unsigned char)val[0])) {
+        snprintf(err, err_cap, "invalid --min-completion-rate '%s' (expected integer 0..100)", val);
+        return false;
+      }
+      char *end = NULL;
+      unsigned long pct = strtoul(val, &end, 10);
+      if (!end || *end != '\0' || pct > 100UL) {
+        snprintf(err, err_cap, "invalid --min-completion-rate '%s' (expected 0..100)", val);
+        return false;
+      }
+      cfg->min_completion_rate = (uint32_t)pct;
+      cfg->has_min_completion_rate = true;
+    } else if (strcmp(a, "--require-candidates") == 0) {
+      cfg->require_candidates = true;
+    } else if (strcmp(a, "--check-dependents") == 0) {
+      cfg->check_dependents = true;
+    } else if (strcmp(a, "--retest") == 0) {
+      cfg->retest = true;
+    } else if (strcmp(a, "--replace-baseline") == 0) {
+      cfg->replace_baseline = true;
+    } else if (strcmp(a, "--checkpoint-input") == 0 && i + 1 < argc) {
+      if (cfg->checkpoint_input_count < TMT_MAX_CHECKPOINT_INPUTS) {
+        snprintf(cfg->checkpoint_inputs[cfg->checkpoint_input_count++], TMT_MAX_PATH, "%s", argv[++i]);
+      } else {
+        snprintf(err, err_cap, "too many --checkpoint-input paths (max %d)", TMT_MAX_CHECKPOINT_INPUTS);
+        return false;
+      }
     } else if (strcmp(a, "--undo-changes") == 0) {
       cfg->undo_changes = true;
     } else if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) {
@@ -295,7 +337,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--fn") == 0 && i + 1 < argc) {
       if (cfg->fn_filter_count < 32) {
         snprintf(cfg->fn_filters[cfg->fn_filter_count++], 128, "%s", argv[++i]);
-      } else { i++; }
+      } else {
+        snprintf(err, err_cap, "too many --fn filters (max 32)");
+        return false;
+      }
     } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--concurrency") == 0) && i + 1 < argc) {
       uint32_t c = (uint32_t)strtoul(argv[++i], NULL, 10);
       cfg->concurrency = c > 0 ? c : 1;
@@ -310,7 +355,12 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--exclude-rule") == 0 && i + 1 < argc) {
       const char *rname = argv[++i];
       if (!tmt_is_valid_rule_name(rname)) {
-        snprintf(err, err_cap, "unknown rule '%s' (run --list-rules to see valid rules)", rname);
+        const char *sugg = tmt_suggest_rule_name(rname);
+        if (sugg) {
+          snprintf(err, err_cap, "unknown rule '%s'. Did you mean '%s'? (run --list-rules to see valid rules)", rname, sugg);
+        } else {
+          snprintf(err, err_cap, "unknown rule '%s' (run --list-rules to see valid rules)", rname);
+        }
         return false;
       }
       if (cfg->exclude_rule_count < TMT_MAX_RULES) {
@@ -319,7 +369,12 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--only-rule") == 0 && i + 1 < argc) {
       const char *rname = argv[++i];
       if (!tmt_is_valid_rule_name(rname)) {
-        snprintf(err, err_cap, "unknown rule '%s' (run --list-rules to see valid rules)", rname);
+        const char *sugg = tmt_suggest_rule_name(rname);
+        if (sugg) {
+          snprintf(err, err_cap, "unknown rule '%s'. Did you mean '%s'? (run --list-rules to see valid rules)", rname, sugg);
+        } else {
+          snprintf(err, err_cap, "unknown rule '%s' (run --list-rules to see valid rules)", rname);
+        }
         return false;
       }
       if (cfg->only_rule_count < TMT_MAX_RULES) {
@@ -331,6 +386,7 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         snprintf(err, err_cap, "invalid --lines value (expected FILE:START or FILE:START-END)");
         return false;
       }
+      cfg->line_filters[cfg->line_filter_count].is_explicit = true;
       cfg->line_filter_count++;
       cfg->has_line_scope = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
@@ -415,14 +471,15 @@ void tmt_print_help(FILE *out) {
     "  -j, --concurrency N     Parallel workers (default: auto CPU cores, capped at 8)\n"
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
     "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
+    "  --check-dependents      Re-verify dependent local modules when a mutant survives its own module\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
     "  --c-file PATH           Layer 2 KaRaMeL-extracted C file for operand tracing\n"
     "  --c-test-cmd CMD        Command running C test binary for operand tracing\n"
     "  --include-specs         Also mutate specification/proof regions\n"
     "  --mutators targeted|full Mutation profile: targeted (12 rules, default) or full (18 rules)\n"
     "  --profile all|logic     Rule profile (`logic` skips literal-threshold/zero noise)\n"
-    "  --fn NAME               Restrict to enclosing top-level fn/let name (repeatable)\n"
-    "  --lines FILE:S[-E]      Restrict to line range (repeatable)\n"
+    "  --fn NAME               Restrict to enclosing top-level fn/let name (repeatable; errors if missing)\n"
+    "  --lines FILE:S[-E]      Restrict to line range (repeatable; errors if file/line out of range)\n"
     "  --since REV             Restrict to lines changed since Git revision\n"
     "  --exclude PATTERN       Exclude files matching glob (*, ?, **) from mutation (repeatable)\n"
     "  --exclude-rule RULE     Exclude mutation rule (repeatable; see --list-rules)\n"
@@ -430,13 +487,19 @@ void tmt_print_help(FILE *out) {
     "  --list-rules            Print all supported mutation rule names\n"
     "  --shard IDX/TOTAL       Run only shard IDX of TOTAL\n"
     "  --list                  List extracted candidates without running F*\n"
-    "  --format FMT            Output format: text | json | jsonl | sarif (auto: text on TTY, json on pipe)\n"
+    "  --format FMT            Output format: analyze supports text|json|jsonl|sarif; list supports text|json|jsonl\n"
     "  --baseline FILE         Suppress findings recorded in baseline JSON\n"
-    "  --write-baseline FILE   Write current gap findings (with preserved reasons) to baseline JSON\n"
+    "  --write-baseline FILE   Write gap findings (preserves reasons & merges out-of-scope entries in filtered runs)\n"
+    "  --replace-baseline      Replace entire baseline file on --write-baseline even for filtered scopes\n"
     "  --checkpoint FILE       JSONL checkpoint for crash-safe resume\n"
+    "  --checkpoint-input PATH Extra file to include in checkpoint fingerprint (repeatable)\n"
     "  --checkpoint-reset-on-mismatch  Reset stale checkpoint file when context fingerprint changes\n"
+    "  --retest                Reuse Layer 1 proof verdicts from checkpoint and re-run Layer 2 tests\n"
     "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains\n"
     "  --fail-on-spec-gaps     Exit 2 when any SPEC GAP remains\n"
+    "  --fail-on-timeout       Exit 2 when any mutant trial times out\n"
+    "  --min-completion-rate N Exit 2 when non-ignored completion rate is below N%% (0..100)\n"
+    "  --require-candidates    Exit 1 when zero mutation candidates are selected\n"
     "  -q, --quiet             Suppress progress output on stderr\n"
     "  -V, --version           Print version\n"
     "  -h, --help              Print this help\n\n"

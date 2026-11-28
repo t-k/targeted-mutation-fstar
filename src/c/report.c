@@ -162,7 +162,9 @@ void tmt_baseline_free(tmt_baseline_entry *entries, size_t count) {
 }
 
 static void add_baseline_entry(tmt_baseline_entry *entries, size_t *count, size_t max_entries,
-                               const char *id, const char *reason) {
+                               const char *id, const char *file, uint32_t line,
+                               const char *rule, const char *orig, const char *repl,
+                               const char *reason) {
   if (!id || !id[0]) return;
   for (size_t i = 0; i < *count; i++) {
     if (strcmp(entries[i].id, id) == 0) {
@@ -170,12 +172,24 @@ static void add_baseline_entry(tmt_baseline_entry *entries, size_t *count, size_
         free(entries[i].reason);
         entries[i].reason = dup_str(reason);
       }
+      if (file && file[0] && !entries[i].file[0]) snprintf(entries[i].file, sizeof(entries[i].file), "%s", file);
+      if (line > 0 && entries[i].line == 0) entries[i].line = line;
+      if (rule && rule[0] && !entries[i].rule[0]) snprintf(entries[i].rule, sizeof(entries[i].rule), "%s", rule);
+      if (orig && orig[0] && !entries[i].original[0]) snprintf(entries[i].original, sizeof(entries[i].original), "%s", orig);
+      if (repl && repl[0] && !entries[i].replacement[0]) snprintf(entries[i].replacement, sizeof(entries[i].replacement), "%s", repl);
       return;
     }
   }
   if (*count >= max_entries) return;
-  snprintf(entries[*count].id, sizeof(entries[*count].id), "%s", id);
-  entries[*count].reason = dup_str(reason ? reason : "");
+  tmt_baseline_entry *e = &entries[*count];
+  memset(e, 0, sizeof(*e));
+  snprintf(e->id, sizeof(e->id), "%s", id);
+  if (file && file[0]) snprintf(e->file, sizeof(e->file), "%s", file);
+  e->line = line;
+  if (rule && rule[0]) snprintf(e->rule, sizeof(e->rule), "%s", rule);
+  if (orig && orig[0]) snprintf(e->original, sizeof(e->original), "%s", orig);
+  if (repl && repl[0]) snprintf(e->replacement, sizeof(e->replacement), "%s", repl);
+  e->reason = dup_str(reason ? reason : "");
   (*count)++;
 }
 
@@ -201,12 +215,17 @@ bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *co
       /* Legacy string entry: "tmt-..." */
       char id[128] = "";
       if (read_json_quoted(&p, id, sizeof(id)) && strncmp(id, "tmt-", 4) == 0) {
-        add_baseline_entry(entries, count, max_entries, id, "");
+        add_baseline_entry(entries, count, max_entries, id, "", 0, "", "", "", "");
       }
     } else if (*p == '{') {
       /* Structured object entry: {"id": "tmt-...", ..., "reason": "..."} */
       p++;
       char id[128] = "";
+      char file[TMT_MAX_PATH] = "";
+      uint32_t line_no = 0;
+      char rule[64] = "";
+      char orig[64] = "";
+      char repl[64] = "";
       char *reason = NULL;
       int depth = 1;
       while (*p && depth > 0) {
@@ -222,6 +241,14 @@ bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *co
               p = q;
               if (strcmp(key, "id") == 0) {
                 read_json_quoted(&p, id, sizeof(id));
+              } else if (strcmp(key, "file") == 0) {
+                read_json_quoted(&p, file, sizeof(file));
+              } else if (strcmp(key, "rule") == 0) {
+                read_json_quoted(&p, rule, sizeof(rule));
+              } else if (strcmp(key, "original") == 0) {
+                read_json_quoted(&p, orig, sizeof(orig));
+              } else if (strcmp(key, "replacement") == 0) {
+                read_json_quoted(&p, repl, sizeof(repl));
               } else if (strcmp(key, "reason") == 0) {
                 free(reason);
                 reason = NULL;
@@ -229,6 +256,11 @@ bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *co
               } else {
                 read_json_quoted(&p, NULL, 0);
               }
+              continue;
+            } else if (depth == 1 && strcmp(key, "line") == 0 && *q >= '0' && *q <= '9') {
+              char *endp = NULL;
+              line_no = (uint32_t)strtoul(q, &endp, 10);
+              p = endp ? endp : q + 1;
               continue;
             }
           }
@@ -239,7 +271,7 @@ bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *co
         p++;
       }
       if (id[0] == 't' && strncmp(id, "tmt-", 4) == 0) {
-        add_baseline_entry(entries, count, max_entries, id, reason ? reason : "");
+        add_baseline_entry(entries, count, max_entries, id, file, line_no, rule, orig, repl, reason ? reason : "");
       }
       free(reason);
     } else {
@@ -260,22 +292,72 @@ static const char *lookup_baseline_reason(const tmt_baseline_entry *entries, siz
   return "";
 }
 
-bool tmt_baseline_save(const char *path, const tmt_result_list *results,
-                       const tmt_baseline_entry *existing, size_t existing_count) {
-  /* Also preserve reasons already written in the destination file on disk */
-  tmt_baseline_entry *disk_entries = NULL;
-  size_t disk_count = 0;
-  if (tmt_file_exists(path)) {
-    disk_entries = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
-    if (disk_entries) {
-      tmt_baseline_load(path, disk_entries, &disk_count, 4096);
+static bool results_contain_id(const tmt_result_list *results, const char *id) {
+  if (!results || !id) return false;
+  for (size_t i = 0; i < results->count; i++) {
+    if (strcmp(results->items[i].mutant.finding_id, id) == 0) return true;
+  }
+  return false;
+}
+
+static void emit_baseline_entry_json(FILE *fp, const char *id, const char *file, uint32_t line,
+                                     const char *rule, const char *orig, const char *repl,
+                                     const char *reason) {
+  fprintf(fp, "    {\"id\": ");
+  json_escape(fp, id);
+  fprintf(fp, ", \"file\": ");
+  json_escape(fp, file ? file : "");
+  fprintf(fp, ", \"line\": %u, \"rule\": ", line);
+  json_escape(fp, rule ? rule : "");
+  fprintf(fp, ", \"original\": ");
+  json_escape(fp, orig ? orig : "");
+  fprintf(fp, ", \"replacement\": ");
+  json_escape(fp, repl ? repl : "");
+  fprintf(fp, ", \"reason\": ");
+  json_escape(fp, reason ? reason : "");
+  fprintf(fp, "}");
+}
+
+bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
+                          const tmt_baseline_entry *existing, size_t existing_count,
+                          bool merge_out_of_scope,
+                          size_t *preserved_out, size_t *removed_out) {
+  if (preserved_out) *preserved_out = 0;
+  if (removed_out) *removed_out = 0;
+
+  /* Collect combined prior entries from --baseline and destination file on disk */
+  tmt_baseline_entry *prior = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
+  size_t prior_count = 0;
+  if (prior) {
+    for (size_t i = 0; i < existing_count && prior_count < 4096; i++) {
+      add_baseline_entry(prior, &prior_count, 4096,
+                         existing[i].id, existing[i].file, existing[i].line,
+                         existing[i].rule, existing[i].original, existing[i].replacement,
+                         existing[i].reason ? existing[i].reason : "");
+    }
+    if (tmt_file_exists(path)) {
+      tmt_baseline_entry *disk = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
+      size_t disk_count = 0;
+      if (disk) {
+        tmt_baseline_load(path, disk, &disk_count, 4096);
+        for (size_t i = 0; i < disk_count && prior_count < 4096; i++) {
+          add_baseline_entry(prior, &prior_count, 4096,
+                             disk[i].id, disk[i].file, disk[i].line,
+                             disk[i].rule, disk[i].original, disk[i].replacement,
+                             disk[i].reason ? disk[i].reason : "");
+        }
+        tmt_baseline_free(disk, disk_count);
+        free(disk);
+      }
     }
   }
 
-  FILE *fp = fopen(path, "w");
+  char tmp_path[TMT_MAX_PATH];
+  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+  FILE *fp = fopen(tmp_path, "w");
   if (!fp) {
-    tmt_baseline_free(disk_entries, disk_count);
-    free(disk_entries);
+    tmt_baseline_free(prior, prior_count);
+    free(prior);
     return false;
   }
   fprintf(fp, "{\n  \"schemaVersion\": %d,\n  \"findings\": [\n", TMT_SCHEMA_VERSION);
@@ -285,28 +367,78 @@ bool tmt_baseline_save(const char *path, const tmt_result_list *results,
     if (!is_gap_verdict(r->verdict)) continue;
     if (!first) fprintf(fp, ",\n");
     first = false;
-    const char *reason = lookup_baseline_reason(existing, existing_count, r->mutant.finding_id);
-    if (!reason[0]) {
-      reason = lookup_baseline_reason(disk_entries, disk_count, r->mutant.finding_id);
-    }
-    fprintf(fp, "    {\"id\": ");
-    json_escape(fp, r->mutant.finding_id);
-    fprintf(fp, ", \"file\": ");
-    json_escape(fp, r->mutant.canonical_file[0] ? r->mutant.canonical_file : r->mutant.file);
-    fprintf(fp, ", \"line\": %u, \"rule\": ", r->mutant.cand.edit.line);
-    json_escape(fp, tmt_rule_name(r->mutant.cand.rule_id));
-    fprintf(fp, ", \"original\": ");
-    json_escape(fp, r->mutant.original_text);
-    fprintf(fp, ", \"replacement\": ");
-    json_escape(fp, r->mutant.replacement_text);
-    fprintf(fp, ", \"reason\": ");
-    json_escape(fp, reason);
-    fprintf(fp, "}");
+    const char *reason = lookup_baseline_reason(prior, prior_count, r->mutant.finding_id);
+    emit_baseline_entry_json(fp,
+                             r->mutant.finding_id,
+                             r->mutant.canonical_file[0] ? r->mutant.canonical_file : r->mutant.file,
+                             r->mutant.cand.edit.line,
+                             tmt_rule_name(r->mutant.cand.rule_id),
+                             r->mutant.original_text,
+                             r->mutant.replacement_text,
+                             reason);
   }
+
+  size_t preserved = 0, removed = 0;
+  for (size_t i = 0; i < prior_count; i++) {
+    bool in_results = results_contain_id(results, prior[i].id);
+    if (!in_results) {
+      if (merge_out_of_scope) {
+        if (!first) fprintf(fp, ",\n");
+        first = false;
+        emit_baseline_entry_json(fp, prior[i].id, prior[i].file, prior[i].line,
+                                 prior[i].rule, prior[i].original, prior[i].replacement,
+                                 prior[i].reason ? prior[i].reason : "");
+        preserved++;
+      } else {
+        removed++;
+      }
+    } else {
+      /* Was evaluated in this run: preserve if still gap OR inconclusive (timeout/infra_error) */
+      bool still_gap = false;
+      bool inconclusive = false;
+      for (size_t j = 0; j < results->count; j++) {
+        if (strcmp(results->items[j].mutant.finding_id, prior[i].id) == 0) {
+          if (is_gap_verdict(results->items[j].verdict)) still_gap = true;
+          else if (results->items[j].verdict == 7 || results->items[j].infra_error) inconclusive = true;
+          break;
+        }
+      }
+      if (!still_gap && inconclusive) {
+        if (!first) fprintf(fp, ",\n");
+        first = false;
+        emit_baseline_entry_json(fp, prior[i].id, prior[i].file, prior[i].line,
+                                 prior[i].rule, prior[i].original, prior[i].replacement,
+                                 prior[i].reason ? prior[i].reason : "");
+        preserved++;
+      } else if (!still_gap) {
+        removed++;
+      }
+    }
+  }
+
   fprintf(fp, "\n  ]\n}\n");
-  tmt_baseline_free(disk_entries, disk_count);
-  free(disk_entries);
-  return fclose(fp) == 0;
+  bool closed_ok = (fclose(fp) == 0);
+  tmt_baseline_free(prior, prior_count);
+  free(prior);
+  if (!closed_ok) {
+    remove(tmp_path);
+    return false;
+  }
+#ifdef _WIN32
+  remove(path);
+#endif
+  if (rename(tmp_path, path) != 0) {
+    remove(tmp_path);
+    return false;
+  }
+  if (preserved_out) *preserved_out = preserved;
+  if (removed_out) *removed_out = removed;
+  return true;
+}
+
+bool tmt_baseline_save(const char *path, const tmt_result_list *results,
+                       const tmt_baseline_entry *existing, size_t existing_count) {
+  return tmt_baseline_save_ex(path, results, existing, existing_count, false, NULL, NULL);
 }
 
 bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx) {
@@ -344,16 +476,22 @@ bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx) {
   return true;
 }
 
-bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
-                         tmt_result_list *done, size_t *mismatched_out) {
+bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
+                            const char *expected_proof_ctx, bool reuse_proof_only,
+                            tmt_result_list *done, size_t *mismatched_out) {
   if (mismatched_out) *mismatched_out = 0;
   FILE *fp = fopen(path, "r");
   if (!fp) return false;
   char line[1024];
   char ctx_pat[96];
+  char pctx_pat[96];
   snprintf(ctx_pat, sizeof(ctx_pat), "\"ctx\":\"%s\"", expected_ctx ? expected_ctx : "");
+  snprintf(pctx_pat, sizeof(pctx_pat), "\"proofCtx\":\"%s\"", expected_proof_ctx ? expected_proof_ctx : "");
   while (fgets(line, sizeof(line), fp)) {
-    if (expected_ctx && expected_ctx[0] && strstr(line, ctx_pat) == NULL) {
+    bool ctx_match = (!expected_ctx || !expected_ctx[0] || strstr(line, ctx_pat) != NULL);
+    bool pctx_match = (reuse_proof_only && expected_proof_ctx && expected_proof_ctx[0] &&
+                       strstr(line, pctx_pat) != NULL);
+    if (!ctx_match && !pctx_match) {
       if (strstr(line, "\"ctx\":\"") != NULL && mismatched_out) (*mismatched_out)++;
       continue;
     }
@@ -394,11 +532,21 @@ bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
   return true;
 }
 
-bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res) {
+bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
+                         tmt_result_list *done, size_t *mismatched_out) {
+  return tmt_checkpoint_load_ex(path, expected_ctx, NULL, false, done, mismatched_out);
+}
+
+bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *proof_ctx,
+                              const tmt_trial_result *res) {
   FILE *fp = fopen(path, "a");
   if (!fp) return false;
   fprintf(fp, "{\"ctx\":");
   json_escape(fp, ctx ? ctx : "");
+  if (proof_ctx && proof_ctx[0]) {
+    fprintf(fp, ",\"proofCtx\":");
+    json_escape(fp, proof_ctx);
+  }
   fprintf(fp, ",\"id\":");
   json_escape(fp, res->mutant.finding_id);
   fprintf(fp, ",\"verdictCode\":%u,\"verdict\":", (unsigned)res->verdict);
@@ -419,9 +567,17 @@ bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_re
   return fclose(fp) == 0;
 }
 
-static void emit_text(const tmt_result_list *results, FILE *out) {
+bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res) {
+  return tmt_checkpoint_append_ex(path, ctx, NULL, res);
+}
+
+static void emit_text(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
+
+  if (meta && meta->trace_baseline_failed && meta->trace_warning[0]) {
+    fprintf(out, "WARNING: %s\n", meta->trace_warning);
+  }
 
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
@@ -475,6 +631,9 @@ static void emit_text(const tmt_result_list *results, FILE *out) {
           results->count, proof_killed, spec_gaps, input_gaps,
           assertion_gaps, survived, unreached, timeouts, ignored);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
+  if (meta) {
+    fprintf(out, " | scope: %s", meta->check_dependents ? "module+dependents" : "module");
+  }
   fprintf(out, "\n");
 }
 
@@ -490,6 +649,10 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
   json_escape(out, r->mutant.original_text);
   fprintf(out, ",\"replacement\":");
   json_escape(out, r->mutant.replacement_text);
+  if (r->mutant.enclosing_fn[0]) {
+    fprintf(out, ",\"enclosingFn\":");
+    json_escape(out, r->mutant.enclosing_fn);
+  }
   fprintf(out, ",\"verdict\":");
   json_escape(out, tmt_verdict_name(r->verdict));
   fprintf(out, ",\"proofPassed\":%s,\"testRan\":%s,\"testFailed\":%s,\"suppressed\":%s,\"durationMs\":%.2f",
@@ -502,10 +665,14 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
     fprintf(out, ",\"witness\":%lld,\"synthesizedThreshold\":%lld",
             (long long)r->witness_val, (long long)r->synthesized_threshold);
   }
+  if (r->detail[0]) {
+    fprintf(out, ",\"detail\":");
+    json_escape(out, r->detail);
+  }
   fprintf(out, "}");
 }
 
-static void emit_json(const tmt_result_list *results, FILE *out) {
+static void emit_json(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0;
   for (size_t i = 0; i < results->count; i++) {
@@ -523,10 +690,18 @@ static void emit_json(const tmt_result_list *results, FILE *out) {
   }
   fprintf(out,
     "{\n  \"schemaVersion\": %d,\n  \"tool\": \"targeted-mutation-fstar\",\n  \"version\": \"%s\",\n"
+    "  \"verificationScope\": \"%s\",\n",
+    TMT_SCHEMA_VERSION, TMT_VERSION,
+    (meta && meta->check_dependents) ? "module+dependents" : "module");
+  if (meta && meta->trace_baseline_failed) {
+    fprintf(out, "  \"traceBaselineFailed\": true,\n  \"traceWarning\": ");
+    json_escape(out, meta->trace_warning);
+    fprintf(out, ",\n");
+  }
+  fprintf(out,
     "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"inputGap\": %zu, "
     "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu},\n"
     "  \"results\": [\n",
-    TMT_SCHEMA_VERSION, TMT_VERSION,
     results->count, proof_killed, spec_gaps, input_gaps,
     assertion_gaps, survived, unreached, timeouts, ignored);
   for (size_t i = 0; i < results->count; i++) {
@@ -585,12 +760,17 @@ static void emit_sarif(const tmt_result_list *results, FILE *out) {
   fprintf(out, "\n    ]\n  }]\n}\n");
 }
 
-void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out) {
+void tmt_report_emit_ex(const tmt_config *cfg, const tmt_result_list *results,
+                        const tmt_report_meta *meta, FILE *out) {
   switch (cfg->format) {
-    case TMT_FMT_JSON:  emit_json(results, out); break;
+    case TMT_FMT_JSON:  emit_json(results, meta, out); break;
     case TMT_FMT_JSONL: emit_jsonl(results, out); break;
     case TMT_FMT_SARIF: emit_sarif(results, out); break;
     case TMT_FMT_TEXT:
-    default:            emit_text(results, out); break;
+    default:            emit_text(results, meta, out); break;
   }
+}
+
+void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out) {
+  tmt_report_emit_ex(cfg, results, NULL, out);
 }

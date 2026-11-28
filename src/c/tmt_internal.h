@@ -8,12 +8,13 @@
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.3.0"
+#define TMT_VERSION "0.4.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
 #define TMT_MAX_RULES 24
 #define TMT_MAX_EXCLUDES 64
+#define TMT_MAX_CHECKPOINT_INPUTS 64
 #define TMT_MAX_FILES 1024
 #define TMT_MAX_LINE_FILTERS 1024
 
@@ -29,6 +30,7 @@ typedef struct {
   char file[TMT_MAX_PATH];
   uint32_t start_line;
   uint32_t end_line;
+  bool is_explicit;
 } tmt_line_filter;
 
 typedef struct {
@@ -40,6 +42,13 @@ typedef struct {
   bool include_specs;
   bool fail_on_gaps;
   bool fail_on_spec_gaps;
+  bool fail_on_timeout;
+  bool has_min_completion_rate;
+  uint32_t min_completion_rate;
+  bool require_candidates;
+  bool check_dependents;
+  bool retest;
+  bool replace_baseline;
   bool undo_changes;
   bool quiet;
   bool timeout_explicit;
@@ -80,6 +89,9 @@ typedef struct {
 
   char exclude_patterns[TMT_MAX_EXCLUDES][TMT_MAX_PATH];
   uint32_t exclude_pattern_count;
+
+  char checkpoint_inputs[TMT_MAX_CHECKPOINT_INPUTS][TMT_MAX_PATH];
+  uint32_t checkpoint_input_count;
 
   char fn_filters[32][128];
   uint32_t fn_filter_count;
@@ -141,8 +153,30 @@ typedef struct {
 
 typedef struct {
   char id[128];
+  char file[TMT_MAX_PATH];
+  uint32_t line;
+  char rule[64];
+  char original[64];
+  char replacement[64];
   char *reason;
 } tmt_baseline_entry;
+
+typedef struct {
+  char path[TMT_MAX_PATH];
+  uint32_t deps[64];
+  uint32_t dep_count;
+} tmt_dep_node;
+
+typedef struct {
+  tmt_dep_node *nodes;
+  uint32_t count;
+} tmt_dep_graph;
+
+typedef struct {
+  bool check_dependents;
+  bool trace_baseline_failed;
+  char trace_warning[512];
+} tmt_report_meta;
 
 typedef struct {
   tmt_trial_result *items;
@@ -164,6 +198,7 @@ uint64_t tmt_fnv1a64_update(uint64_t h, const char *data, size_t len);
 uint64_t tmt_fnv1a64(const char *data, size_t len);
 const char *tmt_rule_name(uint32_t rule_id);
 bool tmt_is_valid_rule_name(const char *name);
+const char *tmt_suggest_rule_name(const char *input);
 void tmt_print_rules(FILE *out);
 const char *tmt_verdict_name(uint8_t verdict);
 bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap);
@@ -202,10 +237,19 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
                         uint32_t timeout_sec, uint32_t kill_grace_sec,
                         bool *timed_out,
                         char *err_buf, size_t err_cap);
+int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
+                                  const char *extra_env_key, const char *extra_env_val,
+                                  uint32_t timeout_sec, uint32_t kill_grace_sec,
+                                  bool *timed_out,
+                                  char *err_buf, size_t err_cap);
 int tmt_run_shell_timeout(const char *cmd, const char *cwd,
                           const char *extra_env_key, const char *extra_env_val,
                           uint32_t timeout_sec, uint32_t kill_grace_sec,
                           bool *timed_out);
+uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
+                                        const char *skip_path1,
+                                        const char *skip_path2,
+                                        const char *skip_path3);
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
                            uint32_t *count, uint32_t max_files, bool *overflowed);
 void tmt_json_escape(FILE *out, const char *s);
@@ -224,16 +268,23 @@ bool tmt_path_excluded(const tmt_config *cfg, const char *raw_path, const char *
 bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t err_cap);
 
 /* fstar_oracle.c */
+void tmt_dep_graph_free(tmt_dep_graph *g);
+bool tmt_fstar_build_dep_graph(const tmt_config *cfg,
+                               char files[][TMT_MAX_PATH], uint32_t file_count,
+                               tmt_dep_graph *out_graph,
+                               char *err, size_t err_cap);
 bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     char files[][TMT_MAX_PATH], uint32_t file_count,
                                     const char *cache_dir,
                                     double *max_file_sec,
+                                    tmt_dep_graph *out_graph,
                                     char *err, size_t err_cap);
 bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const tmt_mutant *m,
                             const char *src_bytes, size_t src_len,
                             const char *baseline_cache_dir,
                             const char *worker_dir,
+                            const tmt_dep_graph *dep_graph,
                             bool *proof_passed, bool *timed_out,
                             char *detail, size_t detail_cap);
 
@@ -250,7 +301,8 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   bool *test_failed, bool *timed_out);
 size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
                                 const char *scratch_dir,
-                                tmt_trace_entry *entries, size_t max_entries);
+                                tmt_trace_entry *entries, size_t max_entries,
+                                bool *failed_out, char *warn_buf, size_t warn_cap);
 void tmt_c_enrich_with_trace(tmt_trial_result *res,
                              const tmt_trace_entry *entries, size_t entry_count);
 
@@ -259,10 +311,21 @@ bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *co
 void tmt_baseline_free(tmt_baseline_entry *entries, size_t count);
 bool tmt_baseline_save(const char *path, const tmt_result_list *results,
                        const tmt_baseline_entry *existing, size_t existing_count);
+bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
+                          const tmt_baseline_entry *existing, size_t existing_count,
+                          bool merge_out_of_scope,
+                          size_t *preserved_out, size_t *removed_out);
 bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
                          tmt_result_list *done, size_t *mismatched_out);
+bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
+                            const char *expected_proof_ctx, bool reuse_proof_only,
+                            tmt_result_list *done, size_t *mismatched_out);
 bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx);
 bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res);
+bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *proof_ctx,
+                              const tmt_trial_result *res);
 void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out);
+void tmt_report_emit_ex(const tmt_config *cfg, const tmt_result_list *results,
+                        const tmt_report_meta *meta, FILE *out);
 
 #endif

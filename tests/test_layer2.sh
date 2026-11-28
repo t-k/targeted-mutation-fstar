@@ -135,4 +135,109 @@ ID_REL=$("$BIN" list --format json --fn is_adult_weak fixtures/ThresholdDemo.fst
 ID_ABS=$("$BIN" list --format json --fn is_adult_weak "$(pwd)/fixtures/ThresholdDemo.fst" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["count"]==3; print(d["candidates"][0]["id"])')
 test "$ID_REL" = "$ID_ABS"
 
+echo "=== Layer 2 Test 5: v0.4.0 fixes (checkpoint test-edit invalidation, --retest, --fail-on-timeout, --c-test-cmd failure warning) ==="
+# 5a. ISSUE-005: Editing a C test script in workspace invalidates checkpoint; --retest reuses Layer 1 proof
+REPO_ROOT="$PWD"
+FSTAR_ABS="${FSTAR_EXE:-$REPO_ROOT/docs.local/toolchains/fstar/bin/fstar.exe}"
+CP_DIR="$SCRATCH/cp_case"
+mkdir -p "$CP_DIR"
+cp fixtures/ThresholdDemo.fst "$CP_DIR/ThresholdDemo.fst"
+cat > "$CP_DIR/check.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$CP_DIR/check.sh"
+
+(cd "$CP_DIR" && "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
+  --fstar "$FSTAR_ABS" \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --test-cmd 'sh check.sh' --checkpoint run.jsonl \
+  ThresholdDemo.fst > "$SCRATCH/cp_first.json")
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["summary"]["survived"] == 1, d
+' "$SCRATCH/cp_first.json"
+
+# Strengthen test script so gte->gt on line 10 is caught (exits 1 when mutated line 10 has "gt ")
+cat > "$CP_DIR/check.sh" <<'EOF'
+#!/bin/sh
+sed -n '10p' ThresholdDemo.fst | grep -q "U32.gte"
+EOF
+
+# Re-running with same checkpoint must invalidate stale survived and report spec_gap!
+(cd "$CP_DIR" && "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
+  --fstar "$FSTAR_ABS" \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --test-cmd 'sh check.sh' --checkpoint run.jsonl \
+  ThresholdDemo.fst > "$SCRATCH/cp_after_edit.json")
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["summary"]["specGap"] == 1 and d["summary"]["survived"] == 0, d
+' "$SCRATCH/cp_after_edit.json"
+
+# --retest reuses Layer 1 proof verdict without running F* (verified by passing invalid --fstar!)
+(cd "$CP_DIR" && "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
+  --fstar /nonexistent/fstar.exe \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --test-cmd 'sh check.sh' --checkpoint run.jsonl --retest \
+  ThresholdDemo.fst > "$SCRATCH/cp_retest.json")
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["summary"]["specGap"] == 1, d
+' "$SCRATCH/cp_retest.json"
+
+# 5b. ISSUE-007: --fail-on-timeout and --min-completion-rate exit 2 when mutant times out
+cat > "$SCRATCH/slow_test.sh" <<'EOF'
+#!/bin/sh
+if sed -n '10p' fixtures/ThresholdDemo.fst | grep -q "U32.gt "; then
+  sleep 10
+fi
+exit 0
+EOF
+chmod +x "$SCRATCH/slow_test.sh"
+
+set +e
+"$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 --timeout 2 --kill-grace 1 \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --test-cmd "sh $SCRATCH/slow_test.sh" --fail-on-timeout \
+  fixtures/ThresholdDemo.fst > "$SCRATCH/to_out.json" 2>"$SCRATCH/to_err.txt"
+RC_TO=$?
+set -e
+test "$RC_TO" -eq 2
+
+set +e
+"$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 --timeout 2 --kill-grace 1 \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --test-cmd "sh $SCRATCH/slow_test.sh" --min-completion-rate 100 \
+  fixtures/ThresholdDemo.fst > "$SCRATCH/mcr_out.json" 2>"$SCRATCH/mcr_err.txt"
+RC_MCR=$?
+set -e
+test "$RC_MCR" -eq 2
+grep -q "completion rate" "$SCRATCH/mcr_err.txt"
+
+# 5c. ISSUE-008: Failing --c-test-cmd surfaces exit code, stderr excerpt, and JSON traceBaselineFailed
+cat > "$SCRATCH/fail_trace.sh" <<'EOF'
+#!/bin/sh
+echo "synthetic trace error boom" >&2
+exit 17
+EOF
+chmod +x "$SCRATCH/fail_trace.sh"
+
+"$BIN" analyze --format json --z3rlimit 20 -j 1 \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --test-cmd 'true' --c-file "$SCRATCH/harness.c" --c-test-cmd "sh $SCRATCH/fail_trace.sh" \
+  fixtures/ThresholdDemo.fst > "$SCRATCH/trace_fail.json" 2>"$SCRATCH/trace_fail.stderr"
+grep -q "exit 17" "$SCRATCH/trace_fail.stderr"
+grep -q "synthetic trace error boom" "$SCRATCH/trace_fail.stderr"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("traceBaselineFailed") is True, d
+assert "exit 17" in d.get("traceWarning", ""), d
+assert "synthetic trace error boom" in d.get("traceWarning", ""), d
+' "$SCRATCH/trace_fail.json"
+
 echo "ALL LAYER 2 TESTS PASSED"

@@ -704,6 +704,191 @@ TmtPulseExtractor_is_pulse_proof_stmt(
   return k_fold || k_unfold || k_assert || k_rewrite;
 }
 
+bool
+TmtPulseExtractor_is_mach_int_mod(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+)
+{
+  bool u8 = TmtPulseExtractor_eq2(source, size, start, stop, 85U, 56U);
+  bool i8 = TmtPulseExtractor_eq2(source, size, start, stop, 73U, 56U);
+  bool u16 = TmtPulseExtractor_eq3(source, size, start, stop, 85U, 49U, 54U);
+  bool u32 = TmtPulseExtractor_eq3(source, size, start, stop, 85U, 51U, 50U);
+  bool u64 = TmtPulseExtractor_eq3(source, size, start, stop, 85U, 54U, 52U);
+  bool i16 = TmtPulseExtractor_eq3(source, size, start, stop, 73U, 49U, 54U);
+  bool i32 = TmtPulseExtractor_eq3(source, size, start, stop, 73U, 51U, 50U);
+  bool i64 = TmtPulseExtractor_eq3(source, size, start, stop, 73U, 54U, 52U);
+  bool sz = TmtPulseExtractor_eq4(source, size, start, stop, 83U, 105U, 122U, 101U);
+  bool int8 = TmtPulseExtractor_eq4(source, size, start, stop, 73U, 110U, 116U, 56U);
+  bool uint8 = TmtPulseExtractor_eq5(source, size, start, stop, 85U, 73U, 110U, 116U, 56U);
+  bool int16 = TmtPulseExtractor_eq5(source, size, start, stop, 73U, 110U, 116U, 49U, 54U);
+  bool int32 = TmtPulseExtractor_eq5(source, size, start, stop, 73U, 110U, 116U, 51U, 50U);
+  bool int64 = TmtPulseExtractor_eq5(source, size, start, stop, 73U, 110U, 116U, 54U, 52U);
+  bool sizet = TmtPulseExtractor_eq5(source, size, start, stop, 83U, 105U, 122U, 101U, 84U);
+  bool uint16 = TmtPulseExtractor_eq6(source, size, start, stop, 85U, 73U, 110U, 116U, 49U, 54U);
+  bool uint32 = TmtPulseExtractor_eq6(source, size, start, stop, 85U, 73U, 110U, 116U, 51U, 50U);
+  bool uint64 = TmtPulseExtractor_eq6(source, size, start, stop, 85U, 73U, 110U, 116U, 54U, 52U);
+  return
+    u8 || i8 || u16 || u32 || u64 || i16 || i32 || i64 || sz || int8 || uint8 || int16 || int32 ||
+      int64
+    || sizet
+    || uint16
+    || uint32
+    || uint64;
+}
+
+uint32_t
+TmtPulseExtractor_hash_ident(uint8_t *source, uint32_t size, uint32_t start, uint32_t stop)
+{
+  uint32_t i = start;
+  uint32_t acc = 2166136261U;
+  while (true)
+  {
+    uint32_t __anf00 = i;
+    if (!(__anf00 < stop))
+      break;
+    uint32_t cur = i;
+    uint8_t b = TmtPulseLexer_peek(source, size, cur);
+    uint32_t b32 = (uint32_t)b;
+    uint32_t __anf0 = acc;
+    acc = (__anf0 ^ b32) * 16777619U;
+    i = cur + 1U;
+  }
+  uint32_t final_h = acc;
+  return final_h == 0U ? 1U : final_h;
+}
+
+bool
+TmtPulseExtractor_line_ends_with_mach_mod(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  TmtPulseExtractor_alias_table tbl
+)
+{
+  uint32_t pos = start;
+  uint32_t last_s = start;
+  uint32_t last_e = start;
+  bool seen = false;
+  while (true)
+  {
+    uint32_t cur = pos;
+    bool ite;
+    if (cur < size)
+    {
+      uint8_t c = TmtPulseLexer_peek(source, size, cur);
+      ite = c != 10U && c != 13U;
+    }
+    else
+      ite = false;
+    if (!ite)
+      break;
+    uint32_t cur0 = pos;
+    uint8_t c = TmtPulseLexer_peek(source, size, cur0);
+    if (c == 32U || c == 9U)
+      pos = cur0 + 1U;
+    else if (c == 46U)
+      pos = cur0 + 1U;
+    else if (TmtPulseTypes_is_ident_start(c))
+    {
+      uint32_t stop = TmtPulseLexer_scan_ident_end(source, size, cur0 + 1U);
+      last_s = cur0;
+      last_e = stop;
+      seen = true;
+      pos = stop;
+    }
+    else
+      pos = size;
+  }
+  bool __anf0 = seen;
+  if (__anf0)
+  {
+    uint32_t ls = last_s;
+    uint32_t le = last_e;
+    bool direct = TmtPulseExtractor_is_mach_int_mod(source, size, ls, le);
+    if (direct)
+      return true;
+    else
+    {
+      uint32_t h = TmtPulseExtractor_hash_ident(source, size, ls, le);
+      return
+        h != 0U &&
+          (h == tbl.a0 || h == tbl.a1 || h == tbl.a2 || h == tbl.a3 || h == tbl.a4 || h == tbl.a5 ||
+            h == tbl.a6
+          || h == tbl.a7);
+    }
+  }
+  else
+    return false;
+}
+
+uint32_t
+TmtPulseExtractor_scan_module_alias_hash(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  TmtPulseExtractor_alias_table tbl
+)
+{
+  uint32_t pos = start;
+  while (true)
+  {
+    uint32_t cur = pos;
+    bool ite;
+    if (cur < size)
+    {
+      uint8_t c = TmtPulseLexer_peek(source, size, cur);
+      ite = c == 32U || c == 9U;
+    }
+    else
+      ite = false;
+    if (!ite)
+      break;
+    uint32_t __anf0 = pos;
+    pos = __anf0 + 1U;
+  }
+  uint32_t as_pos = pos;
+  uint8_t __anf0 = TmtPulseLexer_peek(source, size, as_pos);
+  if (as_pos < size && TmtPulseTypes_is_ident_start(__anf0))
+  {
+    uint32_t ae_pos = TmtPulseLexer_scan_ident_end(source, size, as_pos + 1U);
+    pos = ae_pos;
+    while (true)
+    {
+      uint32_t cur = pos;
+      bool ite;
+      if (cur < size)
+      {
+        uint8_t c = TmtPulseLexer_peek(source, size, cur);
+        ite = c == 32U || c == 9U;
+      }
+      else
+        ite = false;
+      if (!ite)
+        break;
+      uint32_t __anf01 = pos;
+      pos = __anf01 + 1U;
+    }
+    uint32_t eq_pos = pos;
+    uint8_t __anf01 = TmtPulseLexer_peek(source, size, eq_pos);
+    if (eq_pos < size && __anf01 == 61U)
+    {
+      uint32_t rhs_start = eq_pos + 1U;
+      bool is_mach = TmtPulseExtractor_line_ends_with_mach_mod(source, size, rhs_start, tbl);
+      if (is_mach)
+        return TmtPulseExtractor_hash_ident(source, size, as_pos, ae_pos);
+      else
+        return 0U;
+    }
+    else
+      return 0U;
+  }
+  else
+    return 0U;
+}
+
 void
 TmtPulseExtractor_emit_candidate(
   TmtPulseTypes_candidate *output,
@@ -887,23 +1072,26 @@ uint32_t TmtPulseTypes_flip_kind(uint32_t k)
 }
 
 bool
-TmtPulseExtractor_is_mach_int_mod(
+TmtPulseExtractor_is_mach_or_alias(
   uint8_t *source,
   uint32_t size,
   uint32_t start,
-  uint32_t stop
+  uint32_t stop,
+  TmtPulseExtractor_alias_table tbl
 )
 {
-  bool u8 = TmtPulseExtractor_eq2(source, size, start, stop, 85U, 56U);
-  bool i8 = TmtPulseExtractor_eq2(source, size, start, stop, 73U, 56U);
-  bool u16 = TmtPulseExtractor_eq3(source, size, start, stop, 85U, 49U, 54U);
-  bool u32 = TmtPulseExtractor_eq3(source, size, start, stop, 85U, 51U, 50U);
-  bool u64 = TmtPulseExtractor_eq3(source, size, start, stop, 85U, 54U, 52U);
-  bool i16 = TmtPulseExtractor_eq3(source, size, start, stop, 73U, 49U, 54U);
-  bool i32 = TmtPulseExtractor_eq3(source, size, start, stop, 73U, 51U, 50U);
-  bool i64 = TmtPulseExtractor_eq3(source, size, start, stop, 73U, 54U, 52U);
-  bool sz = TmtPulseExtractor_eq4(source, size, start, stop, 83U, 105U, 122U, 101U);
-  return u8 || i8 || u16 || u32 || u64 || i16 || i32 || i64 || sz;
+  bool direct = TmtPulseExtractor_is_mach_int_mod(source, size, start, stop);
+  if (direct)
+    return true;
+  else
+  {
+    uint32_t h = TmtPulseExtractor_hash_ident(source, size, start, stop);
+    return
+      h != 0U &&
+        (h == tbl.a0 || h == tbl.a1 || h == tbl.a2 || h == tbl.a3 || h == tbl.a4 || h == tbl.a5 ||
+          h == tbl.a6
+        || h == tbl.a7);
+  }
 }
 
 uint32_t TmtPulseTypes_kind_lt = 1U;
@@ -1060,6 +1248,36 @@ uint32_t TmtPulseTypes_alt_arith_kind(uint32_t k)
 
 uint32_t TmtPulseTypes_rule_mach_arith_alt = 14U;
 
+uint32_t
+TmtPulseExtractor_classify_mach_cmp_only(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+)
+{
+  bool __anf0 = TmtPulseExtractor_eq2(source, size, start, stop, 108U, 116U);
+  if (__anf0)
+    return TmtPulseTypes_kind_lt;
+  else
+  {
+    bool __anf01 = TmtPulseExtractor_eq3(source, size, start, stop, 108U, 116U, 101U);
+    if (__anf01)
+      return TmtPulseTypes_kind_le;
+    else
+    {
+      bool __anf02 = TmtPulseExtractor_eq2(source, size, start, stop, 103U, 116U);
+      if (__anf02)
+        return TmtPulseTypes_kind_gt;
+      else
+      {
+        bool __anf03 = TmtPulseExtractor_eq3(source, size, start, stop, 103U, 116U, 101U);
+        return __anf03 ? TmtPulseTypes_kind_ge : 0U;
+      }
+    }
+  }
+}
+
 uint32_t TmtPulseLexer_scan_int_literal_end(uint8_t *source, uint32_t size, uint32_t start)
 {
   uint32_t cursor = start;
@@ -1147,6 +1365,12 @@ TmtPulseExtractor_extract_fst(
   bool expect_bind_eq = false;
   bool at_decl_head = false;
   uint32_t ignore_line = 0U;
+  TmtPulseExtractor_alias_table
+  aliases =
+    {
+      .a0 = 0U, .a1 = 0U, .a2 = 0U, .a3 = 0U, .a4 = 0U, .a5 = 0U, .a6 = 0U, .a7 = 0U, .next = 0U,
+      .open_mach = false
+    };
   while (true)
   {
     uint32_t __anf00 = cursor;
@@ -1352,6 +1576,166 @@ TmtPulseExtractor_extract_fst(
           brace_depth = 0U;
           expect_bind_eq = true;
           at_decl_head = false;
+          bool is_open_kw = TmtPulseExtractor_eq4(source, size, at, stop, 111U, 112U, 101U, 110U);
+          bool
+          is_module_kw =
+            TmtPulseExtractor_eq6(source,
+              size,
+              at,
+              stop,
+              109U,
+              111U,
+              100U,
+              117U,
+              108U,
+              101U);
+          TmtPulseExtractor_alias_table cur_tbl = aliases;
+          if (is_open_kw)
+          {
+            bool
+            opens_mach = TmtPulseExtractor_line_ends_with_mach_mod(source, size, stop, cur_tbl);
+            if (opens_mach)
+              aliases =
+                (
+                  (TmtPulseExtractor_alias_table){
+                    .a0 = cur_tbl.a0,
+                    .a1 = cur_tbl.a1,
+                    .a2 = cur_tbl.a2,
+                    .a3 = cur_tbl.a3,
+                    .a4 = cur_tbl.a4,
+                    .a5 = cur_tbl.a5,
+                    .a6 = cur_tbl.a6,
+                    .a7 = cur_tbl.a7,
+                    .next = cur_tbl.next,
+                    .open_mach = true
+                  }
+                );
+          }
+          else if (is_module_kw)
+          {
+            uint32_t ah = TmtPulseExtractor_scan_module_alias_hash(source, size, stop, cur_tbl);
+            if (ah != 0U)
+              aliases =
+                ah == 0U ? cur_tbl
+                         : cur_tbl.next == 0U ? (
+                                                (TmtPulseExtractor_alias_table){
+                                                  .a0 = ah,
+                                                  .a1 = cur_tbl.a1,
+                                                  .a2 = cur_tbl.a2,
+                                                  .a3 = cur_tbl.a3,
+                                                  .a4 = cur_tbl.a4,
+                                                  .a5 = cur_tbl.a5,
+                                                  .a6 = cur_tbl.a6,
+                                                  .a7 = cur_tbl.a7,
+                                                  .next = 1U,
+                                                  .open_mach = cur_tbl.open_mach
+                                                }
+                                              )
+                                              : cur_tbl.next == 1U ? (
+                                                                     (TmtPulseExtractor_alias_table){
+                                                                       .a0 = cur_tbl.a0,
+                                                                       .a1 = ah,
+                                                                       .a2 = cur_tbl.a2,
+                                                                       .a3 = cur_tbl.a3,
+                                                                       .a4 = cur_tbl.a4,
+                                                                       .a5 = cur_tbl.a5,
+                                                                       .a6 = cur_tbl.a6,
+                                                                       .a7 = cur_tbl.a7,
+                                                                       .next = 2U,
+                                                                       .open_mach = cur_tbl.open_mach
+                                                                     }
+                                                                   )
+                                                                   : cur_tbl.next == 2U ? (
+                                                                                          (TmtPulseExtractor_alias_table){
+                                                                                            .a0 = cur_tbl.a0,
+                                                                                            .a1 = cur_tbl.a1,
+                                                                                            .a2 = ah,
+                                                                                            .a3 = cur_tbl.a3,
+                                                                                            .a4 = cur_tbl.a4,
+                                                                                            .a5 = cur_tbl.a5,
+                                                                                            .a6 = cur_tbl.a6,
+                                                                                            .a7 = cur_tbl.a7,
+                                                                                            .next = 3U,
+                                                                                            .open_mach = cur_tbl.open_mach
+                                                                                          }
+                                                                                        )
+                                                                                        : cur_tbl.next
+                                                                                        == 3U ? (
+                                                                                                (TmtPulseExtractor_alias_table){
+                                                                                                  .a0 = cur_tbl.a0,
+                                                                                                  .a1 = cur_tbl.a1,
+                                                                                                  .a2 = cur_tbl.a2,
+                                                                                                  .a3 = ah,
+                                                                                                  .a4 = cur_tbl.a4,
+                                                                                                  .a5 = cur_tbl.a5,
+                                                                                                  .a6 = cur_tbl.a6,
+                                                                                                  .a7 = cur_tbl.a7,
+                                                                                                  .next = 4U,
+                                                                                                  .open_mach = cur_tbl.open_mach
+                                                                                                }
+                                                                                              )
+                                                                                              : cur_tbl.next
+                                                                                              == 4U ? (
+                                                                                                      (TmtPulseExtractor_alias_table){
+                                                                                                        .a0 = cur_tbl.a0,
+                                                                                                        .a1 = cur_tbl.a1,
+                                                                                                        .a2 = cur_tbl.a2,
+                                                                                                        .a3 = cur_tbl.a3,
+                                                                                                        .a4 = ah,
+                                                                                                        .a5 = cur_tbl.a5,
+                                                                                                        .a6 = cur_tbl.a6,
+                                                                                                        .a7 = cur_tbl.a7,
+                                                                                                        .next = 5U,
+                                                                                                        .open_mach = cur_tbl.open_mach
+                                                                                                      }
+                                                                                                    )
+                                                                                                    : cur_tbl.next
+                                                                                                    ==
+                                                                                                      5U ? (
+                                                                                                           (TmtPulseExtractor_alias_table){
+                                                                                                             .a0 = cur_tbl.a0,
+                                                                                                             .a1 = cur_tbl.a1,
+                                                                                                             .a2 = cur_tbl.a2,
+                                                                                                             .a3 = cur_tbl.a3,
+                                                                                                             .a4 = cur_tbl.a4,
+                                                                                                             .a5 = ah,
+                                                                                                             .a6 = cur_tbl.a6,
+                                                                                                             .a7 = cur_tbl.a7,
+                                                                                                             .next = 6U,
+                                                                                                             .open_mach = cur_tbl.open_mach
+                                                                                                           }
+                                                                                                         )
+                                                                                                         : cur_tbl.next
+                                                                                                         ==
+                                                                                                           6U ? (
+                                                                                                                (TmtPulseExtractor_alias_table){
+                                                                                                                  .a0 = cur_tbl.a0,
+                                                                                                                  .a1 = cur_tbl.a1,
+                                                                                                                  .a2 = cur_tbl.a2,
+                                                                                                                  .a3 = cur_tbl.a3,
+                                                                                                                  .a4 = cur_tbl.a4,
+                                                                                                                  .a5 = cur_tbl.a5,
+                                                                                                                  .a6 = ah,
+                                                                                                                  .a7 = cur_tbl.a7,
+                                                                                                                  .next = 7U,
+                                                                                                                  .open_mach = cur_tbl.open_mach
+                                                                                                                }
+                                                                                                              )
+                                                                                                              : (
+                                                                                                                (TmtPulseExtractor_alias_table){
+                                                                                                                  .a0 = cur_tbl.a0,
+                                                                                                                  .a1 = cur_tbl.a1,
+                                                                                                                  .a2 = cur_tbl.a2,
+                                                                                                                  .a3 = cur_tbl.a3,
+                                                                                                                  .a4 = cur_tbl.a4,
+                                                                                                                  .a5 = cur_tbl.a5,
+                                                                                                                  .a6 = cur_tbl.a6,
+                                                                                                                  .a7 = ah,
+                                                                                                                  .next = 0U,
+                                                                                                                  .open_mach = cur_tbl.open_mach
+                                                                                                                }
+                                                                                                              );
+          }
           cursor = stop;
         }
         else
@@ -1574,10 +1958,16 @@ TmtPulseExtractor_extract_fst(
                           }
                           else
                           {
+                            uint8_t __anf24 = TmtPulseLexer_peek(source, size, stop);
+                            TmtPulseExtractor_alias_table __anf012 = aliases;
                             bool
-                            __anf16 = TmtPulseExtractor_is_mach_int_mod(source, size, at, stop);
-                            uint8_t __anf012 = TmtPulseLexer_peek(source, size, stop);
-                            if (in_exec && __anf16 && stop < size && __anf012 == 46U)
+                            __anf16 =
+                              TmtPulseExtractor_is_mach_or_alias(source,
+                                size,
+                                at,
+                                stop,
+                                __anf012);
+                            if (in_exec && stop < size && __anf24 == 46U && __anf16)
                             {
                               uint32_t member_start = stop + 1U;
                               uint8_t __anf013 = TmtPulseLexer_peek(source, size, member_start);
@@ -1642,7 +2032,55 @@ TmtPulseExtractor_extract_fst(
                                 cursor = stop;
                             }
                             else
-                              cursor = stop;
+                            {
+                              TmtPulseExtractor_alias_table __anf25 = aliases;
+                              uint8_t __anf17 = TmtPulseLexer_peek(source, size, stop);
+                              uint8_t __anf013 = TmtPulseLexer_peek(source, size, stop);
+                              if
+                              (
+                                in_exec && __anf25.open_mach && stop < size &&
+                                  (__anf17 == 32U || __anf013 == 40U)
+                              )
+                              {
+                                bool not_after_dot;
+                                if (at > 0U)
+                                {
+                                  uint8_t __anf014 = TmtPulseLexer_peek(source, size, at - 1U);
+                                  not_after_dot = __anf014 != 46U;
+                                }
+                                else
+                                  not_after_dot = true;
+                                uint32_t
+                                kind =
+                                  TmtPulseExtractor_classify_mach_cmp_only(source,
+                                    size,
+                                    at,
+                                    stop);
+                                TmtPulseTypes_span
+                                sp = { .first = at, .last = stop, .line = ln, .col = col };
+                                TmtPulseExtractor_emit_candidate(output,
+                                  capacity,
+                                  &count_ref,
+                                  not_after_dot && kind > 0U,
+                                  TmtPulseTypes_make_candidate(TmtPulseTypes_rule_mach_cmp_boundary,
+                                    kind,
+                                    TmtPulseTypes_flip_kind(kind),
+                                    sp,
+                                    is_ign));
+                                TmtPulseExtractor_emit_candidate(output,
+                                  capacity,
+                                  &count_ref,
+                                  not_after_dot && full_mode && kind > 0U,
+                                  TmtPulseTypes_make_candidate(TmtPulseTypes_rule_cmp_negation,
+                                    kind,
+                                    TmtPulseTypes_negate_cmp_kind(kind),
+                                    sp,
+                                    is_ign));
+                                cursor = stop;
+                              }
+                              else
+                                cursor = stop;
+                            }
                           }
                         }
                       }

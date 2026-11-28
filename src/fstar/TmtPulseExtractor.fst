@@ -96,7 +96,8 @@ fn eq6 (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
   } else { false }
 }
 
-// Classify machine-integer module alias (U8, U16, U32, U64, I8, I16, I32, I64, Size).
+// Classify machine-integer module name or alias
+// (U8..U64, I8..I64, Size, UInt8..UInt64, Int8..Int64, SizeT).
 fn is_mach_int_mod (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
   (size:U32.t{U32.v size == Seq.length bytes})
   (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
@@ -113,7 +114,221 @@ fn is_mach_int_mod (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t)
   let i32 = eq3 source size start stop 73uy 51uy 50uy;
   let i64 = eq3 source size start stop 73uy 54uy 52uy;
   let sz = eq4 source size start stop 83uy 105uy 122uy 101uy;
-  u8 || i8 || u16 || u32 || u64 || i16 || i32 || i64 || sz
+  let int8 = eq4 source size start stop 73uy 110uy 116uy 56uy;
+  let uint8 = eq5 source size start stop 85uy 73uy 110uy 116uy 56uy;
+  let int16 = eq5 source size start stop 73uy 110uy 116uy 49uy 54uy;
+  let int32 = eq5 source size start stop 73uy 110uy 116uy 51uy 50uy;
+  let int64 = eq5 source size start stop 73uy 110uy 116uy 54uy 52uy;
+  let sizet = eq5 source size start stop 83uy 105uy 122uy 101uy 84uy;
+  let uint16 = eq6 source size start stop 85uy 73uy 110uy 116uy 49uy 54uy;
+  let uint32 = eq6 source size start stop 85uy 73uy 110uy 116uy 51uy 50uy;
+  let uint64 = eq6 source size start stop 85uy 73uy 110uy 116uy 54uy 52uy;
+  u8 || i8 || u16 || u32 || u64 || i16 || i32 || i64 || sz ||
+  int8 || uint8 || int16 || int32 || int64 || sizet || uint16 || uint32 || uint64
+}
+
+// Compute non-zero 32-bit FNV-1a hash for identifier slice source[start..stop).
+fn hash_ident (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns h:U32.t
+  ensures pts_to source #p bytes
+{
+  let mut i = start;
+  let mut acc : U32.t = 2166136261ul;
+  while (U32.lt !i stop)
+  invariant exists* (cur:U32.t) (hv:U32.t).
+    pts_to i cur ** pts_to acc hv ** pts_to source #p bytes **
+    pure (U32.v start <= U32.v cur /\ U32.v cur <= U32.v stop)
+  decreases (U32.v stop - U32.v !i)
+  {
+    let cur = !i;
+    let b = L.peek source size cur;
+    let b32 = FStar.Int.Cast.uint8_to_uint32 b;
+    acc := U32.mul_mod (U32.logxor !acc b32) 16777619ul;
+    i := U32.add cur 1ul;
+  };
+  let final_h = !acc;
+  if (final_h = 0ul) { 1ul } else { final_h }
+}
+
+noeq type alias_table = {
+  a0: U32.t; a1: U32.t; a2: U32.t; a3: U32.t;
+  a4: U32.t; a5: U32.t; a6: U32.t; a7: U32.t;
+  next: U32.t;
+  open_mach: bool;
+}
+
+inline_for_extraction
+let empty_aliases : alias_table = {
+  a0 = 0ul; a1 = 0ul; a2 = 0ul; a3 = 0ul;
+  a4 = 0ul; a5 = 0ul; a6 = 0ul; a7 = 0ul;
+  next = 0ul;
+  open_mach = false;
+}
+
+inline_for_extraction
+let hash_in_table (h:U32.t) (t:alias_table) : bool =
+  h <> 0ul &&
+  (h = t.a0 || h = t.a1 || h = t.a2 || h = t.a3 ||
+   h = t.a4 || h = t.a5 || h = t.a6 || h = t.a7)
+
+inline_for_extraction
+let add_alias_to_table (t:alias_table) (h:U32.t) : alias_table =
+  if h = 0ul then t
+  else if t.next = 0ul then { t with a0 = h; next = 1ul }
+  else if t.next = 1ul then { t with a1 = h; next = 2ul }
+  else if t.next = 2ul then { t with a2 = h; next = 3ul }
+  else if t.next = 3ul then { t with a3 = h; next = 4ul }
+  else if t.next = 4ul then { t with a4 = h; next = 5ul }
+  else if t.next = 5ul then { t with a5 = h; next = 6ul }
+  else if t.next = 6ul then { t with a6 = h; next = 7ul }
+  else { t with a7 = h; next = 0ul }
+
+// Scan trailing identifier segment on the current line after `start` (e.g. `FStar.UInt32` -> `UInt32`)
+// and return true if it names a machine-integer module or an existing alias.
+fn line_ends_with_mach_mod (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size})
+  (tbl:alias_table) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let mut pos = start;
+  let mut last_s : U32.t = start;
+  let mut last_e : U32.t = start;
+  let mut seen : bool = false;
+  while (
+    let cur = !pos;
+    if (U32.lt cur size) {
+      let c = L.peek source size cur;
+      c <> 10uy && c <> 13uy
+    } else { false }
+  )
+  invariant exists* (cur:U32.t) (ls:U32.t) (le:U32.t) (sn:bool).
+    pts_to pos cur ** pts_to last_s ls ** pts_to last_e le ** pts_to seen sn **
+    pts_to source #p bytes **
+    pure (U32.v start <= U32.v cur /\ U32.v cur <= U32.v size /\
+          U32.v ls <= U32.v le /\ U32.v le <= U32.v size)
+  decreases (U32.v size - U32.v !pos)
+  {
+    let cur = !pos;
+    let c = L.peek source size cur;
+    if (c = 32uy || c = 9uy) {
+      pos := U32.add cur 1ul;
+    } else if (c = 46uy) {
+      pos := U32.add cur 1ul;
+    } else if (T.is_ident_start c) {
+      let stop = L.scan_ident_end source size (U32.add cur 1ul);
+      last_s := cur;
+      last_e := stop;
+      seen := true;
+      pos := stop;
+    } else {
+      // Stop on comment or non-module token
+      pos := size;
+    }
+  };
+  if (!seen) {
+    let ls = !last_s;
+    let le = !last_e;
+    let direct = is_mach_int_mod source size ls le;
+    if (direct) { true }
+    else {
+      let h = hash_ident source size ls le;
+      hash_in_table h tbl
+    }
+  } else { false }
+}
+
+// Parse `module <Alias> = <TargetPath>` starting right after `module`.
+// Returns non-zero hash of `<Alias>` if `<TargetPath>` resolves to a machine-integer module, else 0ul.
+fn scan_module_alias_hash (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size})
+  (tbl:alias_table) (#p:perm)
+  requires pts_to source #p bytes
+  returns alias_h:U32.t
+  ensures pts_to source #p bytes
+{
+  let mut pos = start;
+  // Skip spaces/tabs
+  while (
+    let cur = !pos;
+    if (U32.lt cur size) {
+      let c = L.peek source size cur;
+      c = 32uy || c = 9uy
+    } else { false }
+  )
+  invariant exists* (cur:U32.t).
+    pts_to pos cur ** pts_to source #p bytes **
+    pure (U32.v start <= U32.v cur /\ U32.v cur <= U32.v size)
+  decreases (U32.v size - U32.v !pos)
+  {
+    pos := U32.add !pos 1ul;
+  };
+  let as_pos = !pos;
+  if (U32.lt as_pos size && T.is_ident_start (L.peek source size as_pos)) {
+    let ae_pos = L.scan_ident_end source size (U32.add as_pos 1ul);
+    pos := ae_pos;
+    // Skip spaces/tabs before '='
+    while (
+      let cur = !pos;
+      if (U32.lt cur size) {
+        let c = L.peek source size cur;
+        c = 32uy || c = 9uy
+      } else { false }
+    )
+    invariant exists* (cur:U32.t).
+      pts_to pos cur ** pts_to source #p bytes **
+      pure (U32.v ae_pos <= U32.v cur /\ U32.v cur <= U32.v size)
+    decreases (U32.v size - U32.v !pos)
+    {
+      pos := U32.add !pos 1ul;
+    };
+    let eq_pos = !pos;
+    if (U32.lt eq_pos size && L.peek source size eq_pos = 61uy) {
+      let rhs_start = U32.add eq_pos 1ul;
+      let is_mach = line_ends_with_mach_mod source size rhs_start tbl;
+      if (is_mach) {
+        hash_ident source size as_pos ae_pos
+      } else { 0ul }
+    } else { 0ul }
+  } else { 0ul }
+}
+
+// Helper: check if identifier source[start..stop) is a known or aliased machine-integer module.
+fn is_mach_or_alias (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size})
+  (tbl:alias_table) (#p:perm)
+  requires pts_to source #p bytes
+  returns ok:bool
+  ensures pts_to source #p bytes
+{
+  let direct = is_mach_int_mod source size start stop;
+  if (direct) { true }
+  else {
+    let h = hash_ident source size start stop;
+    hash_in_table h tbl
+  }
+}
+
+// Classify comparison-only machine-integer member (`lt`, `lte`, `gt`, `gte`).
+fn classify_mach_cmp_only (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns kind:U32.t
+  ensures pts_to source #p bytes
+{
+  if (eq2 source size start stop 108uy 116uy) { T.kind_lt }
+  else if (eq3 source size start stop 108uy 116uy 101uy) { T.kind_le }
+  else if (eq2 source size start stop 103uy 116uy) { T.kind_gt }
+  else if (eq3 source size start stop 103uy 116uy 101uy) { T.kind_ge }
+  else { 0ul }
 }
 
 // Classify member name after `<MachMod>.`: returns kind_id (0ul if not a mutable operator).
@@ -377,14 +592,17 @@ fn extract_fst
   let mut expect_bind_eq : bool = false;
   let mut at_decl_head : bool = false;
   let mut ignore_line : U32.t = 0ul;
+  let mut aliases : alias_table = empty_aliases;
 
   while (U32.lt !cursor size)
   invariant exists* (at:U32.t) (ln:U32.t) (ls:U32.t) (cnt:U32.t) (reg:U8.t)
-                    (pd:U32.t) (bd:U32.t) (eb:bool) (dh:bool) (igl:U32.t) (cs:Seq.seq T.candidate).
+                    (pd:U32.t) (bd:U32.t) (eb:bool) (dh:bool) (igl:U32.t)
+                    (tbl:alias_table) (cs:Seq.seq T.candidate).
     pts_to cursor at ** pts_to line ln ** pts_to line_start ls **
     pts_to count_ref cnt ** pts_to region reg **
     pts_to paren_depth pd ** pts_to brace_depth bd **
     pts_to expect_bind_eq eb ** pts_to at_decl_head dh ** pts_to ignore_line igl **
+    pts_to aliases tbl **
     pts_to source #p bytes ** pts_to output cs **
     pure (U32.v at <= U32.v size /\ U32.v ls <= U32.v at /\
           U32.v ln <= U32.v at + 1 /\
@@ -550,11 +768,21 @@ fn extract_fst
         at_decl_head := false;
         cursor := stop;
       } else if (is_top_head && is_non_exec) {
-        region := 1uy; // SPEC_DECL (`module X = Y`, `type t = ...`, etc.)
+        region := 1uy; // SPEC_DECL (`module X = Y`, `open FStar.UInt32`, `type t = ...`, etc.)
         paren_depth := 0ul;
         brace_depth := 0ul;
         expect_bind_eq := true;
         at_decl_head := false;
+        let is_open_kw = eq4 source size at stop 111uy 112uy 101uy 110uy;
+        let is_module_kw = eq6 source size at stop 109uy 111uy 100uy 117uy 108uy 101uy;
+        let cur_tbl = !aliases;
+        if (is_open_kw) {
+          let opens_mach = line_ends_with_mach_mod source size stop cur_tbl;
+          if (opens_mach) { aliases := { cur_tbl with open_mach = true }; };
+        } else if (is_module_kw) {
+          let ah = scan_module_alias_hash source size stop cur_tbl;
+          if (ah <> 0ul) { aliases := add_alias_to_table cur_tbl ah; };
+        };
         cursor := stop;
       } else if (reg = 2uy && !paren_depth = 0ul && is_spec) {
         // Only treat `Lemma`/`prop`/`slprop`/`Ghost`/`GTot` outside `( ... )` parameter lists as spec-only!
@@ -640,9 +868,10 @@ fn extract_fst
         } else {
           cursor := stop;
         }
-      } else if (in_exec && is_mach_int_mod source size at stop &&
-                 U32.lt stop size && L.peek source size stop = 46uy) {
-        // Qualified machine-int operator e.g. `U32.lt`, `U32.add`, `Size.lte`
+      } else if (in_exec &&
+                 U32.lt stop size && L.peek source size stop = 46uy &&
+                 is_mach_or_alias source size at stop !aliases) {
+        // Qualified machine-int operator e.g. `U32.lt`, `FStar.UInt32.gte`, `Money.gte`, `Size.lte`
         let member_start = U32.add stop 1ul;
         if (U32.lt member_start size && T.is_ident_start (L.peek source size member_start)) {
           let member_stop = L.scan_ident_end source size (U32.add member_start 1ul);
@@ -665,6 +894,19 @@ fn extract_fst
         } else {
           cursor := stop;
         }
+      } else if (in_exec && (!aliases).open_mach &&
+                 U32.lt stop size && (L.peek source size stop = 32uy || L.peek source size stop = 40uy)) {
+        // Unqualified machine-int comparison after `open FStar.UInt32` (e.g. `gte amount 5000ul`)
+        let not_after_dot =
+          if (U32.gt at 0ul) { L.peek source size (U32.sub at 1ul) <> 46uy }
+          else { true };
+        let kind = classify_mach_cmp_only source size at stop;
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref (not_after_dot && U32.gt kind 0ul)
+          (T.make_candidate T.rule_mach_cmp_boundary kind (T.flip_kind kind) sp is_ign);
+        emit_candidate output capacity count_ref (not_after_dot && full_mode && U32.gt kind 0ul)
+          (T.make_candidate T.rule_cmp_negation kind (T.negate_cmp_kind kind) sp is_ign);
+        cursor := stop;
       } else {
         cursor := stop;
       }

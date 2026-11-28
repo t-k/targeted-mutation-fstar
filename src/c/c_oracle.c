@@ -252,13 +252,20 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
 
 size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
                                 const char *scratch_dir,
-                                tmt_trace_entry *entries, size_t max_entries) {
+                                tmt_trace_entry *entries, size_t max_entries,
+                                bool *failed_out, char *warn_buf, size_t warn_cap) {
+  if (failed_out) *failed_out = false;
+  if (warn_buf && warn_cap > 0) warn_buf[0] = '\0';
   if (!cfg->c_file[0] || !cfg->c_test_cmd[0]) return 0;
 
   size_t c_len = 0;
   char *c_src = tmt_read_file(cfg->c_file, &c_len);
   if (!c_src || c_len == 0 || c_len > 16777216) {
     free(c_src);
+    if (failed_out) *failed_out = true;
+    if (warn_buf && warn_cap > 0) {
+      snprintf(warn_buf, warn_cap, "failed to read --c-file '%s'", cfg->c_file);
+    }
     return 0;
   }
 
@@ -268,6 +275,10 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
   uint8_t *ops = (uint8_t *)calloc(cap, sizeof(uint8_t));
   if (!spans || !ops) {
     free(c_src); free(spans); free(ops);
+    if (failed_out) *failed_out = true;
+    if (warn_buf && warn_cap > 0) {
+      snprintf(warn_buf, warn_cap, "out of memory scanning --c-file '%s'", cfg->c_file);
+    }
     return 0;
   }
   uint32_t found = TmtPulseCProbe_scan_c_comparisons((uint8_t *)c_src, (uint32_t)c_len,
@@ -280,13 +291,38 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
   char trace_path[TMT_MAX_PATH];
   snprintf(trace_path, sizeof(trace_path), "%s/c_trace.tsv", scratch_dir);
   bool timed_out = false;
-  int rc = tmt_run_shell_timeout(cfg->c_test_cmd, cfg->work_root,
-                                 "TMT_TRACE_OUT", trace_path,
-                                 cfg->timeout_sec * 2, cfg->kill_grace_sec, &timed_out);
-  if (timed_out || rc != 0) return 0;
+  char cmd_err[512] = "";
+  int rc = tmt_run_shell_timeout_capture(cfg->c_test_cmd, cfg->work_root,
+                                         "TMT_TRACE_OUT", trace_path,
+                                         cfg->timeout_sec * 2, cfg->kill_grace_sec,
+                                         &timed_out, cmd_err, sizeof(cmd_err));
+  if (timed_out || rc != 0) {
+    if (failed_out) *failed_out = true;
+    if (warn_buf && warn_cap > 0) {
+      /* Trim trailing newlines from stderr excerpt */
+      size_t el = strlen(cmd_err);
+      while (el > 0 && (cmd_err[el - 1] == '\n' || cmd_err[el - 1] == '\r')) cmd_err[--el] = '\0';
+      if (timed_out) {
+        snprintf(warn_buf, warn_cap, "--c-test-cmd timed out after %us (continuing without C operand trace)",
+                 cfg->timeout_sec * 2);
+      } else if (cmd_err[0]) {
+        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d): %.240s (continuing without C operand trace)",
+                 rc, cmd_err);
+      } else {
+        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d) (continuing without C operand trace)", rc);
+      }
+    }
+    return 0;
+  }
 
   FILE *fp = fopen(trace_path, "r");
-  if (!fp) return 0;
+  if (!fp) {
+    if (failed_out) *failed_out = true;
+    if (warn_buf && warn_cap > 0) {
+      snprintf(warn_buf, warn_cap, "--c-test-cmd exited 0 but did not produce trace file $TMT_TRACE_OUT (continuing without C operand trace)");
+    }
+    return 0;
+  }
   size_t count = 0;
   char line[1536];
   while (count < max_entries && fgets(line, sizeof(line), fp)) {
@@ -313,6 +349,12 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
     }
   }
   fclose(fp);
+  if (count == 0) {
+    if (failed_out) *failed_out = true;
+    if (warn_buf && warn_cap > 0) {
+      snprintf(warn_buf, warn_cap, "--c-test-cmd exited 0 but trace file $TMT_TRACE_OUT had 0 valid probe entries (continuing without C operand trace)");
+    }
+  }
   return count;
 }
 

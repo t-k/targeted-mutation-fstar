@@ -211,6 +211,56 @@ bool tmt_is_valid_rule_name(const char *name) {
   return false;
 }
 
+static size_t levenshtein_small(const char *a, const char *b) {
+  size_t la = strlen(a), lb = strlen(b);
+  if (la > 63) la = 63;
+  if (lb > 63) lb = 63;
+  size_t prev[64], cur[64];
+  for (size_t j = 0; j <= lb; j++) prev[j] = j;
+  for (size_t i = 1; i <= la; i++) {
+    cur[0] = i;
+    for (size_t j = 1; j <= lb; j++) {
+      size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
+      size_t d = prev[j] + 1;
+      size_t ins = cur[j - 1] + 1;
+      size_t sub = prev[j - 1] + cost;
+      size_t m = d < ins ? d : ins;
+      cur[j] = m < sub ? m : sub;
+    }
+    memcpy(prev, cur, (lb + 1) * sizeof(size_t));
+  }
+  return prev[lb];
+}
+
+const char *tmt_suggest_rule_name(const char *input) {
+  if (!input || !input[0]) return NULL;
+  const char *best = NULL;
+  size_t best_dist = 6; /* threshold: distance <= 5 */
+  for (uint32_t r = 1; r <= 18; r++) {
+    const char *rn = tmt_rule_name(r);
+    size_t d = levenshtein_small(input, rn);
+    if (d < best_dist) {
+      best_dist = d;
+      best = rn;
+    }
+    /* Also compare against versionless prefix (e.g. "mach-cmp-boundary") */
+    const char *slash = strchr(rn, '/');
+    if (slash) {
+      char base[64];
+      size_t bl = (size_t)(slash - rn);
+      if (bl >= sizeof(base)) bl = sizeof(base) - 1;
+      memcpy(base, rn, bl);
+      base[bl] = '\0';
+      size_t db = levenshtein_small(input, base);
+      if (db < best_dist) {
+        best_dist = db;
+        best = rn;
+      }
+    }
+  }
+  return best;
+}
+
 void tmt_print_rules(FILE *out) {
   fprintf(out, "Targeted mutation rules (--mutators targeted, default):\n");
   for (uint32_t r = 1; r <= 12; r++) {
@@ -807,13 +857,17 @@ void tmt_make_finding_id(const char *file, const TmtPulseTypes_candidate *c,
 static void drain_fd_nonblock(int fd, char *err_buf, size_t err_cap, size_t *err_used) {
   if (fd < 0) return;
   char discard[256];
-  for (;;) {
+  size_t budget = 8192;
+  while (budget > 0) {
     if (err_buf && err_used && *err_used + 1 < err_cap) {
-      ssize_t r = read(fd, err_buf + *err_used, err_cap - 1 - *err_used);
-      if (r > 0) { *err_used += (size_t)r; err_buf[*err_used] = '\0'; continue; }
+      size_t want = err_cap - 1 - *err_used;
+      if (want > budget) want = budget;
+      ssize_t r = read(fd, err_buf + *err_used, want);
+      if (r > 0) { *err_used += (size_t)r; err_buf[*err_used] = '\0'; budget -= (size_t)r; continue; }
     } else {
-      ssize_t r = read(fd, discard, sizeof(discard));
-      if (r > 0) continue;
+      size_t want = sizeof(discard) < budget ? sizeof(discard) : budget;
+      ssize_t r = read(fd, discard, want);
+      if (r > 0) { budget -= (size_t)r; continue; }
     }
     break;
   }
@@ -907,15 +961,21 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
   char discard[256];
   for (;;) {
     DWORD avail = 0;
-    while (PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+    size_t win_budget = 8192;
+    while (win_budget > 0 && PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
       DWORD got = 0;
       if (err_buf && err_used + 1 < err_cap) {
-        if (ReadFile(err_r, err_buf + err_used, (DWORD)(err_cap - 1 - err_used), &got, NULL) && got > 0) {
+        size_t want = err_cap - 1 - err_used;
+        if (want > win_budget) want = win_budget;
+        if (ReadFile(err_r, err_buf + err_used, (DWORD)want, &got, NULL) && got > 0) {
           err_used += got;
           err_buf[err_used] = '\0';
+          win_budget -= got;
         } else break;
       } else {
-        if (!ReadFile(err_r, discard, sizeof(discard), &got, NULL) || got == 0) break;
+        size_t want = sizeof(discard) < win_budget ? sizeof(discard) : win_budget;
+        if (!ReadFile(err_r, discard, (DWORD)want, &got, NULL) || got == 0) break;
+        win_budget -= got;
       }
     }
     if (WaitForSingleObject(pi.hProcess, 5) == WAIT_OBJECT_0) break;
@@ -1028,20 +1088,29 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
 #endif
 }
 
-int tmt_run_shell_timeout(const char *cmd, const char *cwd,
-                          const char *extra_env_key, const char *extra_env_val,
-                          uint32_t timeout_sec, uint32_t kill_grace_sec,
-                          bool *timed_out) {
+int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
+                                  const char *extra_env_key, const char *extra_env_val,
+                                  uint32_t timeout_sec, uint32_t kill_grace_sec,
+                                  bool *timed_out,
+                                  char *err_buf, size_t err_cap) {
   if (timed_out) *timed_out = false;
+  if (err_buf && err_cap > 0) err_buf[0] = '\0';
 #ifdef _WIN32
   if (extra_env_key && extra_env_key[0] && extra_env_val) {
     SetEnvironmentVariableA(extra_env_key, extra_env_val);
   }
   char *argv[] = {"cmd.exe", "/c", (char *)cmd, NULL};
-  return tmt_run_cmd_timeout(argv, cwd, timeout_sec, kill_grace_sec, timed_out, NULL, 0);
+  return tmt_run_cmd_timeout(argv, cwd, timeout_sec, kill_grace_sec, timed_out, err_buf, err_cap);
 #else
+  int err_pipe[2] = {-1, -1};
+  if (err_buf && err_cap > 0) {
+    if (pipe(err_pipe) != 0) { err_pipe[0] = err_pipe[1] = -1; }
+  }
   pid_t pid = fork();
-  if (pid < 0) return -1;
+  if (pid < 0) {
+    if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
+    return -1;
+  }
   if (pid == 0) {
     setpgid(0, 0);
     if (cwd && cwd[0]) {
@@ -1054,17 +1123,28 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
     if (devnull >= 0) {
       dup2(devnull, STDIN_FILENO);
       dup2(devnull, STDOUT_FILENO);
-      dup2(devnull, STDERR_FILENO);
+      if (err_pipe[1] >= 0) dup2(err_pipe[1], STDERR_FILENO);
+      else dup2(devnull, STDERR_FILENO);
       close(devnull);
     }
+    if (err_pipe[0] >= 0) close(err_pipe[0]);
+    if (err_pipe[1] >= 0) close(err_pipe[1]);
     execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
     _exit(127);
   }
 
   setpgid(pid, pid);
+  if (err_pipe[1] >= 0) close(err_pipe[1]);
+  if (err_pipe[0] >= 0) {
+    int flags = fcntl(err_pipe[0], F_GETFL, 0);
+    fcntl(err_pipe[0], F_SETFL, flags | O_NONBLOCK);
+  }
+
   double deadline = tmt_now_ms() + (double)timeout_sec * 1000.0;
   int status = 0;
+  size_t err_used = 0;
   for (;;) {
+    drain_fd_nonblock(err_pipe[0], err_buf, err_cap, &err_used);
     pid_t w = waitpid(pid, &status, WNOHANG);
     if (w == pid) break;
     if (w < 0) {
@@ -1073,11 +1153,16 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
     }
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
-      terminate_pgroup_graceful(pid, kill_grace_sec, &status, -1, NULL, 0, NULL);
+      terminate_pgroup_graceful(pid, kill_grace_sec, &status,
+                                err_pipe[0], err_buf, err_cap, &err_used);
       break;
     }
     struct timespec ts = {0, 2000000};
     nanosleep(&ts, NULL);
+  }
+  if (err_pipe[0] >= 0) {
+    drain_fd_nonblock(err_pipe[0], err_buf, err_cap, &err_used);
+    close(err_pipe[0]);
   }
   if (timed_out && *timed_out) return 124;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -1086,9 +1171,155 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
 #endif
 }
 
+int tmt_run_shell_timeout(const char *cmd, const char *cwd,
+                          const char *extra_env_key, const char *extra_env_val,
+                          uint32_t timeout_sec, uint32_t kill_grace_sec,
+                          bool *timed_out) {
+  return tmt_run_shell_timeout_capture(cmd, cwd, extra_env_key, extra_env_val,
+                                       timeout_sec, kill_grace_sec, timed_out, NULL, 0);
+}
+
 static bool ends_with(const char *s, const char *suffix) {
   size_t sl = strlen(s), sufl = strlen(suffix);
   return sl >= sufl && strcmp(s + sl - sufl, suffix) == 0;
+}
+
+static bool is_test_input_filename(const char *name) {
+  if (!name || !name[0]) return false;
+  return ends_with(name, ".c") || ends_with(name, ".h") ||
+         ends_with(name, ".sh") || ends_with(name, ".py") ||
+         ends_with(name, ".mk") || ends_with(name, ".fsti") ||
+         ends_with(name, ".json") ||
+         strcmp(name, "Makefile") == 0 || strcmp(name, "makefile") == 0 ||
+         strcmp(name, "GNUmakefile") == 0 || strcmp(name, "CMakeLists.txt") == 0;
+}
+
+static bool is_skipped_hash_dir(const char *name) {
+  return name[0] == '.' ||
+         strcmp(name, "build") == 0 || strcmp(name, "docs.local") == 0 ||
+         strcmp(name, "node_modules") == 0 || strcmp(name, "target") == 0;
+}
+
+typedef struct {
+  char **items;
+  size_t count;
+  size_t cap;
+} path_vec;
+
+static bool path_vec_push(path_vec *v, const char *s) {
+  if (v->count >= v->cap) {
+    size_t ncap = v->cap ? v->cap * 2 : 128;
+    char **ni = (char **)realloc(v->items, ncap * sizeof(char *));
+    if (!ni) return false;
+    v->items = ni;
+    v->cap = ncap;
+  }
+  size_t n = strlen(s);
+  char *dup = (char *)malloc(n + 1);
+  if (!dup) return false;
+  memcpy(dup, s, n + 1);
+  v->items[v->count++] = dup;
+  return true;
+}
+
+static void collect_test_input_files(const char *dir, const char *work_root,
+                                     const char *skip1, const char *skip2, const char *skip3,
+                                     path_vec *out, int depth) {
+  if (depth > 32) return;
+#ifdef _WIN32
+  char pat[TMT_MAX_PATH];
+  int pn = snprintf(pat, sizeof(pat), "%s\\*", dir);
+  if (pn < 0 || (size_t)pn >= sizeof(pat)) return;
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return;
+  do {
+    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) continue;
+    bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    char child[TMT_MAX_PATH];
+    int cn = snprintf(child, sizeof(child), "%s/%s", dir, fd.cFileName);
+    if (cn < 0 || (size_t)cn >= sizeof(child)) continue;
+    if (is_dir) {
+      if (is_skipped_hash_dir(fd.cFileName)) continue;
+      collect_test_input_files(child, work_root, skip1, skip2, skip3, out, depth + 1);
+    } else if (is_test_input_filename(fd.cFileName)) {
+      char norm[TMT_MAX_PATH];
+      tmt_normalize_display_path(work_root, child, norm, sizeof(norm));
+      if ((skip1 && skip1[0] && strcmp(norm, skip1) == 0) ||
+          (skip2 && skip2[0] && strcmp(norm, skip2) == 0) ||
+          (skip3 && skip3[0] && strcmp(norm, skip3) == 0)) continue;
+      path_vec_push(out, child);
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+#else
+  DIR *d = opendir(dir);
+  if (!d) return;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    char child[TMT_MAX_PATH];
+    int cn = snprintf(child, sizeof(child), "%s/%s", dir, ent->d_name);
+    if (cn < 0 || (size_t)cn >= sizeof(child)) continue;
+    struct stat st;
+    if (lstat(child, &st) != 0) continue;
+    if (S_ISDIR(st.st_mode)) {
+      if (is_skipped_hash_dir(ent->d_name)) continue;
+      collect_test_input_files(child, work_root, skip1, skip2, skip3, out, depth + 1);
+    } else if (S_ISREG(st.st_mode) && is_test_input_filename(ent->d_name)) {
+      char norm[TMT_MAX_PATH];
+      tmt_normalize_display_path(work_root, child, norm, sizeof(norm));
+      if ((skip1 && skip1[0] && strcmp(norm, skip1) == 0) ||
+          (skip2 && skip2[0] && strcmp(norm, skip2) == 0) ||
+          (skip3 && skip3[0] && strcmp(norm, skip3) == 0)) continue;
+      path_vec_push(out, child);
+    }
+  }
+  closedir(d);
+#endif
+}
+
+static int cmp_str_ptr(const void *a, const void *b) {
+  const char *sa = *(const char *const *)a;
+  const char *sb = *(const char *const *)b;
+  return strcmp(sa, sb);
+}
+
+static uint64_t hash_file_streaming(uint64_t h, const char *path) {
+  FILE *fp = fopen(path, "rb");
+  if (!fp) return h;
+  char buf[4096];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+    h = tmt_fnv1a64_update(h, buf, n);
+  }
+  fclose(fp);
+  return h;
+}
+
+uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
+                                        const char *skip_path1,
+                                        const char *skip_path2,
+                                        const char *skip_path3) {
+  if (!work_root || !work_root[0]) return h;
+  char s1[TMT_MAX_PATH] = "", s2[TMT_MAX_PATH] = "", s3[TMT_MAX_PATH] = "";
+  if (skip_path1 && skip_path1[0]) tmt_normalize_display_path(work_root, skip_path1, s1, sizeof(s1));
+  if (skip_path2 && skip_path2[0]) tmt_normalize_display_path(work_root, skip_path2, s2, sizeof(s2));
+  if (skip_path3 && skip_path3[0]) tmt_normalize_display_path(work_root, skip_path3, s3, sizeof(s3));
+
+  path_vec vec = {0};
+  collect_test_input_files(work_root, work_root, s1, s2, s3, &vec, 0);
+  if (vec.count > 1) qsort(vec.items, vec.count, sizeof(char *), cmp_str_ptr);
+  for (size_t i = 0; i < vec.count; i++) {
+    char norm[TMT_MAX_PATH];
+    tmt_normalize_display_path(work_root, vec.items[i], norm, sizeof(norm));
+    h = tmt_fnv1a64_update(h, norm, strlen(norm));
+    h = hash_file_streaming(h, vec.items[i]);
+    free(vec.items[i]);
+  }
+  free(vec.items);
+  return h;
 }
 
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],

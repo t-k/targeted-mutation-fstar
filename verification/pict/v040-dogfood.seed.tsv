@@ -1,0 +1,6 @@
+SyntaxForm	ListFormat	Selector	BaselineUpdate	CheckpointState	CiGate
+ConventionalAlias	Text	Valid	FullReplace	Fresh	Default
+QualifiedFStar	Jsonl	UnknownFn	PartialMerge	TestFileEdited	FailOnTimeout
+CustomAlias	Sarif	Valid	EmptyScopeProtect	RetestProofReuse	MinCompletionRate
+OpenedMod	Json	OutOfRangeLine	PartialMerge	TestFileEdited	RequireCandidates
+ConventionalAlias	Json	UnknownLineFile	EmptyScopeProtect	Fresh	RequireCandidates

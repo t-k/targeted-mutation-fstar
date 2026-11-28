@@ -71,35 +71,79 @@ Every core algorithm lives in `src/fstar/`, verifies with `fstar.exe --report_as
 ## Usage
 
 ```sh
-# Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe)
-targeted-mutation-fstar list --format text src/fstar
+# Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe; also supports jsonl)
+targeted-mutation-fstar list --format text fixtures/ThresholdDemo.fst
+targeted-mutation-fstar list --format jsonl fixtures/ThresholdDemo.fst
 
 # List all 18 supported mutation rules
 targeted-mutation-fstar --list-rules
 
-# Layer 1: F* proof oracle (auto-builds topological dependency .checked cache)
-targeted-mutation-fstar analyze -I src/fstar --z3rlimit 20 src/fstar/TmtPulseInterval.fst
+# Layer 1: Compare weak (`is_adult_weak`) vs strong (`is_adult_strong`) specs in the bundled fixture
+targeted-mutation-fstar analyze --z3rlimit 20 fixtures/ThresholdDemo.fst
+
+# Focus on a specific function and skip literal-threshold noise (`--profile logic`)
+targeted-mutation-fstar analyze --fn is_adult_weak --profile logic fixtures/ThresholdDemo.fst
+
+# Re-verify reverse-dependent local modules when a mutant survives its own module
+targeted-mutation-fstar analyze --check-dependents -I src/fstar src/fstar
 
 # Run full mutation set (12 targeted + 6 conventional rules = 18 rules)
 targeted-mutation-fstar analyze --mutators full -I src/fstar src/fstar/TmtPulseInterval.fst
 
-# Focus on a specific function and skip literal-threshold noise (`--profile logic`)
-targeted-mutation-fstar analyze -I proof/fstar --fn unicode_line_separator --profile logic proof/fstar/TmtPulseScan.fst
-
-# Layer 1 + Layer 2: test PROOF_SURVIVED mutants and emit SARIF 2.1.0 for CI
-targeted-mutation-fstar analyze -I proof/fstar \
-  --test-cmd 'sh scripts/verify-fstar.sh' \
-  --format sarif --fail-on-gaps proof/fstar/TmtPulseScan.fst
-
-# Diff-scoped PR analysis with baseline (preserving human-written reasons), file excludes, and checkpoint resume
+# Diff-scoped PR analysis with baseline (preserving out-of-scope entries & reasons), file excludes, and CI gates
 targeted-mutation-fstar analyze --since origin/main \
   --exclude 'fixtures/**' --exclude '*_Sample.fst' \
   --baseline tmt-baseline.json --write-baseline tmt-baseline.json \
   --checkpoint .tmt-checkpoint.jsonl --checkpoint-reset-on-mismatch \
+  --fail-on-gaps --fail-on-timeout --min-completion-rate 95 \
   --kill-grace 2 --shard 0/4 src/fstar
 ```
 
-Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `killGrace`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `failOnGaps`, `failOnSpecGaps`, `checkpointResetOnMismatch`).
+### Layer 2 Quick Start (Extracted C + Operand Trace + CI Gate)
+
+For mutants that survive F\*'s proof (`SPEC GAP`), attach a Layer 2 test command (`--test-cmd`) and optional C operand tracing (`--c-file` + `--c-test-cmd`) to pinpoint missing boundary inputs (`INPUT GAP`) or missing assertions (`ASSERTION GAP`):
+
+```sh
+# 1. Create a minimal C test harness instrumented with tmt_c_probe.h
+cat > /tmp/test_threshold.c <<'EOF'
+#include <stdbool.h>
+#include <stdint.h>
+#include "tmt_c_probe.h"
+
+static bool is_adult(uint32_t age) {
+  return tmt_probe_cmp_loc(0, "fixtures/ThresholdDemo.fst", 10, 4, (int64_t)age, 18);
+}
+
+int main(void) {
+  if (is_adult(10) != false) return 1;
+  if (is_adult(20) != true) return 1;
+  return 0;
+}
+EOF
+cc -std=c11 -O2 -Isrc/runtime /tmp/test_threshold.c -o /tmp/test_threshold
+
+# 2. Run Layer 1 + Layer 2 with SARIF output and CI gate
+#    - --test-cmd runs in an isolated copy of the workspace (or receives $TMT_MUTANT_FILE)
+#    - --c-file / --c-test-cmd runs the instrumented binary with $TMT_TRACE_OUT to collect operand extrema
+targeted-mutation-fstar analyze --fn is_adult_weak \
+  --test-cmd 'true' \
+  --c-file /tmp/test_threshold.c \
+  --c-test-cmd '/tmp/test_threshold' \
+  --checkpoint /tmp/.tmt-checkpoint.jsonl \
+  --format sarif --fail-on-gaps fixtures/ThresholdDemo.fst
+
+# 3. After strengthening your C test (e.g. adding is_adult(18) == true), re-run only Layer 2 while reusing Layer 1 proof verdicts:
+targeted-mutation-fstar analyze --fn is_adult_weak \
+  --test-cmd 'true' \
+  --c-file /tmp/test_threshold.c \
+  --c-test-cmd '/tmp/test_threshold' \
+  --checkpoint /tmp/.tmt-checkpoint.jsonl --retest \
+  --fail-on-gaps fixtures/ThresholdDemo.fst
+```
+
+> **Note on `list` formats:** `analyze` supports `text`, `json`, `jsonl`, and `sarif`. `list` supports `text`, `json`, and `jsonl` (passing `--format sarif` to `list` exits with code `1`).
+
+Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `killGrace`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointResetOnMismatch`).
 
 > **Note on Layer 2 `--test-cmd` / `--c-test-cmd`:** Standard `--test-cmd` runs in an isolated workspace copy, whereas `--c-test-cmd` and commands referencing `$TMT_MUTANT_FILE` run in your working directory (`work_root`). Because mutations can alter control flow or external endpoints, run Layer 2 tests only against isolated/local test environments.
 

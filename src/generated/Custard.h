@@ -57,6 +57,21 @@ typedef struct TmtPulseTypes_candidate_s
 }
 TmtPulseTypes_candidate;
 
+typedef struct TmtPulseExtractor_alias_table_s
+{
+  uint32_t a0;
+  uint32_t a1;
+  uint32_t a2;
+  uint32_t a3;
+  uint32_t a4;
+  uint32_t a5;
+  uint32_t a6;
+  uint32_t a7;
+  uint32_t next;
+  bool open_mach;
+}
+TmtPulseExtractor_alias_table;
+
 bool
 TmtPulseLexer_contains_tmt_ignore(
   uint8_t *source,
@@ -186,6 +201,33 @@ TmtPulseExtractor_is_pulse_proof_stmt(
   uint32_t stop
 );
 
+bool
+TmtPulseExtractor_is_mach_int_mod(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+);
+
+uint32_t
+TmtPulseExtractor_hash_ident(uint8_t *source, uint32_t size, uint32_t start, uint32_t stop);
+
+bool
+TmtPulseExtractor_line_ends_with_mach_mod(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  TmtPulseExtractor_alias_table tbl
+);
+
+uint32_t
+TmtPulseExtractor_scan_module_alias_hash(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  TmtPulseExtractor_alias_table tbl
+);
+
 void
 TmtPulseExtractor_emit_candidate(
   TmtPulseTypes_candidate *output,
@@ -255,11 +297,12 @@ extern uint32_t TmtPulseTypes_rule_seq_list_boundary;
 uint32_t TmtPulseTypes_flip_kind(uint32_t k);
 
 bool
-TmtPulseExtractor_is_mach_int_mod(
+TmtPulseExtractor_is_mach_or_alias(
   uint8_t *source,
   uint32_t size,
   uint32_t start,
-  uint32_t stop
+  uint32_t stop,
+  TmtPulseExtractor_alias_table tbl
 );
 
 extern uint32_t TmtPulseTypes_kind_lt;
@@ -307,6 +350,14 @@ uint32_t TmtPulseTypes_negate_cmp_kind(uint32_t k);
 uint32_t TmtPulseTypes_alt_arith_kind(uint32_t k);
 
 extern uint32_t TmtPulseTypes_rule_mach_arith_alt;
+
+uint32_t
+TmtPulseExtractor_classify_mach_cmp_only(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+);
 
 uint32_t TmtPulseLexer_scan_int_literal_end(uint8_t *source, uint32_t size, uint32_t start);
 

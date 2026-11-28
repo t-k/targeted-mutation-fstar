@@ -626,6 +626,156 @@ static void test_v030_dogfood_features(const char *tsv_path) {
   }
 }
 
+static void test_v040_dogfood_fixes(const char *tsv_path) {
+  /* 1. ISSUE-006: all 4 F* machine-int syntax forms extracted by verified core */
+  const char *syntax_src =
+    "module SyntaxForms\n"
+    "module Money = FStar.UInt32\n"
+    "module Alias2 = Money\n"
+    "open FStar.UInt32\n"
+    "let qualified (a: Money.t) : Tot bool =\n"
+    "  FStar.UInt32.gte a 5000ul\n"
+    "let aliased (a: Money.t) : Tot bool =\n"
+    "  Money.gte a 5000ul\n"
+    "let chained (a: Money.t) : Tot bool =\n"
+    "  Alias2.lte a 5000ul\n"
+    "let opened (a: Money.t) : Tot bool =\n"
+    "  gte a 5000ul\n"
+    "module U32 = FStar.UInt32\n"
+    "let conventional (a: U32.t) : Tot bool =\n"
+    "  U32.gte a 5000ul\n";
+  TmtPulseTypes_candidate cands[64];
+  uint32_t n = TmtPulseExtractor_extract_fst(
+    (uint8_t *)syntax_src, (uint32_t)strlen(syntax_src), cands, 64, false, false);
+  uint32_t cmp_count = 0;
+  for (uint32_t i = 0; i < n; i++) {
+    if (cands[i].rule_id == 1) cmp_count++;
+  }
+  assert(cmp_count == 5);
+
+  /* 2. Typo suggestion for unknown rule names */
+  const char *sugg = tmt_suggest_rule_name("mach-cmp-boundry");
+  assert(sugg != NULL && strcmp(sugg, "mach-cmp-boundary/v1") == 0);
+  const char *sugg2 = tmt_suggest_rule_name("boolean-op-swp/v1");
+  assert(sugg2 != NULL && strcmp(sugg2, "boolean-op-swap/v1") == 0);
+  assert(tmt_suggest_rule_name("totally-unrelated-xyz") == NULL);
+
+  /* 3. Partial-scope baseline merge preserves out-of-scope entries and reasons */
+  const char *td = getenv("TEMP");
+  if (!td || !td[0]) td = getenv("TMP");
+  if (!td || !td[0]) td = "/tmp";
+  char bpath[256];
+  snprintf(bpath, sizeof(bpath), "%s/tmt-pulse-merge-%lu.json", td, test_pid());
+  const char *seed_json =
+    "{\n"
+    "  \"schemaVersion\": 1,\n"
+    "  \"findings\": [\n"
+    "    {\"id\": \"tmt-1111111111111111\", \"file\": \"src/A.fst\", \"line\": 10, \"rule\": \"mach-cmp-boundary/v1\", \"original\": \"gte\", \"replacement\": \"gt\", \"reason\": \"reason A\"},\n"
+    "    {\"id\": \"tmt-2222222222222222\", \"file\": \"src/B.fst\", \"line\": 20, \"rule\": \"infix-cmp-boundary/v1\", \"original\": \"<\", \"replacement\": \"<=\", \"reason\": \"reason B\"}\n"
+    "  ]\n"
+    "}\n";
+  assert(tmt_write_file(bpath, seed_json, strlen(seed_json)));
+  tmt_trial_result one_res;
+  memset(&one_res, 0, sizeof(one_res));
+  snprintf(one_res.mutant.finding_id, sizeof(one_res.mutant.finding_id), "tmt-1111111111111111");
+  snprintf(one_res.mutant.canonical_file, sizeof(one_res.mutant.canonical_file), "src/A.fst");
+  one_res.mutant.cand.edit.line = 10;
+  one_res.mutant.cand.rule_id = 1;
+  snprintf(one_res.mutant.original_text, sizeof(one_res.mutant.original_text), "gte");
+  snprintf(one_res.mutant.replacement_text, sizeof(one_res.mutant.replacement_text), "gt");
+  one_res.verdict = 2;
+  tmt_result_list one_rl = { &one_res, 1, 1 };
+  size_t preserved = 0, removed = 0;
+  assert(tmt_baseline_save_ex(bpath, &one_rl, NULL, 0, true, &preserved, &removed));
+  assert(preserved == 1 && removed == 0);
+  tmt_baseline_entry loaded[4];
+  size_t lcnt = 0;
+  assert(tmt_baseline_load(bpath, loaded, &lcnt, 4));
+  assert(lcnt == 2);
+  bool saw_a = false, saw_b = false;
+  for (size_t i = 0; i < lcnt; i++) {
+    if (strcmp(loaded[i].id, "tmt-1111111111111111") == 0 && strcmp(loaded[i].reason, "reason A") == 0) saw_a = true;
+    if (strcmp(loaded[i].id, "tmt-2222222222222222") == 0 && strcmp(loaded[i].reason, "reason B") == 0) saw_b = true;
+  }
+  assert(saw_a && saw_b);
+  tmt_baseline_free(loaded, lcnt);
+
+  /* Empty scope with merge_out_of_scope=true must keep both entries */
+  tmt_result_list empty_rl = { NULL, 0, 0 };
+  assert(tmt_baseline_save_ex(bpath, &empty_rl, NULL, 0, true, &preserved, &removed));
+  assert(preserved == 2 && removed == 0);
+  assert(tmt_baseline_load(bpath, loaded, &lcnt, 4));
+  assert(lcnt == 2);
+  tmt_baseline_free(loaded, lcnt);
+
+  /* Inconclusive timeout verdict must NOT delete an existing baseline entry */
+  tmt_trial_result to_res = one_res;
+  to_res.verdict = 7;
+  tmt_result_list to_rl = { &to_res, 1, 1 };
+  assert(tmt_baseline_save_ex(bpath, &to_rl, NULL, 0, true, &preserved, &removed));
+  assert(preserved == 2 && removed == 0);
+  assert(tmt_baseline_load(bpath, loaded, &lcnt, 4));
+  assert(lcnt == 2);
+  tmt_baseline_free(loaded, lcnt);
+
+  /* Explicit replace (merge_out_of_scope=false) clears out-of-scope entries */
+  assert(tmt_baseline_save_ex(bpath, &one_rl, NULL, 0, false, &preserved, &removed));
+  assert(preserved == 0 && removed == 1);
+  assert(tmt_baseline_load(bpath, loaded, &lcnt, 4));
+  assert(lcnt == 1);
+  tmt_baseline_free(loaded, lcnt);
+  remove(bpath);
+
+  /* 4. Workspace test input hash changes on C test edit and ignores checkpoint/baseline outputs */
+  char wdir[256];
+  snprintf(wdir, sizeof(wdir), "%s/tmt-pulse-hash-%lu", td, test_pid());
+  tmt_rm_rf(wdir);
+  assert(tmt_mkdir_p(wdir));
+  char ctest[300], cpfile[300], basefile[300];
+  snprintf(ctest, sizeof(ctest), "%s/check.c", wdir);
+  snprintf(cpfile, sizeof(cpfile), "%s/run.jsonl", wdir);
+  snprintf(basefile, sizeof(basefile), "%s/base.json", wdir);
+  assert(tmt_write_file(ctest, "int main(void){return 0;}\n", 26));
+  uint64_t h1 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), wdir, cpfile, basefile, NULL);
+  assert(tmt_write_file(cpfile, "{\"ctx\":\"abc\"}\n", 14));
+  assert(tmt_write_file(basefile, "{\"findings\":[]}\n", 16));
+  uint64_t h2 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), wdir, cpfile, basefile, NULL);
+  assert(h1 == h2); /* Writing own checkpoint/baseline outputs must NOT invalidate hash */
+  assert(tmt_write_file(ctest, "int main(void){return 1;}\n", 26));
+  uint64_t h3 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), wdir, cpfile, basefile, NULL);
+  assert(h1 != h3); /* Editing C test MUST change hash */
+  tmt_rm_rf(wdir);
+
+  /* 5. Verify PICT v040-dogfood matrix file parses and exercises all syntax forms */
+  if (tsv_path && tmt_file_exists(tsv_path)) {
+    FILE *fp = fopen(tsv_path, "r");
+    assert(fp != NULL);
+    char line[256];
+    assert(fgets(line, sizeof(line), fp) != NULL);
+    int rows = 0;
+    while (fgets(line, sizeof(line), fp)) {
+      char sf[32], lf[32], sel[32], bu[32], cs[32], cg[32];
+      if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s\t%31s", sf, lf, sel, bu, cs, cg) != 6) continue;
+      const char *snippet =
+        (strcmp(sf, "QualifiedFStar") == 0) ? "module M\nlet f (x:FStar.UInt32.t) : bool = FStar.UInt32.gte x 5ul\n" :
+        (strcmp(sf, "CustomAlias") == 0)    ? "module M\nmodule Money = FStar.UInt32\nlet f (x:Money.t) : bool = Money.gte x 5ul\n" :
+        (strcmp(sf, "OpenedMod") == 0)      ? "module M\nopen FStar.UInt32\nlet f (x:t) : bool = gte x 5ul\n" :
+                                              "module M\nmodule U32 = FStar.UInt32\nlet f (x:U32.t) : bool = U32.gte x 5ul\n";
+      TmtPulseTypes_candidate out[16];
+      uint32_t cn = TmtPulseExtractor_extract_fst((uint8_t *)snippet, (uint32_t)strlen(snippet), out, 16, false, false);
+      bool saw_cmp = false;
+      for (uint32_t i = 0; i < cn; i++) { if (out[i].rule_id == 1) saw_cmp = true; }
+      assert(saw_cmp);
+      rows++;
+    }
+    fclose(fp);
+    assert(rows >= 20);
+    printf("PASS: PICT v040-dogfood (%d rows + syntax forms + baseline merge + workspace hash)\n", rows);
+  } else {
+    puts("PASS: v0.4.0 dogfood fixes (syntax forms, rule suggestions, baseline merge, workspace hash)");
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -640,6 +790,7 @@ int main(int argc, char **argv) {
   test_pict_lexer(argv[1]);
   test_pict_interval_verdict(argv[2]);
   test_v030_dogfood_features(argc >= 4 ? argv[3] : "verification/pict/dogfood-features.tsv");
+  test_v040_dogfood_fixes(argc >= 5 ? argv[4] : "verification/pict/v040-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

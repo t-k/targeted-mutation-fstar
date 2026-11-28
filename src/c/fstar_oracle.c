@@ -94,11 +94,20 @@ static bool ends_with_str(const char *s, const char *suf) {
 }
 #endif
 
+void tmt_dep_graph_free(tmt_dep_graph *g) {
+  if (!g) return;
+  free(g->nodes);
+  g->nodes = NULL;
+  g->count = 0;
+}
+
 /* Discover local project .fst dependencies in topological order using `fstar.exe --dep full`. */
 static uint32_t collect_topo_deps(const tmt_config *cfg,
                                   char target_files[][TMT_MAX_PATH], uint32_t target_count,
                                   char inc_dirs[][TMT_MAX_PATH], uint32_t inc_count,
-                                  char ordered[][TMT_MAX_PATH], uint32_t max_ordered) {
+                                  char ordered[][TMT_MAX_PATH], uint32_t max_ordered,
+                                  tmt_dep_graph *out_graph) {
+  if (out_graph) { out_graph->nodes = NULL; out_graph->count = 0; }
 #ifdef _WIN32
   (void)cfg; (void)target_files; (void)target_count; (void)inc_dirs; (void)inc_count;
   (void)ordered; (void)max_ordered;
@@ -153,66 +162,93 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
   FILE *fp = fdopen(pfd[0], "r");
   if (fp && nodes) {
     char line[8192];
+    uint32_t cur_mod_idx = UINT32_MAX;
+    bool in_continuation = false;
     while (fgets(line, sizeof(line), fp)) {
-      char *colon = strchr(line, ':');
-      if (!colon) continue;
-      *colon = '\0';
-      char *lhs = line;
-      while (*lhs && isspace((unsigned char)*lhs)) lhs++;
-      char *lhs_end = lhs + strlen(lhs);
-      while (lhs_end > lhs && isspace((unsigned char)lhs_end[-1])) *--lhs_end = '\0';
-      if (!ends_with_str(lhs, ".fst.checked")) continue;
-
-      char mod_fst[TMT_MAX_PATH];
-      size_t mlen = strlen(lhs) - 8;
-      if (mlen >= sizeof(mod_fst)) continue;
-      memcpy(mod_fst, lhs, mlen);
-      mod_fst[mlen] = '\0';
-      if (!tmt_file_exists(mod_fst) || !is_under_any_dir(mod_fst, inc_dirs, inc_count)) continue;
-
-      char rp[PATH_MAX];
-      const char *norm_mod = resolve_abs_path(mod_fst, rp, sizeof(rp));
-
-      uint32_t mod_idx = UINT32_MAX;
-      for (uint32_t i = 0; i < node_count; i++) {
-        if (strcmp(nodes[i].path, norm_mod) == 0) { mod_idx = i; break; }
+      /* Detect trailing backslash continuation before mutating line */
+      size_t llen = strlen(line);
+      while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r' ||
+                          line[llen - 1] == ' ' || line[llen - 1] == '\t')) {
+        line[--llen] = '\0';
       }
-      if (mod_idx == UINT32_MAX && node_count < max_nodes) {
-        mod_idx = node_count++;
-        snprintf(nodes[mod_idx].path, TMT_MAX_PATH, "%s", norm_mod);
-      }
-      if (mod_idx == UINT32_MAX) continue;
+      bool next_cont = (llen > 0 && line[llen - 1] == '\\');
+      if (next_cont) line[--llen] = '\0';
 
-      char *p = colon + 1;
-      while (*p) {
-        while (*p && isspace((unsigned char)*p)) p++;
-        if (!*p) break;
-        char *tok = p;
-        while (*p && !isspace((unsigned char)*p)) p++;
-        if (*p) *p++ = '\0';
-        if (!ends_with_str(tok, ".fst.checked")) continue;
-        size_t tlen = strlen(tok) - 8;
-        if (tlen >= TMT_MAX_PATH) continue;
-        char dep_fst[TMT_MAX_PATH];
-        memcpy(dep_fst, tok, tlen);
-        dep_fst[tlen] = '\0';
-        if (!tmt_file_exists(dep_fst) || !is_under_any_dir(dep_fst, inc_dirs, inc_count)) continue;
-        char drp[PATH_MAX];
-        const char *norm_dep = resolve_abs_path(dep_fst, drp, sizeof(drp));
-        if (strcmp(norm_dep, norm_mod) == 0) continue;
+      char *p = NULL;
+      if (!in_continuation) {
+        cur_mod_idx = UINT32_MAX;
+        char *colon = strchr(line, ':');
+        if (!colon) {
+          in_continuation = next_cont;
+          continue;
+        }
+        *colon = '\0';
+        char *lhs = line;
+        while (*lhs && isspace((unsigned char)*lhs)) lhs++;
+        char *lhs_end = lhs + strlen(lhs);
+        while (lhs_end > lhs && isspace((unsigned char)lhs_end[-1])) *--lhs_end = '\0';
+        if (ends_with_str(lhs, ".fst.checked")) {
+          char mod_fst[TMT_MAX_PATH];
+          size_t mlen = strlen(lhs) - 8;
+          if (mlen < sizeof(mod_fst)) {
+            memcpy(mod_fst, lhs, mlen);
+            mod_fst[mlen] = '\0';
+            if (tmt_file_exists(mod_fst) && is_under_any_dir(mod_fst, inc_dirs, inc_count)) {
+              char rp[PATH_MAX];
+              const char *norm_mod = resolve_abs_path(mod_fst, rp, sizeof(rp));
+              uint32_t mod_idx = UINT32_MAX;
+              for (uint32_t i = 0; i < node_count; i++) {
+                if (strcmp(nodes[i].path, norm_mod) == 0) { mod_idx = i; break; }
+              }
+              if (mod_idx == UINT32_MAX && node_count < max_nodes) {
+                mod_idx = node_count++;
+                snprintf(nodes[mod_idx].path, TMT_MAX_PATH, "%s", norm_mod);
+              }
+              cur_mod_idx = mod_idx;
+            }
+          }
+        }
+        p = colon + 1;
+      } else {
+        p = line;
+      }
 
-        uint32_t dep_idx = UINT32_MAX;
-        for (uint32_t i = 0; i < node_count; i++) {
-          if (strcmp(nodes[i].path, norm_dep) == 0) { dep_idx = i; break; }
-        }
-        if (dep_idx == UINT32_MAX && node_count < max_nodes) {
-          dep_idx = node_count++;
-          snprintf(nodes[dep_idx].path, TMT_MAX_PATH, "%s", norm_dep);
-        }
-        if (dep_idx != UINT32_MAX && nodes[mod_idx].dep_count < 64) {
-          nodes[mod_idx].deps[nodes[mod_idx].dep_count++] = dep_idx;
+      if (cur_mod_idx != UINT32_MAX && p) {
+        while (*p) {
+          while (*p && isspace((unsigned char)*p)) p++;
+          if (!*p) break;
+          char *tok = p;
+          while (*p && !isspace((unsigned char)*p)) p++;
+          if (*p) *p++ = '\0';
+          if (!ends_with_str(tok, ".fst.checked")) continue;
+          size_t tlen = strlen(tok) - 8;
+          if (tlen >= TMT_MAX_PATH) continue;
+          char dep_fst[TMT_MAX_PATH];
+          memcpy(dep_fst, tok, tlen);
+          dep_fst[tlen] = '\0';
+          if (!tmt_file_exists(dep_fst) || !is_under_any_dir(dep_fst, inc_dirs, inc_count)) continue;
+          char drp[PATH_MAX];
+          const char *norm_dep = resolve_abs_path(dep_fst, drp, sizeof(drp));
+          if (strcmp(norm_dep, nodes[cur_mod_idx].path) == 0) continue;
+
+          uint32_t dep_idx = UINT32_MAX;
+          for (uint32_t i = 0; i < node_count; i++) {
+            if (strcmp(nodes[i].path, norm_dep) == 0) { dep_idx = i; break; }
+          }
+          if (dep_idx == UINT32_MAX && node_count < max_nodes) {
+            dep_idx = node_count++;
+            snprintf(nodes[dep_idx].path, TMT_MAX_PATH, "%s", norm_dep);
+          }
+          if (dep_idx != UINT32_MAX && nodes[cur_mod_idx].dep_count < 64) {
+            bool dup = false;
+            for (uint32_t k = 0; k < nodes[cur_mod_idx].dep_count; k++) {
+              if (nodes[cur_mod_idx].deps[k] == dep_idx) { dup = true; break; }
+            }
+            if (!dup) nodes[cur_mod_idx].deps[nodes[cur_mod_idx].dep_count++] = dep_idx;
+          }
         }
       }
+      in_continuation = next_cont;
     }
     fclose(fp);
   } else {
@@ -251,8 +287,101 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
       }
     }
   }
+  if (out_graph && nodes && node_count > 0) {
+    out_graph->nodes = (tmt_dep_node *)calloc(node_count, sizeof(tmt_dep_node));
+    if (out_graph->nodes) {
+      out_graph->count = node_count;
+      for (uint32_t i = 0; i < node_count; i++) {
+        snprintf(out_graph->nodes[i].path, TMT_MAX_PATH, "%s", nodes[i].path);
+        out_graph->nodes[i].dep_count = nodes[i].dep_count;
+        memcpy(out_graph->nodes[i].deps, nodes[i].deps, nodes[i].dep_count * sizeof(uint32_t));
+      }
+    }
+  }
   free(nodes);
   return out_count;
+#endif
+}
+
+bool tmt_fstar_build_dep_graph(const tmt_config *cfg,
+                               char files[][TMT_MAX_PATH], uint32_t file_count,
+                               tmt_dep_graph *out_graph,
+                               char *err, size_t err_cap) {
+  if (out_graph) { out_graph->nodes = NULL; out_graph->count = 0; }
+#ifdef _WIN32
+  (void)cfg; (void)files; (void)file_count;
+  snprintf(err, err_cap, "--check-dependents is not yet supported on Windows");
+  return false;
+#else
+  char inc_dirs[TMT_MAX_INCLUDES + TMT_MAX_FILES][TMT_MAX_PATH];
+  uint32_t inc_count = 0;
+  for (uint32_t i = 0; i < cfg->include_count; i++) {
+    add_unique_include(inc_dirs, &inc_count, TMT_MAX_INCLUDES + TMT_MAX_FILES, cfg->includes[i]);
+  }
+  for (uint32_t i = 0; i < file_count; i++) {
+    char fd[TMT_MAX_PATH];
+    dir_name_copy(files[i], fd, sizeof(fd));
+    add_unique_include(inc_dirs, &inc_count, TMT_MAX_INCLUDES + TMT_MAX_FILES, fd);
+  }
+
+  /* Also scan include directories for sibling .fst modules so single-file targets discover callers */
+  char (*all_fst)[TMT_MAX_PATH] = (char (*)[TMT_MAX_PATH])calloc(TMT_MAX_FILES, TMT_MAX_PATH);
+  if (!all_fst) {
+    snprintf(err, err_cap, "out of memory collecting modules for --check-dependents");
+    return false;
+  }
+  uint32_t all_count = 0;
+  bool overflow = false;
+  for (uint32_t i = 0; i < file_count && all_count < TMT_MAX_FILES; i++) {
+    char rp[PATH_MAX];
+    const char *norm = resolve_abs_path(files[i], rp, sizeof(rp));
+    bool dup = false;
+    for (uint32_t k = 0; k < all_count; k++) {
+      if (strcmp(all_fst[k], norm) == 0) { dup = true; break; }
+    }
+    if (!dup) snprintf(all_fst[all_count++], TMT_MAX_PATH, "%s", norm);
+  }
+  for (uint32_t i = 0; i < inc_count && !overflow; i++) {
+    DIR *d = opendir(inc_dirs[i]);
+    if (!d) continue;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+      if (ent->d_name[0] == '.' || !ends_with_str(ent->d_name, ".fst")) continue;
+      char full[TMT_MAX_PATH];
+      snprintf(full, sizeof(full), "%s/%s", inc_dirs[i], ent->d_name);
+      char rp[PATH_MAX];
+      const char *norm = resolve_abs_path(full, rp, sizeof(rp));
+      bool dup = false;
+      for (uint32_t k = 0; k < all_count; k++) {
+        if (strcmp(all_fst[k], norm) == 0) { dup = true; break; }
+      }
+      if (!dup) {
+        if (all_count < TMT_MAX_FILES) {
+          snprintf(all_fst[all_count++], TMT_MAX_PATH, "%s", norm);
+        } else {
+          overflow = true;
+          break;
+        }
+      }
+    }
+    closedir(d);
+  }
+
+  char (*ordered)[TMT_MAX_PATH] = (char (*)[TMT_MAX_PATH])calloc(TMT_MAX_FILES, TMT_MAX_PATH);
+  if (!ordered) {
+    free(all_fst);
+    snprintf(err, err_cap, "out of memory ordering dependency graph");
+    return false;
+  }
+  uint32_t n = collect_topo_deps(cfg, all_fst, all_count, inc_dirs, inc_count,
+                                 ordered, TMT_MAX_FILES, out_graph);
+  free(ordered);
+  free(all_fst);
+  if (n == 0 || !out_graph || out_graph->count == 0) {
+    snprintf(err, err_cap, "failed to build F* module dependency graph for --check-dependents (fstar.exe --dep full failed)");
+    return false;
+  }
+  return true;
 #endif
 }
 
@@ -260,8 +389,10 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     char files[][TMT_MAX_PATH], uint32_t file_count,
                                     const char *cache_dir,
                                     double *max_file_sec,
+                                    tmt_dep_graph *out_graph,
                                     char *err, size_t err_cap) {
   if (max_file_sec) *max_file_sec = 0.0;
+  if (out_graph) { out_graph->nodes = NULL; out_graph->count = 0; }
   if (!tmt_mkdir_p(cache_dir)) {
     snprintf(err, err_cap, "failed to create baseline cache dir '%s'", cache_dir);
     return false;
@@ -282,7 +413,7 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
   /* Resolve local dependencies in topological order so sibling .checked files are cached! */
   char build_order[TMT_MAX_FILES][TMT_MAX_PATH];
   uint32_t build_count = collect_topo_deps(cfg, files, file_count, inc_dirs, inc_count,
-                                           build_order, TMT_MAX_FILES);
+                                           build_order, TMT_MAX_FILES, out_graph);
   if (build_count == 0) {
     for (uint32_t i = 0; i < file_count; i++) {
       snprintf(build_order[build_count++], TMT_MAX_PATH, "%s", files[i]);
@@ -378,6 +509,7 @@ static int invoke_fstar_trial(const tmt_config *cfg,
                               char inc_dirs[][TMT_MAX_PATH], uint32_t inc_count,
                               char **extra_argv, int extra_argc,
                               const char *admit_target,
+                              bool write_checked,
                               bool *timed_out,
                               char *err_buf, size_t err_cap) {
   char rlimit_buf[32];
@@ -389,6 +521,9 @@ static int invoke_fstar_trial(const tmt_config *cfg,
   if (!admit_target || !admit_target[0]) {
     argv[argc++] = "--report_assumes";
     argv[argc++] = "error";
+  }
+  if (write_checked) {
+    argv[argc++] = "--cache_checked_modules";
   }
   argv[argc++] = "--z3rlimit";
   argv[argc++] = rlimit_buf;
@@ -412,11 +547,80 @@ static int invoke_fstar_trial(const tmt_config *cfg,
                              timed_out, err_buf, err_cap);
 }
 
+static uint32_t collect_reverse_dependents(const tmt_dep_graph *g, const char *mut_file,
+                                           uint32_t *out_indices, uint32_t max_out,
+                                           bool *overflow_out) {
+  if (overflow_out) *overflow_out = false;
+  if (!g || !g->nodes || g->count == 0) return 0;
+  char rp[PATH_MAX];
+  const char *norm_mut = resolve_abs_path(mut_file, rp, sizeof(rp));
+  uint32_t root = UINT32_MAX;
+  for (uint32_t i = 0; i < g->count; i++) {
+    if (strcmp(g->nodes[i].path, norm_mut) == 0) { root = i; break; }
+  }
+  if (root == UINT32_MAX) return 0;
+
+  bool *affected = (bool *)calloc(g->count, sizeof(bool));
+  if (!affected) return 0;
+  affected[root] = true;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    for (uint32_t i = 0; i < g->count; i++) {
+      if (affected[i]) continue;
+      for (uint32_t j = 0; j < g->nodes[i].dep_count; j++) {
+        uint32_t d = g->nodes[i].deps[j];
+        if (d < g->count && affected[d]) {
+          affected[i] = true;
+          changed = true;
+          break;
+        }
+      }
+    }
+  }
+
+  /* Emit affected nodes (excluding root) in topological order: dependencies before dependents */
+  int *state = (int *)calloc(g->count, sizeof(int));
+  uint32_t out_cnt = 0;
+  if (state) {
+    uint32_t stack[512];
+    uint32_t sp = 0;
+    for (uint32_t s = 0; s < g->count; s++) {
+      if (!affected[s] || s == root || state[s] != 0) continue;
+      stack[sp++] = s;
+      while (sp > 0) {
+        uint32_t u = stack[sp - 1];
+        if (state[u] == 2) { sp--; continue; }
+        if (state[u] == 1) {
+          state[u] = 2;
+          sp--;
+          if (u != root) {
+            if (out_cnt < max_out) out_indices[out_cnt++] = u;
+            else if (overflow_out) *overflow_out = true;
+          }
+          continue;
+        }
+        state[u] = 1;
+        for (uint32_t j = 0; j < g->nodes[u].dep_count; j++) {
+          uint32_t v = g->nodes[u].deps[j];
+          if (v < g->count && affected[v] && v != root && state[v] == 0 && sp < 512) {
+            stack[sp++] = v;
+          }
+        }
+      }
+    }
+    free(state);
+  }
+  free(affected);
+  return out_cnt;
+}
+
 bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const tmt_mutant *m,
                             const char *src_bytes, size_t src_len,
                             const char *baseline_cache_dir,
                             const char *worker_dir,
+                            const tmt_dep_graph *dep_graph,
                             bool *proof_passed, bool *timed_out,
                             char *detail, size_t detail_cap) {
   *proof_passed = false;
@@ -488,6 +692,17 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
   char err_buf[512];
   int rc = 0;
 
+  uint32_t dep_indices[256];
+  uint32_t dep_count = 0;
+  bool dep_overflow = false;
+  if (cfg->check_dependents && dep_graph && dep_graph->count > 0) {
+    dep_count = collect_reverse_dependents(dep_graph, m->file, dep_indices, 256, &dep_overflow);
+    if (dep_overflow) {
+      snprintf(detail, detail_cap, "reverse dependent count exceeded limit (256) for --check-dependents");
+      return false;
+    }
+  }
+
   /* Sound 2-stage proof oracle:
      Stage 1 checks only the enclosing binding via `--admit_except Module.fn`.
      If Stage 1 rejects -> mathematically guaranteed PROOF_KILLED (no Stage 2 needed!).
@@ -496,7 +711,7 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     char admit_target[256];
     snprintf(admit_target, sizeof(admit_target), "%s.%s", m->module_name, m->enclosing_fn);
     rc = invoke_fstar_trial(cfg, mut_path, wcache_dir, inc_dirs, inc_count,
-                            extra_argv, extra_argc, admit_target,
+                            extra_argv, extra_argc, admit_target, false,
                             timed_out, err_buf, sizeof(err_buf));
     if (*timed_out) {
       snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
@@ -513,7 +728,7 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
       snprintf(detail, detail_cap, "%.200s", err_buf[0] ? err_buf : "F* verification rejected mutant");
       return true;
     }
-    if (cfg->fast_fn) {
+    if (cfg->fast_fn && dep_count == 0) {
       *proof_passed = true;
       snprintf(detail, detail_cap, "F* proof accepted mutant (--fast-fn)");
       return true;
@@ -522,7 +737,7 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
 
   /* Stage 2 (or single-stage when --no-fast-stage): full-module verification */
   rc = invoke_fstar_trial(cfg, mut_path, wcache_dir, inc_dirs, inc_count,
-                          extra_argv, extra_argc, NULL,
+                          extra_argv, extra_argc, NULL, dep_count > 0,
                           timed_out, err_buf, sizeof(err_buf));
   if (*timed_out) {
     snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
@@ -532,14 +747,87 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     snprintf(detail, detail_cap, "F* process crashed or failed to launch (rc=%d)", rc);
     return false;
   }
-  if (rc == 0) {
-    *proof_passed = true;
-    snprintf(detail, detail_cap, "F* proof accepted mutant");
-  } else {
+  if (rc != 0) {
     *proof_passed = false;
     char *nl = strchr(err_buf, '\n');
     if (nl) *nl = '\0';
     snprintf(detail, detail_cap, "%.200s", err_buf[0] ? err_buf : "F* verification rejected mutant");
+    return true;
   }
+
+  /* Optional Stage 3 (--check-dependents): re-verify reverse-dependent local modules */
+  if (dep_count > 0) {
+    /* Invalidate worker cache marker because we write mutated .checked files into wcache_dir */
+    remove(marker_path);
+
+    /* Stage dependent modules (and sibling local deps) into overlay_dir so F* resolves
+       the mutated module instead of the unmodified original in file_dir! */
+    char dep_inc_dirs[TMT_MAX_INCLUDES + 4][TMT_MAX_PATH];
+    uint32_t dep_inc_count = 0;
+    add_unique_include(dep_inc_dirs, &dep_inc_count, TMT_MAX_INCLUDES + 4, overlay_dir);
+    char norm_file_dir[PATH_MAX];
+    const char *orig_dir_abs = resolve_abs_path(file_dir, norm_file_dir, sizeof(norm_file_dir));
+    for (uint32_t j = 0; j < cfg->include_count; j++) {
+      char rj[PATH_MAX];
+      const char *inc_abs = resolve_abs_path(cfg->includes[j], rj, sizeof(rj));
+      if (strcmp(inc_abs, orig_dir_abs) != 0) {
+        add_unique_include(dep_inc_dirs, &dep_inc_count, TMT_MAX_INCLUDES + 4, cfg->includes[j]);
+      }
+    }
+
+    /* Link/copy all other local graph modules into overlay_dir (never overwriting mutated fname) */
+    for (uint32_t gi = 0; gi < dep_graph->count; gi++) {
+      const char *gp = dep_graph->nodes[gi].path;
+      const char *gb = base_name(gp);
+      if (strcmp(gb, fname) == 0) continue;
+      char dst_gp[TMT_MAX_PATH];
+      snprintf(dst_gp, sizeof(dst_gp), "%s/%s", overlay_dir, gb);
+      remove(dst_gp);
+#ifdef _WIN32
+      tmt_copy_file(gp, dst_gp);
+#else
+      if (symlink(gp, dst_gp) != 0) tmt_copy_file(gp, dst_gp);
+#endif
+    }
+
+    for (uint32_t di = 0; di < dep_count; di++) {
+      const char *dep_path = dep_graph->nodes[dep_indices[di]].path;
+      const char *dep_base = base_name(dep_path);
+      char stale_chk[TMT_MAX_PATH];
+      snprintf(stale_chk, sizeof(stale_chk), "%s/%s.checked", wcache_dir, dep_base);
+      remove(stale_chk);
+    }
+    for (uint32_t di = 0; di < dep_count; di++) {
+      const char *dep_path = dep_graph->nodes[dep_indices[di]].path;
+      const char *dep_base = base_name(dep_path);
+      char staged_dep[TMT_MAX_PATH];
+      snprintf(staged_dep, sizeof(staged_dep), "%s/%s", overlay_dir, dep_base);
+      rc = invoke_fstar_trial(cfg, staged_dep, wcache_dir, dep_inc_dirs, dep_inc_count,
+                              extra_argv, extra_argc, NULL, (di + 1 < dep_count),
+                              timed_out, err_buf, sizeof(err_buf));
+      if (*timed_out) {
+        snprintf(detail, detail_cap, "dependent module %s timed out after %us", dep_base, cfg->timeout_sec);
+        return true;
+      }
+      if (rc < 0 || rc >= 126) {
+        snprintf(detail, detail_cap, "F* process crashed on dependent %s (rc=%d)", dep_base, rc);
+        return false;
+      }
+      if (rc != 0) {
+        *proof_passed = false;
+        char *nl = strchr(err_buf, '\n');
+        if (nl) *nl = '\0';
+        snprintf(detail, detail_cap, "killed by dependent %s: %.160s",
+                 dep_base, err_buf[0] ? err_buf : "verification failed");
+        return true;
+      }
+    }
+  }
+
+  *proof_passed = true;
+  snprintf(detail, detail_cap, dep_count > 0
+           ? "F* proof accepted mutant across module and %u dependent(s)"
+           : "F* proof accepted mutant",
+           dep_count);
   return true;
 }
