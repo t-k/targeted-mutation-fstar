@@ -4,7 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static void json_escape(FILE *out, const char *s) {
+void tmt_json_escape(FILE *out, const char *s) {
   fputc('"', out);
   for (; s && *s; s++) {
     unsigned char c = (unsigned char)*s;
@@ -22,6 +22,10 @@ static void json_escape(FILE *out, const char *s) {
     }
   }
   fputc('"', out);
+}
+
+static void json_escape(FILE *out, const char *s) {
+  tmt_json_escape(out, s);
 }
 
 static bool is_gap_verdict(uint8_t v) {
@@ -94,8 +98,17 @@ bool tmt_checkpoint_load(const char *path, const char *expected_ctx, tmt_result_
     if (n >= sizeof(r->mutant.finding_id)) n = sizeof(r->mutant.finding_id) - 1;
     memcpy(r->mutant.finding_id, id_key, n);
     r->verdict = (uint8_t)atoi(v_key + 14);
-    const char *pp = strstr(line, "\"proofPassed\":true");
-    r->proof_passed = (pp != NULL);
+    r->proof_passed = (strstr(line, "\"proofPassed\":true") != NULL);
+    r->test_ran = (strstr(line, "\"testRan\":true") != NULL);
+    r->test_failed = (strstr(line, "\"testFailed\":true") != NULL);
+    r->has_trace = (strstr(line, "\"hasTrace\":true") != NULL);
+    r->reached = (strstr(line, "\"reached\":true") != NULL);
+    r->diverged = (strstr(line, "\"diverged\":true") != NULL);
+    r->has_witness = (strstr(line, "\"hasWitness\":true") != NULL);
+    const char *wk = strstr(line, "\"witness\":");
+    if (wk) r->witness_val = (int64_t)strtoll(wk + 10, NULL, 10);
+    const char *sk = strstr(line, "\"synthesizedThreshold\":");
+    if (sk) r->synthesized_threshold = (int64_t)strtoll(sk + 23, NULL, 10);
   }
   fclose(fp);
   return true;
@@ -110,8 +123,19 @@ bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_re
   json_escape(fp, res->mutant.finding_id);
   fprintf(fp, ",\"verdictCode\":%u,\"verdict\":", (unsigned)res->verdict);
   json_escape(fp, tmt_verdict_name(res->verdict));
-  fprintf(fp, ",\"proofPassed\":%s,\"durationMs\":%.2f}\n",
-          res->proof_passed ? "true" : "false", res->duration_ms);
+  fprintf(fp, ",\"proofPassed\":%s,\"testRan\":%s,\"testFailed\":%s,\"hasTrace\":%s,"
+              "\"reached\":%s,\"diverged\":%s,\"hasWitness\":%s,"
+              "\"witness\":%lld,\"synthesizedThreshold\":%lld,\"durationMs\":%.2f}\n",
+          res->proof_passed ? "true" : "false",
+          res->test_ran ? "true" : "false",
+          res->test_failed ? "true" : "false",
+          res->has_trace ? "true" : "false",
+          res->reached ? "true" : "false",
+          res->diverged ? "true" : "false",
+          res->has_witness ? "true" : "false",
+          (long long)res->witness_val,
+          (long long)res->synthesized_threshold,
+          res->duration_ms);
   return fclose(fp) == 0;
 }
 

@@ -1,15 +1,22 @@
+#ifndef _WIN32
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "tmt_internal.h"
 
 #include <ctype.h>
-#include <dirent.h>
-#include <fcntl.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static int split_extra_args(const char *s, char *storage, size_t storage_cap,
                             char **out, int max_out) {
@@ -50,10 +57,19 @@ static void dir_name_copy(const char *path, char *out, size_t cap) {
   }
 }
 
+static const char *resolve_abs_path(const char *path, char *buf, size_t cap) {
+#ifdef _WIN32
+  return _fullpath(buf, path, cap) ? buf : path;
+#else
+  (void)cap;
+  return realpath(path, buf) ? buf : path;
+#endif
+}
+
 static void add_unique_include(char dirs[][TMT_MAX_PATH], uint32_t *count, uint32_t max_dirs, const char *dir) {
   if (!dir || !dir[0] || *count >= max_dirs) return;
   char rp[PATH_MAX];
-  const char *norm = realpath(dir, rp) ? rp : dir;
+  const char *norm = resolve_abs_path(dir, rp, sizeof(rp));
   for (uint32_t i = 0; i < *count; i++) {
     if (strcmp(dirs[i], norm) == 0) return;
   }
@@ -63,10 +79,10 @@ static void add_unique_include(char dirs[][TMT_MAX_PATH], uint32_t *count, uint3
 
 static bool is_under_any_dir(const char *path, char dirs[][TMT_MAX_PATH], uint32_t dir_count) {
   char rp[PATH_MAX];
-  const char *norm = realpath(path, rp) ? rp : path;
+  const char *norm = resolve_abs_path(path, rp, sizeof(rp));
   for (uint32_t i = 0; i < dir_count; i++) {
     size_t dl = strlen(dirs[i]);
-    if (strncmp(norm, dirs[i], dl) == 0 && (norm[dl] == '/' || norm[dl] == '\0')) return true;
+    if (strncmp(norm, dirs[i], dl) == 0 && (norm[dl] == '/' || norm[dl] == '\\' || norm[dl] == '\0')) return true;
   }
   return false;
 }
@@ -81,6 +97,11 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
                                   char target_files[][TMT_MAX_PATH], uint32_t target_count,
                                   char inc_dirs[][TMT_MAX_PATH], uint32_t inc_count,
                                   char ordered[][TMT_MAX_PATH], uint32_t max_ordered) {
+#ifdef _WIN32
+  (void)cfg; (void)target_files; (void)target_count; (void)inc_dirs; (void)inc_count;
+  (void)ordered; (void)max_ordered;
+  return 0;
+#else
   int pfd[2];
   if (pipe(pfd) != 0) return 0;
   pid_t pid = fork();
@@ -116,15 +137,14 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
   }
   close(pfd[1]);
 
-  /* Parse `target.fst.checked: target.fst dep1.fst.checked dep2.fst.checked ...` */
   typedef struct {
     char path[TMT_MAX_PATH];
     uint32_t deps[64];
     uint32_t dep_count;
-    int state; /* 0=unvisited, 1=visiting, 2=visited */
+    int state;
   } dep_node;
 
-  const uint32_t max_nodes = 128;
+  const uint32_t max_nodes = 512;
   dep_node *nodes = (dep_node *)calloc(max_nodes, sizeof(dep_node));
   uint32_t node_count = 0;
 
@@ -135,23 +155,21 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
       char *colon = strchr(line, ':');
       if (!colon) continue;
       *colon = '\0';
-      /* Trim target token */
       char *lhs = line;
       while (*lhs && isspace((unsigned char)*lhs)) lhs++;
       char *lhs_end = lhs + strlen(lhs);
       while (lhs_end > lhs && isspace((unsigned char)lhs_end[-1])) *--lhs_end = '\0';
       if (!ends_with_str(lhs, ".fst.checked")) continue;
 
-      /* Strip `.checked` to get the .fst path */
       char mod_fst[TMT_MAX_PATH];
-      size_t mlen = strlen(lhs) - 8; /* strlen(".checked") */
+      size_t mlen = strlen(lhs) - 8;
       if (mlen >= sizeof(mod_fst)) continue;
       memcpy(mod_fst, lhs, mlen);
       mod_fst[mlen] = '\0';
       if (!tmt_file_exists(mod_fst) || !is_under_any_dir(mod_fst, inc_dirs, inc_count)) continue;
 
       char rp[PATH_MAX];
-      const char *norm_mod = realpath(mod_fst, rp) ? rp : mod_fst;
+      const char *norm_mod = resolve_abs_path(mod_fst, rp, sizeof(rp));
 
       uint32_t mod_idx = UINT32_MAX;
       for (uint32_t i = 0; i < node_count; i++) {
@@ -163,7 +181,6 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
       }
       if (mod_idx == UINT32_MAX) continue;
 
-      /* Scan RHS tokens for local .fst.checked dependencies */
       char *p = colon + 1;
       while (*p) {
         while (*p && isspace((unsigned char)*p)) p++;
@@ -179,7 +196,7 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
         dep_fst[tlen] = '\0';
         if (!tmt_file_exists(dep_fst) || !is_under_any_dir(dep_fst, inc_dirs, inc_count)) continue;
         char drp[PATH_MAX];
-        const char *norm_dep = realpath(dep_fst, drp) ? drp : dep_fst;
+        const char *norm_dep = resolve_abs_path(dep_fst, drp, sizeof(drp));
         if (strcmp(norm_dep, norm_mod) == 0) continue;
 
         uint32_t dep_idx = UINT32_MAX;
@@ -201,11 +218,14 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
   }
   int status = 0;
   waitpid(pid, &status, 0);
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    free(nodes);
+    return 0;
+  }
 
-  /* Iterative post-order DFS for topological sort (dependencies before dependents) */
   uint32_t out_count = 0;
   if (nodes && node_count > 0) {
-    uint32_t stack[256];
+    uint32_t stack[512];
     uint32_t sp = 0;
     for (uint32_t start = 0; start < node_count; start++) {
       if (nodes[start].state != 0) continue;
@@ -224,13 +244,14 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
         nodes[u].state = 1;
         for (uint32_t j = 0; j < nodes[u].dep_count; j++) {
           uint32_t v = nodes[u].deps[j];
-          if (nodes[v].state == 0 && sp < 256) stack[sp++] = v;
+          if (nodes[v].state == 0 && sp < 512) stack[sp++] = v;
         }
       }
     }
   }
   free(nodes);
   return out_count;
+#endif
 }
 
 bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
@@ -311,21 +332,41 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
 
 static bool copy_checked_except(const char *src_cache, const char *dst_cache, const char *skip_checked) {
   if (!tmt_mkdir_p(dst_cache)) return false;
-  DIR *d = opendir(src_cache);
+  char abs_src[PATH_MAX];
+  const char *norm_src = resolve_abs_path(src_cache, abs_src, sizeof(abs_src));
+#ifdef _WIN32
+  char pat[TMT_MAX_PATH];
+  snprintf(pat, sizeof(pat), "%s\\*", norm_src);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  do {
+    if (fd.cFileName[0] == '.') continue;
+    if (skip_checked && strcmp(fd.cFileName, skip_checked) == 0) continue;
+    char src[TMT_MAX_PATH], dst[TMT_MAX_PATH];
+    snprintf(src, sizeof(src), "%s\\%s", norm_src, fd.cFileName);
+    snprintf(dst, sizeof(dst), "%s\\%s", dst_cache, fd.cFileName);
+    if (!tmt_copy_file(src, dst)) { FindClose(h); return false; }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  return true;
+#else
+  DIR *d = opendir(norm_src);
   if (!d) return false;
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
     if (ent->d_name[0] == '.') continue;
     if (skip_checked && strcmp(ent->d_name, skip_checked) == 0) continue;
     char src[TMT_MAX_PATH], dst[TMT_MAX_PATH];
-    snprintf(src, sizeof(src), "%s/%s", src_cache, ent->d_name);
+    snprintf(src, sizeof(src), "%s/%s", norm_src, ent->d_name);
     snprintf(dst, sizeof(dst), "%s/%s", dst_cache, ent->d_name);
     if (symlink(src, dst) != 0) {
-      tmt_copy_file(src, dst);
+      if (!tmt_copy_file(src, dst)) { closedir(d); return false; }
     }
   }
   closedir(d);
   return true;
+#endif
 }
 
 static int invoke_fstar_trial(const tmt_config *cfg,
@@ -400,7 +441,10 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     if (!tmt_mkdir_p(overlay_dir) || !tmt_mkdir_p(wcache_dir)) return false;
     char skip_checked[TMT_MAX_PATH];
     snprintf(skip_checked, sizeof(skip_checked), "%s.checked", fname);
-    copy_checked_except(baseline_cache_dir, wcache_dir, skip_checked);
+    if (!copy_checked_except(baseline_cache_dir, wcache_dir, skip_checked)) {
+      snprintf(detail, detail_cap, "failed to prepare worker cache from '%s'", baseline_cache_dir);
+      return false;
+    }
     tmt_write_file(marker_path, fname, strlen(fname));
   }
 
@@ -454,8 +498,8 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
       snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
       return true;
     }
-    if (rc < 0 || rc == 127) {
-      snprintf(detail, detail_cap, "failed to launch F* executable '%s' (rc=%d)", cfg->fstar_exe, rc);
+    if (rc < 0 || rc >= 126) {
+      snprintf(detail, detail_cap, "F* process crashed or failed to launch (rc=%d)", rc);
       return false;
     }
     if (rc != 0) {
@@ -480,8 +524,8 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
     return true;
   }
-  if (rc < 0 || rc == 127) {
-    snprintf(detail, detail_cap, "failed to launch F* executable '%s' (rc=%d)", cfg->fstar_exe, rc);
+  if (rc < 0 || rc >= 126) {
+    snprintf(detail, detail_cap, "F* process crashed or failed to launch (rc=%d)", rc);
     return false;
   }
   if (rc == 0) {

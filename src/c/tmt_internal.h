@@ -8,13 +8,13 @@
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.1.0"
+#define TMT_VERSION "0.2.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
-#define TMT_MAX_RULES 16
-#define TMT_MAX_FILES 256
-#define TMT_MAX_LINE_FILTERS 64
+#define TMT_MAX_RULES 24
+#define TMT_MAX_FILES 1024
+#define TMT_MAX_LINE_FILTERS 1024
 
 typedef enum {
   TMT_FMT_AUTO = 0,
@@ -193,7 +193,8 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
                           const char *extra_env_key, const char *extra_env_val,
                           uint32_t timeout_sec, bool *timed_out);
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
-                           uint32_t *count, uint32_t max_files);
+                           uint32_t *count, uint32_t max_files, bool *overflowed);
+void tmt_json_escape(FILE *out, const char *s);
 
 /* config.c */
 void tmt_config_init(tmt_config *cfg);

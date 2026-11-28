@@ -24,18 +24,21 @@ jobs:
           - { os: ubuntu-24.04-arm, target: linux-arm64 }
           - { os: macos-15, target: darwin-arm64 }
           - { os: macos-15-intel, target: darwin-x64 }
+          - { os: windows-2025, target: win32-x64 }
 
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build and run core unit tests
+      - name: Build and run core unit tests (Unix)
+        if: runner.os != 'Windows'
         run: |
           make build build/test_core
           build/test_core verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
 
-      - name: Package release archive
+      - name: Package release archive (Unix)
+        if: runner.os != 'Windows'
         env:
           TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
@@ -48,10 +51,33 @@ jobs:
           mkdir -p dist
           tar -C "$RUNNER_TEMP" -czf "dist/targeted-mutation-fstar-${TAG}-${TARGET}.tar.gz" "targeted-mutation-fstar-${TAG}-${TARGET}"
 
+      - name: Build, test, and package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p build dist
+          gcc -std=c11 -O2 -Wall -Wno-parentheses -Isrc/generated -Isrc/runtime -c src/generated/Custard.c -o build/Custard.o
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
+            build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c src/c/main.c \
+            -o build/targeted-mutation-fstar.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
+            build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c tests/test_core.c \
+            -o build/test_core.exe
+          ./build/test_core.exe verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+          STAGE="$RUNNER_TEMP/targeted-mutation-fstar-${TAG}-${TARGET}"
+          mkdir -p "$STAGE"
+          cp build/targeted-mutation-fstar.exe "$STAGE/"
+          cp build/targeted-mutation-fstar.exe "$STAGE/tmfstar.exe"
+          cp src/runtime/tmt_c_probe.h LICENSE README.md CHANGELOG.md "$STAGE/"
+          powershell -NoProfile -Command "Compress-Archive -Path '$STAGE' -DestinationPath 'dist/targeted-mutation-fstar-${TAG}-${TARGET}.zip' -Force"
+
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-${{ matrix.target }}
-          path: dist/*.tar.gz
+          path: dist/*
           if-no-files-found: error
           retention-days: 7
 
@@ -80,7 +106,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS.txt
-          gh release create "$TAG" *.tar.gz SHA256SUMS.txt \
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          gh release create "$TAG" *.tar.gz *.zip SHA256SUMS.txt \
             --title "targeted-mutation-fstar $TAG" \
             --generate-notes

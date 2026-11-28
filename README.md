@@ -34,7 +34,7 @@ In proof-carrying code, *"F\* verified it"* only proves that the implementation 
 
 ### Prebuilt binaries (GitHub Releases)
 
-Download the matching archive for `darwin-arm64`, `darwin-x64`, `linux-arm64`, or `linux-x64` from [GitHub Releases](https://github.com/t-k/targeted-mutation-fstar/releases).
+Download the matching archive for `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, or `win32-x64` from [GitHub Releases](https://github.com/t-k/targeted-mutation-fstar/releases).
 
 ### Nix Flake
 

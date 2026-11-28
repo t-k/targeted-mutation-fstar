@@ -7,6 +7,34 @@
 
 #include "tmt_internal.h"
 #include "tmt_simd_scan.h"
+#include "tmt_c_probe.h"
+
+static void test_astra_review_regressions(void) {
+  /* 1. Unsigned 64-bit probe preserves exact comparison semantics (UINT64_MAX > 0 must be true!) */
+  assert(tmt_probe_cmp_u64_loc(0, "u64.fst", 1, 3, UINT64_MAX, 0ULL) == true);
+  assert(tmt_probe_cmp_u64_loc(0, "u64.fst", 1, 1, 0ULL, UINT64_MAX) == true);
+
+  /* 2. Multiline string in F* preserves line numbers for subsequent candidates */
+  const char *ml =
+    "module ML\n"
+    "let s : string = \"line2\nline3\nline4\"\n"
+    "let f (x:U32.t) : bool = U32.lt x 65535us\n";
+  TmtPulseTypes_candidate out[16];
+  memset(out, 0, sizeof(out));
+  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)ml, (uint32_t)strlen(ml), out, 16, false, false);
+  bool saw_lt_line5 = false, saw_us_inc_rejected = false;
+  for (uint32_t i = 0; i < n; i++) {
+    if (out[i].rule_id == 1 && out[i].edit.line == 5) saw_lt_line5 = true;
+    if (out[i].rule_id == 7 && out[i].repl_kind == 20) {
+      char orig[64], repl[64];
+      /* 65535us + 1 would overflow u16 -> must be rejected! */
+      assert(!tmt_compute_replacement(&out[i], ml, strlen(ml), orig, sizeof(orig), repl, sizeof(repl)));
+      saw_us_inc_rejected = true;
+    }
+  }
+  assert(saw_lt_line5 && saw_us_inc_rejected);
+  puts("PASS: Astra 6.2 regressions (u64 probe, multiline string line tracking, u16 max bound)");
+}
 
 static void test_simd_kernels(void) {
   /* Exhaustive 16-lane x 256-byte equivalence test against scalar reference */
@@ -343,6 +371,7 @@ int main(int argc, char **argv) {
     return 1;
   }
   test_simd_kernels();
+  test_astra_review_regressions();
   test_flip_involution();
   test_c_probe_scanner();
   test_decl_modifiers_and_long_finding_id();

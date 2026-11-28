@@ -1,27 +1,48 @@
+#ifndef _WIN32
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "tmt_internal.h"
 
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 void tmt_config_init(tmt_config *cfg) {
   memset(cfg, 0, sizeof(*cfg));
   cfg->format = TMT_FMT_AUTO;
   cfg->z3rlimit = 20;
   cfg->timeout_sec = 30;
+#ifdef _WIN32
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  long ncpu = (long)si.dwNumberOfProcessors;
+#else
   long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
   if (ncpu < 1) ncpu = 2;
   if (ncpu > 8) ncpu = 8;
   cfg->concurrency = (uint32_t)ncpu;
   cfg->shard_index = -1;
   cfg->shard_total = 0;
+#ifdef _WIN32
+  if (!_getcwd(cfg->work_root, (int)sizeof(cfg->work_root))) {
+    snprintf(cfg->work_root, sizeof(cfg->work_root), ".");
+  }
+#else
   if (!getcwd(cfg->work_root, sizeof(cfg->work_root))) {
     snprintf(cfg->work_root, sizeof(cfg->work_root), ".");
   }
+#endif
 }
 
 static const char *find_json_string(const char *json, const char *key, char *out, size_t cap) {
@@ -303,7 +324,11 @@ void tmt_config_autodiscover(tmt_config *cfg) {
     }
   }
   if (cfg->format == TMT_FMT_AUTO) {
+#ifdef _WIN32
+    cfg->format = _isatty(_fileno(stdout)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
+#else
     cfg->format = isatty(STDOUT_FILENO) ? TMT_FMT_TEXT : TMT_FMT_JSON;
+#endif
   }
 }
 
@@ -411,6 +436,15 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
   }
   cfg->has_line_scope = true;
 
+#ifdef _WIN32
+  char cmd[512];
+  snprintf(cmd, sizeof(cmd), "git diff --unified=0 --no-color %s -- *.fst", rev);
+  FILE *fp = _popen(cmd, "r");
+  if (!fp) {
+    snprintf(err, err_cap, "failed to launch git diff");
+    return false;
+  }
+#else
   int pfd[2];
   if (pipe(pfd) != 0) {
     snprintf(err, err_cap, "failed to create pipe for git diff");
@@ -438,9 +472,11 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
     snprintf(err, err_cap, "failed to read git diff output");
     return false;
   }
+#endif
 
   char line[1024];
   char cur_file[TMT_MAX_PATH] = "";
+  bool overflow = false;
   while (fgets(line, sizeof(line), fp)) {
     if (strncmp(line, "+++ b/", 6) == 0) {
       size_t n = strlen(line + 6);
@@ -458,20 +494,36 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
         if (comma && (!space || comma < space)) {
           count = (uint32_t)strtoul(comma + 1, NULL, 10);
         }
-        if (count > 0 && cfg->line_filter_count < TMT_MAX_LINE_FILTERS) {
-          tmt_line_filter *lf = &cfg->line_filters[cfg->line_filter_count++];
-          snprintf(lf->file, sizeof(lf->file), "%s", cur_file);
-          lf->start_line = start;
-          lf->end_line = start + count - 1;
+        if (count > 0) {
+          if (cfg->line_filter_count < TMT_MAX_LINE_FILTERS) {
+            tmt_line_filter *lf = &cfg->line_filters[cfg->line_filter_count++];
+            snprintf(lf->file, sizeof(lf->file), "%s", cur_file);
+            lf->start_line = start;
+            lf->end_line = start + count - 1;
+          } else {
+            overflow = true;
+          }
         }
       }
     }
   }
+#ifdef _WIN32
+  int rc = _pclose(fp);
+  if (rc != 0) {
+    snprintf(err, err_cap, "git diff failed for revision '%s'", rev);
+    return false;
+  }
+#else
   fclose(fp);
   int status = 0;
   waitpid(pid, &status, 0);
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     snprintf(err, err_cap, "git diff failed for revision '%s'", rev);
+    return false;
+  }
+#endif
+  if (overflow) {
+    snprintf(err, err_cap, "git diff exceeded maximum supported hunks (%d)", TMT_MAX_LINE_FILTERS);
     return false;
   }
   return true;

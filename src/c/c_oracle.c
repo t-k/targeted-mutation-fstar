@@ -1,15 +1,36 @@
+#ifndef _WIN32
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "tmt_internal.h"
 
-#include <dirent.h>
+#include <ctype.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dirent.h>
 #include <unistd.h>
+#endif
 
 static bool normalize_rel_path(const char *root, const char *file, char *out, size_t cap) {
+#ifdef _WIN32
+  char real_root[TMT_MAX_PATH], real_file[TMT_MAX_PATH];
+  if (_fullpath(real_root, root, sizeof(real_root)) && _fullpath(real_file, file, sizeof(real_file))) {
+    size_t rlen = strlen(real_root);
+    if (_strnicmp(real_file, real_root, rlen) == 0 &&
+        (real_file[rlen] == '\\' || real_file[rlen] == '/')) {
+      snprintf(out, cap, "%s", real_file + rlen + 1);
+      for (char *p = out; *p; p++) { if (*p == '\\') *p = '/'; }
+      return true;
+    }
+    return false;
+  }
+#else
   char real_root[PATH_MAX], real_file[PATH_MAX];
   if (realpath(root, real_root) && realpath(file, real_file)) {
     size_t rlen = strlen(real_root);
@@ -19,10 +40,12 @@ static bool normalize_rel_path(const char *root, const char *file, char *out, si
     }
     return false;
   }
+#endif
   const char *rel = file;
-  if (strncmp(rel, "./", 2) == 0) rel += 2;
-  if (rel[0] == '/') return false;
+  if (strncmp(rel, "./", 2) == 0 || strncmp(rel, ".\\", 2) == 0) rel += 2;
+  if (rel[0] == '/' || rel[0] == '\\') return false;
   snprintf(out, cap, "%s", rel);
+  for (char *p = out; *p; p++) { if (*p == '\\') *p = '/'; }
   return true;
 }
 
@@ -31,6 +54,39 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
                                       const char *mut_data, size_t mut_len,
                                       bool *placed) {
   if (!tmt_mkdir_p(dst_root)) return false;
+#ifdef _WIN32
+  char pat[TMT_MAX_PATH];
+  snprintf(pat, sizeof(pat), "%s\\*", src_root);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  do {
+    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+    if (strcmp(fd.cFileName, ".git") == 0 || strcmp(fd.cFileName, "build") == 0 ||
+        strcmp(fd.cFileName, "docs.local") == 0 || strcmp(fd.cFileName, "node_modules") == 0) continue;
+    char src_item[TMT_MAX_PATH], dst_item[TMT_MAX_PATH];
+    snprintf(src_item, sizeof(src_item), "%s\\%s", src_root, fd.cFileName);
+    snprintf(dst_item, sizeof(dst_item), "%s\\%s", dst_root, fd.cFileName);
+    bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    size_t name_len = strlen(fd.cFileName);
+    if (rel_mut_file[0] && strncmp(rel_mut_file, fd.cFileName, name_len) == 0 &&
+        rel_mut_file[name_len] == '/' && is_dir) {
+      if (!create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1,
+                                     mut_data, mut_len, placed)) { FindClose(h); return false; }
+    } else if (rel_mut_file[0] && strcmp(rel_mut_file, fd.cFileName) == 0) {
+      if (!tmt_write_file(dst_item, mut_data, mut_len)) { FindClose(h); return false; }
+      *placed = true;
+    } else if (is_dir) {
+      if (!create_isolated_workspace(src_item, dst_item, "", mut_data, mut_len, placed)) {
+        FindClose(h); return false;
+      }
+    } else {
+      if (!tmt_copy_file(src_item, dst_item)) { FindClose(h); return false; }
+    }
+  } while (FindNextFileA(h, &fd));
+  FindClose(h);
+  return true;
+#else
   DIR *d = opendir(src_root);
   if (!d) return false;
   struct dirent *ent;
@@ -63,7 +119,6 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
       }
       *placed = true;
     } else if (S_ISDIR(st.st_mode)) {
-      /* Copy subdirectories into isolated workspace so test outputs never touch real checkout */
       if (!create_isolated_workspace(src_item, dst_item, "", mut_data, mut_len, placed)) {
         closedir(d);
         return false;
@@ -77,6 +132,7 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
   }
   closedir(d);
   return true;
+#endif
 }
 
 bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
@@ -262,57 +318,79 @@ static bool paths_match_file(const char *a, const char *b) {
   return false;
 }
 
+static bool parse_decimal_prefix(const char *s, int64_t *out) {
+  if (!s || !isdigit((unsigned char)s[0])) return false;
+  uint64_t v = 0;
+  for (size_t i = 0; s[i] && (isdigit((unsigned char)s[i]) || s[i] == '_'); i++) {
+    if (s[i] == '_') continue;
+    if (v > (uint64_t)INT64_MAX / 10) return false;
+    v = v * 10 + (uint64_t)(s[i] - '0');
+  }
+  *out = (int64_t)v;
+  return true;
+}
+
 void tmt_c_enrich_with_trace(tmt_trial_result *res,
                              const tmt_trace_entry *entries, size_t entry_count) {
   if (!res || entry_count == 0) return;
   uint32_t rule = res->mutant.cand.rule_id;
   if (rule != 1 && rule != 2 && rule != 7) return;
 
+  int64_t orig_lit_val = 0;
+  bool have_lit_val = (rule == 7) && parse_decimal_prefix(res->mutant.original_text, &orig_lit_val);
+  if (rule == 7 && !have_lit_val) return;
+
+  /* Require UNIQUE unambiguous attribution on (file, line, op / literal value)! */
+  const tmt_trace_entry *matched = NULL;
+  size_t match_count = 0;
   for (size_t i = 0; i < entry_count; i++) {
     const tmt_trace_entry *e = &entries[i];
-    /* Explicit attribution by BOTH source file AND exact line number! */
     if (e->fst_line != res->mutant.cand.edit.line) continue;
-    if (!paths_match_file(res->mutant.file, e->fst_file)) continue;
+    if (!paths_match_file(res->mutant.file, e->fst_file) &&
+        !paths_match_file(res->mutant.canonical_file, e->fst_file)) continue;
     if ((rule == 1 || rule == 2) && e->op != (uint8_t)res->mutant.cand.orig_kind) continue;
+    if (rule == 7 && (!e->rhs_const || e->rhs_val != orig_lit_val)) continue;
+    matched = e;
+    match_count++;
+  }
+  if (match_count != 1 || !matched) return;
 
-    res->has_trace = true;
-    res->reached = (e->eval_count > 0);
-    if (!res->reached) break;
+  res->has_trace = true;
+  res->reached = (matched->eval_count > 0);
+  if (!res->reached) return;
 
-    if (e->op >= 1 && e->op <= 4 && e->rhs_const) {
-      TmtPulseInterval_observation obs = {
-        .has_below = e->has_below,
-        .max_below = e->max_below,
-        .has_eq = e->has_eq,
-        .has_above = e->has_above,
-        .min_above = e->min_above
-      };
-      TmtPulseInterval_threshold_plan plan =
-        TmtPulseInterval_synthesize_thresholds((uint32_t)e->op, e->rhs_val, obs);
+  if (matched->op >= 1 && matched->op <= 4 && matched->rhs_const) {
+    TmtPulseInterval_observation obs = {
+      .has_below = matched->has_below,
+      .max_below = matched->max_below,
+      .has_eq = matched->has_eq,
+      .has_above = matched->has_above,
+      .min_above = matched->min_above
+    };
+    TmtPulseInterval_threshold_plan plan =
+      TmtPulseInterval_synthesize_thresholds((uint32_t)matched->op, matched->rhs_val, obs);
 
-      if (rule == 1 || rule == 2) {
-        res->diverged = plan.boundary_flip_diverges;
-        if (!res->diverged) {
-          res->has_witness = true;
-          res->witness_val = e->rhs_val;
-          res->synthesized_threshold = e->rhs_val;
-        }
-      } else if (rule == 7) {
-        if (res->mutant.cand.repl_kind == 19 && plan.has_lower) {
-          res->diverged = false;
-          res->has_witness = true;
-          res->witness_val = plan.lower_witness;
-          res->synthesized_threshold = plan.lower_threshold;
-        } else if (res->mutant.cand.repl_kind == 20 && plan.has_upper) {
-          res->diverged = false;
-          res->has_witness = true;
-          res->witness_val = plan.upper_witness;
-          res->synthesized_threshold = plan.upper_threshold;
-        } else {
-          res->diverged = true;
-        }
+    if (rule == 1 || rule == 2) {
+      res->diverged = plan.boundary_flip_diverges;
+      if (!res->diverged) {
+        res->has_witness = true;
+        res->witness_val = matched->rhs_val;
+        res->synthesized_threshold = matched->rhs_val;
+      }
+    } else if (rule == 7) {
+      if (res->mutant.cand.repl_kind == 19 && plan.has_lower) {
+        res->diverged = false;
+        res->has_witness = true;
+        res->witness_val = plan.lower_witness;
+        res->synthesized_threshold = plan.lower_threshold;
+      } else if (res->mutant.cand.repl_kind == 20 && plan.has_upper) {
+        res->diverged = false;
+        res->has_witness = true;
+        res->witness_val = plan.upper_witness;
+        res->synthesized_threshold = plan.upper_threshold;
+      } else {
+        res->diverged = true;
       }
     }
-    break;
   }
 }

@@ -172,6 +172,22 @@ TmtPulseCProbe_scan_c_comparisons(
     else if (c0 == 47U && c1 == 42U && next1 < size)
     {
       uint32_t stop = TmtPulseLexer_skip_c_block_comment(source, size, at + 2U);
+      uint32_t scan = at;
+      while (true)
+      {
+        uint32_t __anf0 = scan;
+        if (!(__anf0 < stop))
+          break;
+        uint32_t s = scan;
+        uint8_t b = TmtPulseLexer_peek(source, size, s);
+        if (b == 10U)
+        {
+          uint32_t __anf0 = line;
+          line = __anf0 + 1U;
+          line_start = s + 1U;
+        }
+        scan = s + 1U;
+      }
       cursor = stop;
     }
     else if (c0 == 34U)
@@ -1200,6 +1216,22 @@ TmtPulseExtractor_extract_fst(
     else if (c0 == 34U)
     {
       uint32_t stop = TmtPulseLexer_skip_string_literal(source, size, next1);
+      uint32_t scan = at;
+      while (true)
+      {
+        uint32_t __anf01 = scan;
+        if (!(__anf01 < stop))
+          break;
+        uint32_t s = scan;
+        uint8_t b = TmtPulseLexer_peek(source, size, s);
+        if (b == 10U)
+        {
+          uint32_t __anf01 = line;
+          line = __anf01 + 1U;
+          line_start = s + 1U;
+        }
+        scan = s + 1U;
+      }
       cursor = stop;
     }
     else if (c0 == 39U)

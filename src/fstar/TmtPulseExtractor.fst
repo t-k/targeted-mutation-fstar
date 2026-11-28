@@ -445,8 +445,24 @@ fn extract_fst
       };
       cursor := stop;
     } else if (c0 = 34uy) {
-      // String literal `"..."`
+      // String literal `"..."` — also track embedded newlines so line/col stay exact!
       let stop = L.skip_string_literal source size next1;
+      let mut scan = at;
+      while (U32.lt !scan stop)
+      invariant exists* (sc:U32.t) (l2:U32.t) (ls2:U32.t).
+        pts_to scan sc ** pts_to line l2 ** pts_to line_start ls2 ** pts_to source #p bytes **
+        pure (U32.v at <= U32.v sc /\ U32.v sc <= U32.v stop /\
+              U32.v ls2 <= U32.v sc /\ U32.v l2 <= U32.v sc + 1)
+      decreases (U32.v stop - U32.v !scan)
+      {
+        let s = !scan;
+        let b = L.peek source size s;
+        if (b = 10uy) {
+          line := U32.add !line 1ul;
+          line_start := U32.add s 1ul;
+        };
+        scan := U32.add s 1ul;
+      };
       cursor := stop;
     } else if (c0 = 39uy) {
       // Character literal `'x'` vs F* type variable `'a`

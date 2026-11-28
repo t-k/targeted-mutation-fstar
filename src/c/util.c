@@ -1,20 +1,30 @@
+#ifndef _WIN32
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "tmt_internal.h"
 
 #include <ctype.h>
-#include <dirent.h>
 #include <errno.h>
-#include <fcntl.h>
 #include <limits.h>
-#include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#else
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 
 #include "tmt_simd_scan.h"
 
@@ -58,15 +68,26 @@ bool tmt_mkdir_p(const char *path) {
   size_t len = strlen(path);
   if (len >= sizeof(tmp)) return false;
   memcpy(tmp, path, len + 1);
-  if (tmp[len - 1] == '/' && len > 1) tmp[len - 1] = '\0';
+  if ((tmp[len - 1] == '/' || tmp[len - 1] == '\\') && len > 1) tmp[len - 1] = '\0';
   for (char *p = tmp + 1; *p; p++) {
-    if (*p == '/') {
+    if (*p == '/' || *p == '\\') {
+#ifdef _WIN32
+      if (p == tmp + 2 && tmp[1] == ':') continue;
+      *p = '\0';
+      if (_mkdir(tmp) != 0 && errno != EEXIST) return false;
+      *p = '\\';
+#else
       *p = '\0';
       if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
       *p = '/';
+#endif
     }
   }
+#ifdef _WIN32
+  if (_mkdir(tmp) != 0 && errno != EEXIST) return false;
+#else
   if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return false;
+#endif
   return true;
 }
 
@@ -76,11 +97,41 @@ bool tmt_copy_file(const char *src, const char *dst) {
   if (!data) return false;
   bool ok = tmt_write_file(dst, data, len);
   free(data);
+#ifndef _WIN32
+  if (ok) {
+    struct stat st;
+    if (stat(src, &st) == 0) {
+      chmod(dst, st.st_mode & 0777);
+    }
+  }
+#endif
   return ok;
 }
 
 void tmt_rm_rf(const char *path) {
   if (!path || !path[0] || strcmp(path, "/") == 0) return;
+#ifdef _WIN32
+  DWORD attr = GetFileAttributesA(path);
+  if (attr == INVALID_FILE_ATTRIBUTES) return;
+  if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+    char pat[TMT_MAX_PATH];
+    snprintf(pat, sizeof(pat), "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+      do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        char child[TMT_MAX_PATH];
+        snprintf(child, sizeof(child), "%s\\%s", path, fd.cFileName);
+        tmt_rm_rf(child);
+      } while (FindNextFileA(h, &fd));
+      FindClose(h);
+    }
+    RemoveDirectoryA(path);
+  } else {
+    DeleteFileA(path);
+  }
+#else
   struct stat st;
   if (lstat(path, &st) != 0) return;
   if (S_ISDIR(st.st_mode)) {
@@ -99,12 +150,17 @@ void tmt_rm_rf(const char *path) {
   } else {
     unlink(path);
   }
+#endif
 }
 
 double tmt_now_ms(void) {
+#ifdef _WIN32
+  return (double)GetTickCount64();
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1000000.0;
+#endif
 }
 
 uint64_t tmt_fnv1a64_init(void) {
@@ -171,6 +227,13 @@ bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap) 
     snprintf(err, err_cap, "F* executable is not configured; pass --fstar PATH or set FSTAR_EXE");
     return false;
   }
+#ifdef _WIN32
+  char found[TMT_MAX_PATH];
+  if (SearchPathA(NULL, exe, ".exe", (DWORD)sizeof(found), found, NULL) > 0) return true;
+  if (_access(exe, 0) == 0) return true;
+  snprintf(err, err_cap, "F* executable '%s' not found; pass --fstar PATH or set FSTAR_EXE", exe);
+  return false;
+#else
   if (strchr(exe, '/') != NULL) {
     if (access(exe, X_OK) == 0) return true;
     snprintf(err, err_cap,
@@ -200,9 +263,26 @@ bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap) 
            "pass --fstar PATH or set FSTAR_EXE",
            exe);
   return false;
+#endif
 }
 
 void tmt_normalize_display_path(const char *work_root, const char *path, char *out, size_t cap) {
+#ifdef _WIN32
+  char real_root[TMT_MAX_PATH], real_path[TMT_MAX_PATH];
+  if (work_root && work_root[0] &&
+      _fullpath(real_root, work_root, sizeof(real_root)) &&
+      _fullpath(real_path, path, sizeof(real_path))) {
+    size_t rlen = strlen(real_root);
+    if (_strnicmp(real_path, real_root, rlen) == 0 &&
+        (real_path[rlen] == '\\' || real_path[rlen] == '/')) {
+      snprintf(out, cap, "%s", real_path + rlen + 1);
+    } else {
+      snprintf(out, cap, "%s", real_path);
+    }
+    for (char *p = out; *p; p++) { if (*p == '\\') *p = '/'; }
+    return;
+  }
+#else
   char real_root[PATH_MAX], real_path[PATH_MAX];
   if (work_root && work_root[0] && realpath(work_root, real_root) && realpath(path, real_path)) {
     size_t rlen = strlen(real_root);
@@ -213,9 +293,11 @@ void tmt_normalize_display_path(const char *work_root, const char *path, char *o
     snprintf(out, cap, "%s", real_path);
     return;
   }
+#endif
   const char *s = path;
-  while (strncmp(s, "./", 2) == 0) s += 2;
+  while (strncmp(s, "./", 2) == 0 || strncmp(s, ".\\", 2) == 0) s += 2;
   snprintf(out, cap, "%s", s);
+  for (char *p = out; *p; p++) { if (*p == '\\') *p = '/'; }
 }
 
 void tmt_extract_module_name(const char *src, size_t len, char *out, size_t cap) {
@@ -571,7 +653,13 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
       snprintf(repl_out, repl_cap, "%llu%s", (unsigned long long)(val - 1), suffix);
       return true;
     } else if (c->repl_kind == 20) {
-      if (strcmp(suffix, "uy") == 0 && val >= 255) return false;
+      /* Guard against overflowing machine integer type upper bounds */
+      if (strcmp(suffix, "uy") == 0 && val >= 255ULL) return false;
+      if (strcmp(suffix, "us") == 0 && val >= 65535ULL) return false;
+      if (strcmp(suffix, "ul") == 0 && val >= 4294967295ULL) return false;
+      if (strcmp(suffix, "y") == 0 && val >= 127ULL) return false;
+      if (strcmp(suffix, "s") == 0 && val >= 32767ULL) return false;
+      if (strcmp(suffix, "l") == 0 && val >= 2147483647ULL) return false;
       snprintf(repl_out, repl_cap, "%llu%s", (unsigned long long)(val + 1), suffix);
       return true;
     }
@@ -610,6 +698,86 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
   if (timed_out) *timed_out = false;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
+#ifdef _WIN32
+  /* Build quoted command line for CreateProcessA */
+  char cmdline[8192];
+  size_t pos = 0;
+  for (int i = 0; argv[i] && pos + 4 < sizeof(cmdline); i++) {
+    if (i > 0) cmdline[pos++] = ' ';
+    bool need_q = (strchr(argv[i], ' ') != NULL || strchr(argv[i], '\t') != NULL || argv[i][0] == '\0');
+    if (need_q) cmdline[pos++] = '"';
+    for (const char *p = argv[i]; *p && pos + 3 < sizeof(cmdline); p++) {
+      if (*p == '"') cmdline[pos++] = '\\';
+      cmdline[pos++] = *p;
+    }
+    if (need_q) cmdline[pos++] = '"';
+  }
+  cmdline[pos] = '\0';
+
+  SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+  HANDLE err_r = NULL, err_w = NULL;
+  if (!CreatePipe(&err_r, &err_w, &sa, 0)) return -1;
+  SetHandleInformation(err_r, HANDLE_FLAG_INHERIT, 0);
+  HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+
+  STARTUPINFOA si;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = nul;
+  si.hStdOutput = nul;
+  si.hStdError = err_w;
+
+  PROCESS_INFORMATION pi;
+  memset(&pi, 0, sizeof(pi));
+  HANDLE job = CreateJobObjectA(NULL, NULL);
+  if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                      NULL, (cwd && cwd[0]) ? cwd : NULL, &si, &pi)) {
+    CloseHandle(err_r); CloseHandle(err_w);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (job) CloseHandle(job);
+    return -1;
+  }
+  if (job) AssignProcessToJobObject(job, pi.hProcess);
+  ResumeThread(pi.hThread);
+  CloseHandle(err_w);
+  if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+
+  double deadline = tmt_now_ms() + (double)timeout_sec * 1000.0;
+  size_t err_used = 0;
+  char discard[256];
+  for (;;) {
+    DWORD avail = 0;
+    while (PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
+      DWORD got = 0;
+      if (err_buf && err_used + 1 < err_cap) {
+        if (ReadFile(err_r, err_buf + err_used, (DWORD)(err_cap - 1 - err_used), &got, NULL) && got > 0) {
+          err_used += got;
+          err_buf[err_used] = '\0';
+        } else break;
+      } else {
+        if (!ReadFile(err_r, discard, sizeof(discard), &got, NULL) || got == 0) break;
+      }
+    }
+    if (WaitForSingleObject(pi.hProcess, 5) == WAIT_OBJECT_0) break;
+    if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
+      if (timed_out) *timed_out = true;
+      if (job) TerminateJobObject(job, 124);
+      TerminateProcess(pi.hProcess, 124);
+      WaitForSingleObject(pi.hProcess, 5000);
+      break;
+    }
+  }
+  DWORD exit_code = 1;
+  GetExitCodeProcess(pi.hProcess, &exit_code);
+  CloseHandle(err_r);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if (job) CloseHandle(job);
+  if (timed_out && *timed_out) return 124;
+  return (int)exit_code;
+#else
   int err_pipe[2] = {-1, -1};
   if (err_buf && err_cap > 0) {
     if (pipe(err_pipe) != 0) { err_pipe[0] = err_pipe[1] = -1; }
@@ -621,7 +789,6 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
     return -1;
   }
   if (pid == 0) {
-    /* New process group so timeout kills both fstar.exe and child z3 */
     setpgid(0, 0);
     if (cwd && cwd[0]) {
       if (chdir(cwd) != 0) _exit(127);
@@ -630,11 +797,8 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
     if (devnull >= 0) {
       dup2(devnull, STDIN_FILENO);
       dup2(devnull, STDOUT_FILENO);
-      if (err_pipe[1] >= 0) {
-        dup2(err_pipe[1], STDERR_FILENO);
-      } else {
-        dup2(devnull, STDERR_FILENO);
-      }
+      if (err_pipe[1] >= 0) dup2(err_pipe[1], STDERR_FILENO);
+      else dup2(devnull, STDERR_FILENO);
       close(devnull);
     }
     if (err_pipe[0] >= 0) close(err_pipe[0]);
@@ -643,7 +807,6 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
     _exit(127);
   }
 
-  /* Parent */
   setpgid(pid, pid);
   if (err_pipe[1] >= 0) close(err_pipe[1]);
   if (err_pipe[0] >= 0) {
@@ -661,11 +824,7 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
       for (;;) {
         if (err_used + 1 < err_cap) {
           ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
-          if (r > 0) {
-            err_used += (size_t)r;
-            err_buf[err_used] = '\0';
-            continue;
-          }
+          if (r > 0) { err_used += (size_t)r; err_buf[err_used] = '\0'; continue; }
         } else {
           ssize_t r = read(err_pipe[0], discard, sizeof(discard));
           if (r > 0) continue;
@@ -682,14 +841,13 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
       kill(-pid, SIGTERM);
-      struct timespec ts = {0, 50000000}; /* 50ms */
+      struct timespec ts = {0, 50000000};
       nanosleep(&ts, NULL);
-      /* Unconditionally SIGKILL entire process group so grandchildren (e.g. z3) cannot survive */
       kill(-pid, SIGKILL);
       waitpid(pid, &status, 0);
       break;
     }
-    struct timespec ts = {0, 2000000}; /* 2ms low-latency poll */
+    struct timespec ts = {0, 2000000};
     nanosleep(&ts, NULL);
   }
 
@@ -697,11 +855,7 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
     for (;;) {
       if (err_used + 1 < err_cap) {
         ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
-        if (r > 0) {
-          err_used += (size_t)r;
-          err_buf[err_used] = '\0';
-          continue;
-        }
+        if (r > 0) { err_used += (size_t)r; err_buf[err_used] = '\0'; continue; }
       } else {
         ssize_t r = read(err_pipe[0], discard, sizeof(discard));
         if (r > 0) continue;
@@ -713,14 +867,23 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
 
   if (timed_out && *timed_out) return 124;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
-  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-  return 1;
+  /* Return negative signal number so callers distinguish crashes/OOM-kill from normal proof rejection! */
+  if (WIFSIGNALED(status)) return -WTERMSIG(status);
+  return -1;
+#endif
 }
 
 int tmt_run_shell_timeout(const char *cmd, const char *cwd,
                           const char *extra_env_key, const char *extra_env_val,
                           uint32_t timeout_sec, bool *timed_out) {
   if (timed_out) *timed_out = false;
+#ifdef _WIN32
+  if (extra_env_key && extra_env_key[0] && extra_env_val) {
+    SetEnvironmentVariableA(extra_env_key, extra_env_val);
+  }
+  char *argv[] = {"cmd.exe", "/c", (char *)cmd, NULL};
+  return tmt_run_cmd_timeout(argv, cwd, timeout_sec, timed_out, NULL, 0);
+#else
   pid_t pid = fork();
   if (pid < 0) return -1;
   if (pid == 0) {
@@ -761,13 +924,14 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
       waitpid(pid, &status, 0);
       break;
     }
-    struct timespec ts = {0, 10000000};
+    struct timespec ts = {0, 2000000};
     nanosleep(&ts, NULL);
   }
   if (timed_out && *timed_out) return 124;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
-  if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-  return 1;
+  if (WIFSIGNALED(status)) return -WTERMSIG(status);
+  return -1;
+#endif
 }
 
 static bool ends_with(const char *s, const char *suffix) {
@@ -776,17 +940,38 @@ static bool ends_with(const char *s, const char *suffix) {
 }
 
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
-                           uint32_t *count, uint32_t max_files) {
+                           uint32_t *count, uint32_t max_files, bool *overflowed) {
   struct stat st;
   if (stat(path, &st) != 0) return false;
   if (S_ISREG(st.st_mode)) {
-    if (ends_with(path, ".fst") && *count < max_files) {
-      snprintf(files[*count], TMT_MAX_PATH, "%s", path);
-      (*count)++;
+    if (ends_with(path, ".fst")) {
+      if (*count < max_files) {
+        snprintf(files[*count], TMT_MAX_PATH, "%s", path);
+        (*count)++;
+      } else if (overflowed) {
+        *overflowed = true;
+      }
     }
     return true;
   }
   if (S_ISDIR(st.st_mode)) {
+#ifdef _WIN32
+    char pat[TMT_MAX_PATH];
+    snprintf(pat, sizeof(pat), "%s\\*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pat, &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    do {
+      if (fd.cFileName[0] == '.') continue;
+      if (strcmp(fd.cFileName, "build") == 0 || strcmp(fd.cFileName, "docs.local") == 0 ||
+          strcmp(fd.cFileName, "node_modules") == 0) continue;
+      char child[TMT_MAX_PATH];
+      snprintf(child, sizeof(child), "%s/%s", path, fd.cFileName);
+      tmt_collect_fst_files(child, files, count, max_files, overflowed);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return true;
+#else
     DIR *d = opendir(path);
     if (!d) return false;
     struct dirent *ent;
@@ -796,10 +981,11 @@ bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
           strcmp(ent->d_name, "node_modules") == 0) continue;
       char child[TMT_MAX_PATH];
       snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-      tmt_collect_fst_files(child, files, count, max_files);
+      tmt_collect_fst_files(child, files, count, max_files, overflowed);
     }
     closedir(d);
     return true;
+#endif
   }
   return false;
 }

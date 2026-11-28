@@ -20,20 +20,23 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, macos-15, windows-2025]
 
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
-      - name: Build native binary and core unit tests
+      - name: Build native binary and core unit tests (Unix)
+        if: runner.os != 'Windows'
         run: make build build/test_core
 
-      - name: Run verified core SIMD, 18-rule, and PICT unit tests
+      - name: Run verified core SIMD, 18-rule, and PICT unit tests (Unix)
+        if: runner.os != 'Windows'
         run: build/test_core verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
 
-      - name: Verify CLI commands and install target
+      - name: Verify CLI commands and install target (Unix)
+        if: runner.os != 'Windows'
         run: |
           build/targeted-mutation-fstar --version
           build/targeted-mutation-fstar --help
@@ -43,6 +46,23 @@ jobs:
           make install PREFIX="$RUNNER_TEMP/prefix"
           "$RUNNER_TEMP/prefix/bin/targeted-mutation-fstar" --version
           "$RUNNER_TEMP/prefix/bin/tmfstar" --version
+
+      - name: Build and test native Windows binary (MinGW-w64 GCC)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p build
+          gcc -std=c11 -O2 -Wall -Wno-parentheses -Isrc/generated -Isrc/runtime -c src/generated/Custard.c -o build/Custard.o
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
+            build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c src/c/main.c \
+            -o build/targeted-mutation-fstar.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
+            build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c tests/test_core.c \
+            -o build/test_core.exe
+          ./build/test_core.exe verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+          ./build/targeted-mutation-fstar.exe --version
+          ./build/targeted-mutation-fstar.exe --list-rules
+          ./build/targeted-mutation-fstar.exe list --format json fixtures/ThresholdDemo.fst
 
   verify-lean:
     name: Verify Lean 4 Proofs

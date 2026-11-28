@@ -92,6 +92,22 @@ fn scan_c_comparisons
       cursor := stop;
     } else if (c0 = 47uy && c1 = 42uy && U32.lt next1 size) {
       let stop = L.skip_c_block_comment source size (U32.add at 2ul);
+      let mut scan = at;
+      while (U32.lt !scan stop)
+      invariant exists* (sc:U32.t) (l2:U32.t) (ls2:U32.t).
+        pts_to scan sc ** pts_to line l2 ** pts_to line_start ls2 ** pts_to source #p bytes **
+        pure (U32.v at <= U32.v sc /\ U32.v sc <= U32.v stop /\
+              U32.v ls2 <= U32.v sc /\ U32.v l2 <= U32.v sc + 1)
+      decreases (U32.v stop - U32.v !scan)
+      {
+        let s = !scan;
+        let b = L.peek source size s;
+        if (b = 10uy) {
+          line := U32.add !line 1ul;
+          line_start := U32.add s 1ul;
+        };
+        scan := U32.add s 1ul;
+      };
       cursor := stop;
     } else if (c0 = 34uy) {
       let stop = L.skip_string_literal source size next1;

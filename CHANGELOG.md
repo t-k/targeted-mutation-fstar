@@ -2,6 +2,20 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.2.0] - 2026-11-28
+
+### Added
+
+- **Native Windows (`win32-x64`) support**: Win32 `CreateProcessA` + Job Object timeout termination, `CreateThread` parallel worker pool, `FindFirstFileA` filesystem traversal, and `windows-2025` CI + Release (`win32-x64.zip`) builds.
+- **Unsigned 64-bit & unreached-site probe APIs (`tmt_c_probe.h`)**: Added `tmt_probe_cmp_u64_loc` (preserves exact unsigned comparison semantics), `tmt_probe_register_loc` (enables `UNREACHED` detection), C11 atomic spinlock thread safety, and append-mode multi-TU trace dumping.
+
+### Fixed
+
+- **Soundness & crash handling**: Distinguish signal/crash exits (`WIFSIGNALED` / OOM kill) from normal F\* proof rejections so crashed verifiers are reported as infrastructure errors (exit 1) instead of `proof_killed`.
+- **Unambiguous Layer 2 trace attribution**: Match literal values for `int-literal-threshold/v1` and skip trace enrichment when multiple comparisons on the same line are ambiguous.
+- **Checkpoint round-trip fidelity**: Include `--timeout`, `--mutators`, `--no-fast-stage`, and `--c-file` contents in the checkpoint context hash and persist/restore full witness and trace fields.
+- **Cache, limits, permissions, and determinism**: Resolve relative `--cache-dir` to absolute paths and validate existence; fail explicitly instead of silently truncating `--since` hunks, collected files, or dependency nodes; check all `calloc`/`realloc` allocations; preserve executable file permissions in isolated workspaces; sort collected files lexicographically for deterministic sharding; track embedded newlines in multiline F\* strings and C block comments; enforce upper-bound checks across all typed integer literal suffixes (`uy`/`us`/`ul`/`y`/`s`/`l`); properly JSON-escape `list --format json`; track `tmt_simd_scan.h` and `tmt_c_probe.h` in `Makefile` dependencies.
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

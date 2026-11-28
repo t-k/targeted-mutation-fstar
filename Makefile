@@ -3,6 +3,12 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/genera
 GEN_CFLAGS ?= -std=c11 -O2 -Wall -Wno-parentheses -Isrc/generated -Isrc/runtime
 PREFIX ?= /usr/local
 
+ifeq ($(OS),Windows_NT)
+  EXE := .exe
+else
+  EXE :=
+endif
+
 HOST_SRCS = \
   src/c/util.c \
   src/c/config.c \
@@ -10,9 +16,16 @@ HOST_SRCS = \
   src/c/c_oracle.c \
   src/c/report.c
 
+HEADERS = \
+  src/generated/Custard.h \
+  src/runtime/tmt_krml_runtime.h \
+  src/runtime/tmt_c_probe.h \
+  src/runtime/tmt_simd_scan.h \
+  src/c/tmt_internal.h
+
 GEN_OBJ = build/Custard.o
-BIN = build/targeted-mutation-fstar
-TEST_BIN = build/test_core
+BIN = build/targeted-mutation-fstar$(EXE)
+TEST_BIN = build/test_core$(EXE)
 
 .PHONY: all verify-fstar verify-lean build test install uninstall clean
 
@@ -30,12 +43,12 @@ $(GEN_OBJ): src/generated/Custard.c src/generated/Custard.h src/runtime/tmt_krml
 
 build: $(BIN)
 
-$(BIN): $(GEN_OBJ) $(HOST_SRCS) src/c/main.c src/generated/Custard.h src/c/tmt_internal.h
+$(BIN): $(GEN_OBJ) $(HOST_SRCS) src/c/main.c $(HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GEN_OBJ) $(HOST_SRCS) src/c/main.c -o $(BIN)
-	@ln -sf targeted-mutation-fstar build/tmfstar
+	@if [ -z "$(EXE)" ]; then ln -sf targeted-mutation-fstar build/tmfstar; fi
 
-$(TEST_BIN): $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c src/generated/Custard.h src/c/tmt_internal.h
+$(TEST_BIN): $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c $(HEADERS)
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c -o $(TEST_BIN)
 
