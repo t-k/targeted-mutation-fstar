@@ -49,6 +49,12 @@ static bool normalize_rel_path(const char *root, const char *file, char *out, si
   return true;
 }
 
+static bool should_skip_workspace_dir(const char *name) {
+  return strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
+         strcmp(name, ".claude") == 0 || strcmp(name, "build") == 0 ||
+         strcmp(name, "docs.local") == 0 || strcmp(name, "node_modules") == 0;
+}
+
 static bool create_isolated_workspace(const char *src_root, const char *dst_root,
                                       const char *rel_mut_file,
                                       const char *mut_data, size_t mut_len,
@@ -62,15 +68,15 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
   if (h == INVALID_HANDLE_VALUE) return false;
   do {
     if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-    if (strcmp(fd.cFileName, ".git") == 0 || strcmp(fd.cFileName, "build") == 0 ||
-        strcmp(fd.cFileName, "docs.local") == 0 || strcmp(fd.cFileName, "node_modules") == 0) continue;
+    bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    size_t name_len = strlen(fd.cFileName);
+    bool is_mut_ancestor = rel_mut_file[0] && strncmp(rel_mut_file, fd.cFileName, name_len) == 0 &&
+                           rel_mut_file[name_len] == '/' && is_dir;
+    if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(fd.cFileName)) continue;
     char src_item[TMT_MAX_PATH], dst_item[TMT_MAX_PATH];
     snprintf(src_item, sizeof(src_item), "%s\\%s", src_root, fd.cFileName);
     snprintf(dst_item, sizeof(dst_item), "%s\\%s", dst_root, fd.cFileName);
-    bool is_dir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    size_t name_len = strlen(fd.cFileName);
-    if (rel_mut_file[0] && strncmp(rel_mut_file, fd.cFileName, name_len) == 0 &&
-        rel_mut_file[name_len] == '/' && is_dir) {
+    if (is_mut_ancestor) {
       if (!create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1,
                                      mut_data, mut_len, placed)) { FindClose(h); return false; }
     } else if (rel_mut_file[0] && strcmp(rel_mut_file, fd.cFileName) == 0) {
@@ -92,10 +98,6 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
   struct dirent *ent;
   while ((ent = readdir(d)) != NULL) {
     if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-    if (strcmp(ent->d_name, ".git") == 0 || strcmp(ent->d_name, "build") == 0 ||
-        strcmp(ent->d_name, "docs.local") == 0 || strcmp(ent->d_name, "node_modules") == 0) {
-      continue;
-    }
 
     char src_item[TMT_MAX_PATH], dst_item[TMT_MAX_PATH];
     snprintf(src_item, sizeof(src_item), "%s/%s", src_root, ent->d_name);
@@ -105,8 +107,13 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
     if (lstat(src_item, &st) != 0) continue;
 
     size_t name_len = strlen(ent->d_name);
-    if (rel_mut_file[0] && strncmp(rel_mut_file, ent->d_name, name_len) == 0 &&
-        rel_mut_file[name_len] == '/' && S_ISDIR(st.st_mode)) {
+    bool is_dir = S_ISDIR(st.st_mode);
+    bool is_mut_ancestor = rel_mut_file[0] && strncmp(rel_mut_file, ent->d_name, name_len) == 0 &&
+                           rel_mut_file[name_len] == '/' && is_dir;
+    if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(ent->d_name)) {
+      continue;
+    }
+    if (is_mut_ancestor) {
       if (!create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1,
                                      mut_data, mut_len, placed)) {
         closedir(d);
@@ -118,7 +125,7 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
         return false;
       }
       *placed = true;
-    } else if (S_ISDIR(st.st_mode)) {
+    } else if (is_dir) {
       if (!create_isolated_workspace(src_item, dst_item, "", mut_data, mut_len, placed)) {
         closedir(d);
         return false;
@@ -152,7 +159,7 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
     }
     rc = tmt_run_shell_timeout(cfg->test_cmd, cfg->work_root,
                                "TMT_MUTANT_FILE", base_path,
-                               cfg->timeout_sec * 2, &timed_out);
+                               cfg->timeout_sec * 2, cfg->kill_grace_sec, &timed_out);
   } else {
     char rel[TMT_MAX_PATH];
     if (!normalize_rel_path(cfg->work_root, sample_file, rel, sizeof(rel))) {
@@ -168,7 +175,7 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
       return false;
     }
     rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
-                               cfg->timeout_sec * 2, &timed_out);
+                               cfg->timeout_sec * 2, cfg->kill_grace_sec, &timed_out);
     tmt_rm_rf(iso_dir);
   }
   if (timed_out) {
@@ -213,7 +220,7 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
     if (!ok) return false;
     int rc = tmt_run_shell_timeout(cfg->test_cmd, cfg->work_root,
                                    "TMT_MUTANT_FILE", mut_path,
-                                   cfg->timeout_sec * 2, timed_out);
+                                   cfg->timeout_sec * 2, cfg->kill_grace_sec, timed_out);
     *test_failed = (!*timed_out && rc != 0);
     return true;
   }
@@ -237,7 +244,7 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   }
 
   int rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
-                                 cfg->timeout_sec * 2, timed_out);
+                                 cfg->timeout_sec * 2, cfg->kill_grace_sec, timed_out);
   tmt_rm_rf(iso_dir);
   *test_failed = (!*timed_out && rc != 0);
   return true;
@@ -275,7 +282,7 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
   bool timed_out = false;
   int rc = tmt_run_shell_timeout(cfg->c_test_cmd, cfg->work_root,
                                  "TMT_TRACE_OUT", trace_path,
-                                 cfg->timeout_sec * 2, &timed_out);
+                                 cfg->timeout_sec * 2, cfg->kill_grace_sec, &timed_out);
   if (timed_out || rc != 0) return 0;
 
   FILE *fp = fopen(trace_path, "r");

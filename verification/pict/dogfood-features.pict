@@ -1,0 +1,5 @@
+IgnoreDirective: Unscoped, ScopedMatch, ScopedNoMatch, ScopedMulti
+CommentStyle: LineSame, LinePrev, BlockSame
+BaselineFormat: LegacyIds, RichObjects, RichPreserveReason
+ExcludePattern: None, BasenameGlob, DirDoubleStar, NonMatching
+CheckpointState: Match, MismatchWarn, MismatchReset

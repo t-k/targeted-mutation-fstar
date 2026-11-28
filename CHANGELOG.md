@@ -2,6 +2,21 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.3.0] - 2026-11-28
+
+### Added
+
+- **Graceful timeout termination (`--kill-grace SEC`, config `killGrace`)**: On POSIX, sends `SIGTERM` to the child process group and polls until both the leader and all descendants exit (while draining stderr), escalating to `SIGKILL` only after the grace period (default: `2` seconds).
+- **Rich baseline JSON with `reason` preservation**: `--write-baseline` now emits structured entries (`id`, `file`, `line`, `rule`, `original`, `replacement`, `reason`) and preserves human-written `reason` strings across rewrites (including full UTF-8 / `\uXXXX` surrogate-pair decoding and arbitrary length). `--baseline` remains backward-compatible with legacy string ID arrays.
+- **Rule-scoped `tmt:ignore[rule1,rule2]`**: Supports scoping inline and preceding-line `// tmt:ignore[...]` and `(* tmt:ignore[...] *)` (including multiline nested block comments) to specific rules (full name or versionless prefix), while malformed unclosed brackets never widen to unscoped ignores.
+- **File exclusion globs (`--exclude PATTERN`, config `exclude`)**: Repeatable `*`/`?`/`**` glob patterns exclude matching `.fst` files from mutation while keeping their directories in F\* include paths for dependency resolution.
+- **Checkpoint mismatch handling (`--checkpoint-reset-on-mismatch`, config `checkpointResetOnMismatch`)**: Warns when stale checkpoint entries from a different context fingerprint are skipped, and atomically resets stale entries while preserving matching records verbatim when enabled.
+
+### Fixed
+
+- **Layer 2 isolated workspace copy hygiene**: Skips `.worktree` and `.claude` directories (in addition to `.git`, `build`, `docs.local`, `node_modules`) only for non-ancestor directories so nested target sources and regular files are never dropped.
+- **Checkpoint fidelity & validation**: Bumped checkpoint context tag (`v3:`) so v0.2.0 runs cannot silently reuse stale `IGNORED` entries under rule-scoped ignore; restored `durationMs` on checkpoint load; validated `--kill-grace` input range (`0..3600`); surfaced `--write-baseline` I/O errors as exit code `1`.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added

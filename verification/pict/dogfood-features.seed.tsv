@@ -1,0 +1,5 @@
+IgnoreDirective	CommentStyle	BaselineFormat	ExcludePattern	CheckpointState
+Unscoped	LineSame	RichObjects	None	Match
+ScopedMatch	LineSame	RichPreserveReason	BasenameGlob	MismatchWarn
+ScopedNoMatch	LinePrev	LegacyIds	DirDoubleStar	MismatchReset
+ScopedMulti	BlockSame	RichPreserveReason	NonMatching	Match

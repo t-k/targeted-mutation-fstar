@@ -22,6 +22,7 @@ void tmt_config_init(tmt_config *cfg) {
   cfg->format = TMT_FMT_AUTO;
   cfg->z3rlimit = 20;
   cfg->timeout_sec = 30;
+  cfg->kill_grace_sec = 2;
 #ifdef _WIN32
   SYSTEM_INFO si;
   GetSystemInfo(&si);
@@ -87,6 +88,48 @@ static bool find_json_bool(const char *json, const char *key, bool *out) {
   return false;
 }
 
+static void find_json_string_list(const char *json, const char *key,
+                                  char out[][TMT_MAX_PATH], uint32_t *count, uint32_t max_count) {
+  char pat[128];
+  snprintf(pat, sizeof(pat), "\"%s\"", key);
+  const char *p = strstr(json, pat);
+  if (!p) return;
+  p += strlen(pat);
+  while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')) p++;
+  if (*p == '"') {
+    p++;
+    char tmp[TMT_MAX_PATH];
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < sizeof(tmp)) {
+      if (*p == '\\' && p[1]) p++;
+      tmp[i++] = *p++;
+    }
+    tmp[i] = '\0';
+    if (i > 0 && *count < max_count) {
+      snprintf(out[(*count)++], TMT_MAX_PATH, "%s", tmp);
+    }
+    return;
+  }
+  if (*p != '[') return;
+  p++;
+  while (*p && *p != ']' && *count < max_count) {
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+    if (*p != '"') break;
+    p++;
+    char tmp[TMT_MAX_PATH];
+    size_t i = 0;
+    while (*p && *p != '"' && i + 1 < sizeof(tmp)) {
+      if (*p == '\\' && p[1]) p++;
+      tmp[i++] = *p++;
+    }
+    tmp[i] = '\0';
+    if (*p == '"') p++;
+    if (i > 0) {
+      snprintf(out[(*count)++], TMT_MAX_PATH, "%s", tmp);
+    }
+  }
+}
+
 void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   size_t len = 0;
   char *json = tmt_read_file(path, &len);
@@ -100,15 +143,16 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   if (find_json_string(json, "cFile", tmp, sizeof(tmp))) snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", tmp);
   if (find_json_string(json, "cTestCmd", tmp, sizeof(tmp))) snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "%s", tmp);
   if (find_json_string(json, "baseline", tmp, sizeof(tmp))) snprintf(cfg->baseline_in, sizeof(cfg->baseline_in), "%s", tmp);
-  if (find_json_string(json, "include", tmp, sizeof(tmp)) && cfg->include_count < TMT_MAX_INCLUDES) {
-    snprintf(cfg->includes[cfg->include_count++], TMT_MAX_PATH, "%s", tmp);
-  }
+  find_json_string_list(json, "include", cfg->includes, &cfg->include_count, TMT_MAX_INCLUDES);
+  find_json_string_list(json, "exclude", cfg->exclude_patterns, &cfg->exclude_pattern_count, TMT_MAX_EXCLUDES);
   find_json_uint(json, "z3rlimit", &cfg->z3rlimit);
   find_json_uint(json, "timeout", &cfg->timeout_sec);
+  find_json_uint(json, "killGrace", &cfg->kill_grace_sec);
   find_json_uint(json, "concurrency", &cfg->concurrency);
   find_json_bool(json, "proofOnly", &cfg->proof_only);
   find_json_bool(json, "failOnGaps", &cfg->fail_on_gaps);
   find_json_bool(json, "failOnSpecGaps", &cfg->fail_on_spec_gaps);
+  find_json_bool(json, "checkpointResetOnMismatch", &cfg->checkpoint_reset_on_mismatch);
 
   free(json);
 }
@@ -207,6 +251,28 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = (uint32_t)strtoul(argv[++i], NULL, 10);
       cfg->timeout_explicit = true;
+    } else if (strcmp(a, "--kill-grace") == 0 && i + 1 < argc) {
+      const char *val = argv[++i];
+      if (!isdigit((unsigned char)val[0])) {
+        snprintf(err, err_cap, "invalid --kill-grace '%s' (expected non-negative integer seconds)", val);
+        return false;
+      }
+      char *end = NULL;
+      unsigned long sec = strtoul(val, &end, 10);
+      if (!end || *end != '\0' || sec > 3600UL) {
+        snprintf(err, err_cap, "invalid --kill-grace '%s' (expected 0..3600 seconds)", val);
+        return false;
+      }
+      cfg->kill_grace_sec = (uint32_t)sec;
+    } else if (strcmp(a, "--exclude") == 0 && i + 1 < argc) {
+      if (cfg->exclude_pattern_count < TMT_MAX_EXCLUDES) {
+        snprintf(cfg->exclude_patterns[cfg->exclude_pattern_count++], TMT_MAX_PATH, "%s", argv[++i]);
+      } else {
+        snprintf(err, err_cap, "too many --exclude patterns (max %d)", TMT_MAX_EXCLUDES);
+        return false;
+      }
+    } else if (strcmp(a, "--checkpoint-reset-on-mismatch") == 0) {
+      cfg->checkpoint_reset_on_mismatch = true;
     } else if (strcmp(a, "--mutators") == 0 && i + 1 < argc) {
       const char *m = argv[++i];
       if (strcmp(m, "full") == 0) cfg->full_mutators = true;
@@ -345,7 +411,8 @@ void tmt_print_help(FILE *out) {
     "  --fstar-args ARGS       Extra flags for fstar.exe (e.g. \"--warn_error -288\")\n"
     "  --z3rlimit N            Z3 rlimit per mutant trial (default: 20)\n"
     "  --timeout SEC           Per-trial timeout in seconds (default: auto >= 30s / 2x baseline)\n"
-    "  -j, --concurrency N     Parallel workers (default: 2)\n"
+    "  --kill-grace SEC        Grace period after SIGTERM before SIGKILL on timeout (POSIX; default: 2)\n"
+    "  -j, --concurrency N     Parallel workers (default: auto CPU cores, capped at 8)\n"
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
     "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
@@ -357,6 +424,7 @@ void tmt_print_help(FILE *out) {
     "  --fn NAME               Restrict to enclosing top-level fn/let name (repeatable)\n"
     "  --lines FILE:S[-E]      Restrict to line range (repeatable)\n"
     "  --since REV             Restrict to lines changed since Git revision\n"
+    "  --exclude PATTERN       Exclude files matching glob (*, ?, **) from mutation (repeatable)\n"
     "  --exclude-rule RULE     Exclude mutation rule (repeatable; see --list-rules)\n"
     "  --only-rule RULE        Run only specified mutation rule (repeatable)\n"
     "  --list-rules            Print all supported mutation rule names\n"
@@ -364,8 +432,9 @@ void tmt_print_help(FILE *out) {
     "  --list                  List extracted candidates without running F*\n"
     "  --format FMT            Output format: text | json | jsonl | sarif (auto: text on TTY, json on pipe)\n"
     "  --baseline FILE         Suppress findings recorded in baseline JSON\n"
-    "  --write-baseline FILE   Write current gap finding IDs to baseline JSON\n"
+    "  --write-baseline FILE   Write current gap findings (with preserved reasons) to baseline JSON\n"
     "  --checkpoint FILE       JSONL checkpoint for crash-safe resume\n"
+    "  --checkpoint-reset-on-mismatch  Reset stale checkpoint file when context fingerprint changes\n"
     "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains\n"
     "  --fail-on-spec-gaps     Exit 2 when any SPEC GAP remains\n"
     "  -q, --quiet             Suppress progress output on stderr\n"
@@ -413,6 +482,76 @@ bool tmt_line_selected(const tmt_config *cfg, const char *file, uint32_t line) {
                  (flen > lflen && file[flen - lflen - 1] == '/' &&
                   strcmp(file + flen - lflen, lf->file) == 0);
     if (match && line >= lf->start_line && line <= lf->end_line) return true;
+  }
+  return false;
+}
+
+static bool glob_match_rec(const char *p, const char *s, int *steps) {
+  if ((*steps)++ > 10000) return false;
+  while (*p) {
+    if (p[0] == '*' && p[1] == '*') {
+      while (p[0] == '*') p++;
+      if (*p == '/') {
+        /* double-star slash matches zero or more directories */
+        if (glob_match_rec(p + 1, s, steps)) return true;
+        while (*s) {
+          if (*s == '/' && glob_match_rec(p + 1, s + 1, steps)) return true;
+          s++;
+        }
+        return false;
+      }
+      if (!*p) return true;
+      for (;;) {
+        if (glob_match_rec(p, s, steps)) return true;
+        if (!*s) return false;
+        s++;
+      }
+    }
+    if (*p == '*') {
+      while (*p == '*') p++;
+      for (;;) {
+        if (glob_match_rec(p, s, steps)) return true;
+        if (!*s || *s == '/') return false;
+        s++;
+      }
+    }
+    if (*p == '?') {
+      if (!*s || *s == '/') return false;
+      p++; s++;
+      continue;
+    }
+    if (*p != *s) return false;
+    p++; s++;
+  }
+  return *s == '\0';
+}
+
+bool tmt_glob_match(const char *pattern, const char *str) {
+  if (!pattern || !str) return false;
+  int steps = 0;
+  return glob_match_rec(pattern, str, &steps);
+}
+
+bool tmt_path_excluded(const tmt_config *cfg, const char *raw_path, const char *canonical_path) {
+  if (!cfg || cfg->exclude_pattern_count == 0) return false;
+  char canon_norm[TMT_MAX_PATH];
+  char raw_norm[TMT_MAX_PATH];
+  snprintf(canon_norm, sizeof(canon_norm), "%s",
+           (canonical_path && canonical_path[0]) ? canonical_path : (raw_path ? raw_path : ""));
+  for (char *p = canon_norm; *p; p++) { if (*p == '\\') *p = '/'; }
+  snprintf(raw_norm, sizeof(raw_norm), "%s", raw_path ? raw_path : "");
+  for (char *p = raw_norm; *p; p++) { if (*p == '\\') *p = '/'; }
+
+  const char *base = strrchr(canon_norm, '/');
+  base = base ? base + 1 : canon_norm;
+  for (uint32_t i = 0; i < cfg->exclude_pattern_count; i++) {
+    if (!cfg->exclude_patterns[i][0]) continue;
+    char pat[TMT_MAX_PATH];
+    snprintf(pat, sizeof(pat), "%s", cfg->exclude_patterns[i]);
+    for (char *p = pat; *p; p++) { if (*p == '\\') *p = '/'; }
+    if (tmt_glob_match(pat, canon_norm)) return true;
+    if (raw_norm[0] && tmt_glob_match(pat, raw_norm)) return true;
+    if (strchr(pat, '/') == NULL && tmt_glob_match(pat, base)) return true;
   }
   return false;
 }

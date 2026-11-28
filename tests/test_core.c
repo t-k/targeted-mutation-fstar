@@ -8,6 +8,14 @@
 #include "tmt_internal.h"
 #include "tmt_simd_scan.h"
 #include "tmt_c_probe.h"
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static unsigned long test_pid(void) { return (unsigned long)GetCurrentProcessId(); }
+#else
+#include <unistd.h>
+static unsigned long test_pid(void) { return (unsigned long)getpid(); }
+#endif
 
 static void test_astra_review_regressions(void) {
   /* 1. Unsigned 64-bit probe preserves exact comparison semantics (UINT64_MAX > 0 must be true!) */
@@ -365,6 +373,259 @@ static void test_pulsec_dogfood_regressions(void) {
   puts("PASS: pulsec dogfood regressions & all 18 targeted+full mutation rules");
 }
 
+static void test_v030_dogfood_features(const char *tsv_path) {
+  /* 1. Direct unit tests for glob matching & --exclude */
+  assert(tmt_glob_match("*.fst", "Foo.fst"));
+  assert(!tmt_glob_match("*.fst", "dir/Foo.fst"));
+  assert(tmt_glob_match("**/*.fst", "Foo.fst"));
+  assert(tmt_glob_match("**/*.fst", "a/b/Foo.fst"));
+  assert(tmt_glob_match("fixtures/*", "fixtures/Demo.fst"));
+  assert(!tmt_glob_match("fixtures/*", "src/Demo.fst"));
+  assert(tmt_glob_match("Demo?.fst", "Demo1.fst"));
+  assert(!tmt_glob_match("Demo?.fst", "Demo12.fst"));
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  tmt_config_init(cfg);
+  snprintf(cfg->exclude_patterns[cfg->exclude_pattern_count++], TMT_MAX_PATH, "*_Sample.fst");
+  snprintf(cfg->exclude_patterns[cfg->exclude_pattern_count++], TMT_MAX_PATH, "fixtures/**");
+  assert(tmt_path_excluded(cfg, "src/Foo_Sample.fst", "src/Foo_Sample.fst"));
+  assert(tmt_path_excluded(cfg, "fixtures/a/B.fst", "fixtures/a/B.fst"));
+  assert(!tmt_path_excluded(cfg, "src/Real.fst", "src/Real.fst"));
+  free(cfg);
+
+  /* 2. Rule-scoped tmt:ignore[rule] tests (same-line, prev-line, block comment, multiline block, malformed, unscoped) */
+  const char *ign_src =
+    "module IgnTest\n"
+    "let f (x:int) : bool =\n"
+    "  x < 10 && true // tmt:ignore[infix-cmp-boundary] boundary only\n"
+    "let g (x:int) : bool =\n"
+    "  // tmt:ignore[boolean-op-swap/v1, boolean-literal-flip] multi\n"
+    "  x < 10 && true\n"
+    "let h (x:int) : bool =\n"
+    "  x < 10 && true (* tmt:ignore[infix-cmp-boundary] block *)\n"
+    "let u (x:int) : bool =\n"
+    "  x < 10 && true // tmt:ignore all\n"
+    "let ml (x:int) : bool =\n"
+    "  x < 10 && true (*\n"
+    "    tmt:ignore[infix-cmp-boundary] multiline\n"
+    "  *)\n"
+    "let bad (x:int) : bool =\n"
+    "  x < 10 && true // tmt:ignore[infix-cmp-boundary\n";
+  tmt_file_index fidx;
+  assert(tmt_file_index_build(&fidx, ign_src, strlen(ign_src)));
+  /* Line 3: infix-cmp-boundary (rule 2) ignored, boolean-op-swap (rule 4) NOT ignored */
+  assert(tmt_ignore_matches_rule(&fidx, 3, 2));
+  assert(!tmt_ignore_matches_rule(&fidx, 3, 4));
+  /* Line 6 (prev-line comment on line 5): rules 4 and 5 ignored, rule 2 NOT ignored */
+  assert(!tmt_ignore_matches_rule(&fidx, 6, 2));
+  assert(tmt_ignore_matches_rule(&fidx, 6, 4));
+  assert(tmt_ignore_matches_rule(&fidx, 6, 5));
+  /* Line 8 (block comment): rule 2 ignored, rule 4 NOT ignored */
+  assert(tmt_ignore_matches_rule(&fidx, 8, 2));
+  assert(!tmt_ignore_matches_rule(&fidx, 8, 4));
+  /* Line 10 (unscoped): all rules ignored */
+  assert(tmt_ignore_matches_rule(&fidx, 10, 2));
+  assert(tmt_ignore_matches_rule(&fidx, 10, 4));
+  /* Line 12 (multiline block comment): rule 2 ignored, rule 4 NOT ignored */
+  assert(tmt_ignore_matches_rule(&fidx, 12, 2));
+  assert(!tmt_ignore_matches_rule(&fidx, 12, 4));
+  /* Line 16 (malformed unclosed bracket): must NOT widen to unscoped ignore */
+  assert(!tmt_ignore_matches_rule(&fidx, 16, 2));
+  assert(!tmt_ignore_matches_rule(&fidx, 16, 4));
+  tmt_file_index_free(&fidx);
+
+  /* 2b. --kill-grace CLI validation */
+  {
+    tmt_config *vcfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+    assert(vcfg != NULL);
+    tmt_config_init(vcfg);
+    char verr[128] = "";
+    char *bad1[] = {"tmfstar", "--kill-grace", "-1", NULL};
+    assert(!tmt_config_parse_args(vcfg, 3, bad1, verr, sizeof(verr)));
+    char *bad2[] = {"tmfstar", "--kill-grace", "abc", NULL};
+    assert(!tmt_config_parse_args(vcfg, 3, bad2, verr, sizeof(verr)));
+    char *good[] = {"tmfstar", "--kill-grace", "5", NULL};
+    assert(tmt_config_parse_args(vcfg, 3, good, verr, sizeof(verr)));
+    assert(vcfg->kill_grace_sec == 5);
+    free(vcfg);
+  }
+
+  /* 2c. Rich baseline Unicode escape + >255-byte reason preservation */
+  {
+    const char *td = getenv("TEMP");
+    if (!td || !td[0]) td = getenv("TMP");
+    if (!td || !td[0]) td = "/tmp";
+    char upath[256];
+    snprintf(upath, sizeof(upath), "%s/tmt-pulse-unicode-%lu.json", td, test_pid());
+    char long_pad[320];
+    memset(long_pad, 'x', 300);
+    long_pad[300] = '\0';
+    char json_in[768];
+    snprintf(json_in, sizeof(json_in),
+             "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-aabbccddeeff0011\","
+             "\"reason\":\"\\u65e5\\u672c\\u8a9e-%s\"}]}\n", long_pad);
+    assert(tmt_write_file(upath, json_in, strlen(json_in)));
+    tmt_trial_result uitem;
+    memset(&uitem, 0, sizeof(uitem));
+    snprintf(uitem.mutant.finding_id, sizeof(uitem.mutant.finding_id), "tmt-aabbccddeeff0011");
+    snprintf(uitem.mutant.canonical_file, sizeof(uitem.mutant.canonical_file), "src/U.fst");
+    uitem.mutant.cand.edit.line = 1;
+    uitem.mutant.cand.rule_id = 2;
+    snprintf(uitem.mutant.original_text, sizeof(uitem.mutant.original_text), "<");
+    snprintf(uitem.mutant.replacement_text, sizeof(uitem.mutant.replacement_text), "<=");
+    uitem.verdict = 2;
+    tmt_result_list url = { &uitem, 1, 1 };
+    assert(tmt_baseline_save(upath, &url, NULL, 0));
+    tmt_baseline_entry uloaded[2];
+    size_t ucnt = 0;
+    assert(tmt_baseline_load(upath, uloaded, &ucnt, 2));
+    assert(ucnt == 1 && uloaded[0].reason != NULL);
+    /* "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e-" (10 bytes) + 300 'x' = 310 bytes */
+    assert(strlen(uloaded[0].reason) == 310);
+    assert(memcmp(uloaded[0].reason, "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e-", 10) == 0);
+    tmt_baseline_free(uloaded, ucnt);
+    remove(upath);
+  }
+
+  /* 3. Graceful SIGTERM before SIGKILL on timeout (POSIX) */
+#ifndef _WIN32
+  {
+    char marker[256];
+    snprintf(marker, sizeof(marker), "/tmp/tmt-pulse-grace-test-%lu.marker", test_pid());
+    remove(marker);
+    bool to = false;
+    char cmd[384];
+    snprintf(cmd, sizeof(cmd),
+             "trap 'echo cleaned > %s; exit 0' TERM; while true; do sleep 1; done",
+             marker);
+    int rc = tmt_run_shell_timeout(cmd, NULL, NULL, NULL, 1, 2, &to);
+    assert(to && rc == 124);
+    assert(tmt_file_exists(marker));
+    remove(marker);
+  }
+#endif
+
+  /* 4. PICT dogfood-features matrix (baseline formats, reason preservation, checkpoint mismatch) */
+  if (tsv_path && tmt_file_exists(tsv_path)) {
+    FILE *fp = fopen(tsv_path, "r");
+    assert(fp != NULL);
+    char line[256];
+    assert(fgets(line, sizeof(line), fp) != NULL);
+    int rows = 0;
+    while (fgets(line, sizeof(line), fp)) {
+      char ig[32], cs[32], bf[32], ep[32], cp[32];
+      if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s", ig, cs, bf, ep, cp) != 5) continue;
+
+      /* Verify ignore directive + comment style */
+      char src[512];
+      const char *dir = "tmt:ignore";
+      if (strcmp(ig, "ScopedMatch") == 0) dir = "tmt:ignore[infix-cmp-boundary]";
+      else if (strcmp(ig, "ScopedNoMatch") == 0) dir = "tmt:ignore[boolean-op-swap]";
+      else if (strcmp(ig, "ScopedMulti") == 0) dir = "tmt:ignore[boolean-op-swap, infix-cmp-boundary/v1]";
+      if (strcmp(cs, "LineSame") == 0) {
+        snprintf(src, sizeof(src), "module M\nlet f (x:int) : bool = x < 10 // %s\n", dir);
+      } else if (strcmp(cs, "LinePrev") == 0) {
+        snprintf(src, sizeof(src), "module M\n// %s\nlet f (x:int) : bool = x < 10\n", dir);
+      } else {
+        snprintf(src, sizeof(src), "module M\nlet f (x:int) : bool = x < 10 (* %s *)\n", dir);
+      }
+      tmt_file_index idx;
+      assert(tmt_file_index_build(&idx, src, strlen(src)));
+      uint32_t target_line = (strcmp(cs, "LinePrev") == 0) ? 3 : 2;
+      bool matched = tmt_ignore_matches_rule(&idx, target_line, 2);
+      if (strcmp(ig, "ScopedNoMatch") == 0) assert(!matched);
+      else assert(matched);
+      tmt_file_index_free(&idx);
+
+      /* Verify baseline load/save + reason preservation */
+      const char *tmp_dir = getenv("TEMP");
+      if (!tmp_dir || !tmp_dir[0]) tmp_dir = getenv("TMP");
+      if (!tmp_dir || !tmp_dir[0]) tmp_dir = "/tmp";
+      char bpath[256];
+      snprintf(bpath, sizeof(bpath), "%s/tmt-pulse-pict-base-%lu-%d.json", tmp_dir, test_pid(), rows);
+      tmt_trial_result item;
+      memset(&item, 0, sizeof(item));
+      snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-1122334455667788");
+      snprintf(item.mutant.canonical_file, sizeof(item.mutant.canonical_file), "src/A.fst");
+      item.mutant.cand.edit.line = 10;
+      item.mutant.cand.rule_id = 2;
+      snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), "<");
+      snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), "<=");
+      item.verdict = 2;
+      tmt_result_list rl = { &item, 1, 1 };
+
+      if (strcmp(bf, "LegacyIds") == 0) {
+        const char *leg = "{\"schemaVersion\": 1, \"findings\": [\"tmt-1122334455667788\"]}\n";
+        assert(tmt_write_file(bpath, leg, strlen(leg)));
+      } else if (strcmp(bf, "RichObjects") == 0) {
+        remove(bpath);
+        assert(tmt_baseline_save(bpath, &rl, NULL, 0));
+      } else {
+        const char *rich =
+          "{\"schemaVersion\": 1, \"findings\": ["
+          "{\"id\": \"tmt-1122334455667788\", \"file\": \"src/A.fst\", \"line\": 10, "
+          "\"rule\": \"infix-cmp-boundary/v1\", \"original\": \"<\", \"replacement\": \"<=\", "
+          "\"reason\": \"equivalent bound\"}"
+          "]}\n";
+        assert(tmt_write_file(bpath, rich, strlen(rich)));
+        assert(tmt_baseline_save(bpath, &rl, NULL, 0));
+      }
+      tmt_baseline_entry loaded[4];
+      size_t lcnt = 0;
+      assert(tmt_baseline_load(bpath, loaded, &lcnt, 4));
+      assert(lcnt == 1 && strcmp(loaded[0].id, "tmt-1122334455667788") == 0);
+      if (strcmp(bf, "RichPreserveReason") == 0) {
+        assert(loaded[0].reason && strcmp(loaded[0].reason, "equivalent bound") == 0);
+      }
+      tmt_baseline_free(loaded, lcnt);
+      remove(bpath);
+
+      /* Verify exclude pattern */
+      tmt_config *ecfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+      assert(ecfg != NULL);
+      tmt_config_init(ecfg);
+      if (strcmp(ep, "BasenameGlob") == 0) {
+        snprintf(ecfg->exclude_patterns[ecfg->exclude_pattern_count++], TMT_MAX_PATH, "*Demo.fst");
+        assert(tmt_path_excluded(ecfg, "fixtures/ThresholdDemo.fst", "fixtures/ThresholdDemo.fst"));
+      } else if (strcmp(ep, "DirDoubleStar") == 0) {
+        snprintf(ecfg->exclude_patterns[ecfg->exclude_pattern_count++], TMT_MAX_PATH, "fixtures/**");
+        assert(tmt_path_excluded(ecfg, "fixtures/ThresholdDemo.fst", "fixtures/ThresholdDemo.fst"));
+      } else if (strcmp(ep, "NonMatching") == 0) {
+        snprintf(ecfg->exclude_patterns[ecfg->exclude_pattern_count++], TMT_MAX_PATH, "other/**");
+        assert(!tmt_path_excluded(ecfg, "fixtures/ThresholdDemo.fst", "fixtures/ThresholdDemo.fst"));
+      } else {
+        assert(!tmt_path_excluded(ecfg, "fixtures/ThresholdDemo.fst", "fixtures/ThresholdDemo.fst"));
+      }
+      free(ecfg);
+
+      /* Verify checkpoint mismatch counting */
+      char cpath[256];
+      snprintf(cpath, sizeof(cpath), "%s/tmt-pulse-pict-cp-%lu-%d.jsonl", tmp_dir, test_pid(), rows);
+      const char *ctx_val = (strcmp(cp, "Match") == 0) ? "aaaa111122223333" : "deadbeefcafebabe";
+      remove(cpath);
+      assert(tmt_checkpoint_append(cpath, ctx_val, &item));
+      tmt_result_list cp_done = {0};
+      size_t mm = 0;
+      assert(tmt_checkpoint_load(cpath, "aaaa111122223333", &cp_done, &mm));
+      if (strcmp(cp, "Match") == 0) {
+        assert(cp_done.count == 1 && mm == 0);
+      } else {
+        assert(cp_done.count == 0 && mm == 1);
+      }
+      free(cp_done.items);
+      remove(cpath);
+
+      rows++;
+    }
+    fclose(fp);
+    assert(rows >= 12);
+    printf("PASS: PICT dogfood-features (%d rows verified + SIGTERM kill-grace)\n", rows);
+  } else {
+    puts("PASS: v0.3.0 dogfood features (glob, scoped ignore, SIGTERM kill-grace)");
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -378,6 +639,7 @@ int main(int argc, char **argv) {
   test_pulsec_dogfood_regressions();
   test_pict_lexer(argv[1]);
   test_pict_interval_verdict(argv[2]);
+  test_v030_dogfood_features(argc >= 4 ? argv[3] : "verification/pict/dogfood-features.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

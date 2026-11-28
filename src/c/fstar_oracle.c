@@ -315,7 +315,8 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     double t0 = tmt_now_ms();
     bool timed_out = false;
     char fstar_err[512];
-    int rc = tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec * 6, &timed_out, fstar_err, sizeof(fstar_err));
+    int rc = tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec * 6, cfg->kill_grace_sec,
+                                 &timed_out, fstar_err, sizeof(fstar_err));
     double elapsed_sec = (tmt_now_ms() - t0) / 1000.0;
     if (max_file_sec && elapsed_sec > *max_file_sec) *max_file_sec = elapsed_sec;
 
@@ -407,7 +408,8 @@ static int invoke_fstar_trial(const tmt_config *cfg,
   argv[argc++] = (char *)mut_path;
   argv[argc] = NULL;
 
-  return tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec, timed_out, err_buf, err_cap);
+  return tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec, cfg->kill_grace_sec,
+                             timed_out, err_buf, err_cap);
 }
 
 bool tmt_fstar_check_mutant(const tmt_config *cfg,

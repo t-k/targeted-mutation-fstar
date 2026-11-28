@@ -28,7 +28,13 @@ In proof-carrying code, *"F\* verified it"* only proves that the implementation 
 | `SURVIVED` | Both F\* and Layer 2 tests accepted the mutant (non-traced site) |
 | `UNREACHED` | No test executed the site during baseline tracing |
 | `TIMEOUT` | F\* SMT or Layer 2 test exceeded `--timeout` |
-| `IGNORED` | Suppressed via `// tmt:ignore <reason>` or `(* tmt:ignore <reason> *)` |
+| `IGNORED` | Suppressed via `// tmt:ignore <reason>`, `// tmt:ignore[rule1,rule2] <reason>`, or `(* tmt:ignore[...] <reason> *)` |
+
+### Exit Codes
+
+- `0`: Completed with no failing gate (by default, surviving gaps are reported without failing the process — pass `--fail-on-gaps` or `--fail-on-spec-gaps` in CI to enforce a non-zero gate).
+- `1`: Configuration, file I/O, or infrastructure error (missing `fstar.exe`, baseline failure, verifier crash/OOM).
+- `2`: One or more unsuppressed gaps remain when `--fail-on-gaps` or `--fail-on-spec-gaps` is enabled.
 
 ## Install
 
@@ -85,13 +91,17 @@ targeted-mutation-fstar analyze -I proof/fstar \
   --test-cmd 'sh scripts/verify-fstar.sh' \
   --format sarif --fail-on-gaps proof/fstar/TmtPulseScan.fst
 
-# Diff-scoped PR analysis with baseline and crash-safe checkpoint resume
+# Diff-scoped PR analysis with baseline (preserving human-written reasons), file excludes, and checkpoint resume
 targeted-mutation-fstar analyze --since origin/main \
-  --baseline tmt-baseline.json --checkpoint .tmt-checkpoint.jsonl \
-  --shard 0/4 src/fstar
+  --exclude 'fixtures/**' --exclude '*_Sample.fst' \
+  --baseline tmt-baseline.json --write-baseline tmt-baseline.json \
+  --checkpoint .tmt-checkpoint.jsonl --checkpoint-reset-on-mismatch \
+  --kill-grace 2 --shard 0/4 src/fstar
 ```
 
-Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `fstarArgs`, `z3rlimit`, `timeout`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `failOnGaps`, `failOnSpecGaps`).
+Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `killGrace`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `failOnGaps`, `failOnSpecGaps`, `checkpointResetOnMismatch`).
+
+> **Note on Layer 2 `--test-cmd` / `--c-test-cmd`:** Standard `--test-cmd` runs in an isolated workspace copy, whereas `--c-test-cmd` and commands referencing `$TMT_MUTANT_FILE` run in your working directory (`work_root`). Because mutations can alter control flow or external endpoints, run Layer 2 tests only against isolated/local test environments.
 
 ## Development & Verification
 

@@ -99,4 +99,64 @@ for idx, (fmt, shard, base, cp, gate) in enumerate(lines):
 print(f"PASS: PICT orchestrator-cli ({len(lines)} rows verified)")
 ' "$BIN" "$PICT_TSV" "$SCRATCH"
 
+echo "=== CLI Test 4: v0.3.0 dogfood features (--exclude, scoped tmt:ignore, rich baseline, checkpoint reset) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path, scratch = sys.argv[1], sys.argv[2]
+
+# 1. --exclude filters out matching files in list mode
+res = subprocess.run([bin_path, "list", "--format", "json", "--exclude", "*Demo.fst", "fixtures"],
+                     capture_output=True, text=True)
+assert res.returncode == 1 and "after --exclude" in res.stderr, f"unexpected: rc={res.returncode} err={res.stderr}"
+
+# 2. Rule-scoped tmt:ignore[rule] ignores only matching rule on that line
+scoped_fst = os.path.join(scratch, "ScopedIgnore.fst")
+with open(scoped_fst, "w") as f:
+    f.write("module ScopedIgnore\nlet f (x:int) : bool = x < 10 && true // tmt:ignore[infix-cmp-boundary] ok\n")
+res = subprocess.run([bin_path, "list", "--format", "json", scoped_fst], capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+cands = json.loads(res.stdout)["candidates"]
+by_rule = {c["rule"]: c["ignored"] for c in cands}
+assert by_rule.get("infix-cmp-boundary/v1") is True, by_rule
+assert by_rule.get("boolean-op-swap/v1") is False, by_rule
+
+# 3. Rich baseline preserves human-written reason across --write-baseline
+base_path = os.path.join(scratch, "base.json")
+bdata = json.load(open(base_path))
+assert len(bdata["findings"]) >= 1
+assert isinstance(bdata["findings"][0], dict)
+assert "reason" in bdata["findings"][0] and "file" in bdata["findings"][0]
+bdata["findings"][0]["reason"] = "documented equivalent contract"
+with open(base_path, "w") as f:
+    json.dump(bdata, f)
+
+res = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json",
+    "--checkpoint", os.path.join(scratch, "cp.jsonl"),
+    "--baseline", base_path, "--write-baseline", base_path,
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+bdata2 = json.load(open(base_path))
+assert bdata2["findings"][0]["reason"] == "documented equivalent contract", bdata2["findings"][0]
+
+# 4. --checkpoint-reset-on-mismatch warns and clears stale context lines
+stale_cp = os.path.join(scratch, "stale.jsonl")
+with open(stale_cp, "w") as f:
+    f.write("{\"ctx\":\"0000000000000000\",\"id\":\"tmt-0000000000000001\",\"verdictCode\":1}\n")
+with open(os.path.join(scratch, "cp.jsonl")) as src, open(stale_cp, "a") as dst:
+    dst.write(src.read())
+res = subprocess.run([
+    bin_path, "analyze", "--format", "json",
+    "--checkpoint", stale_cp, "--checkpoint-reset-on-mismatch",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+assert "stale entries" in res.stderr, res.stderr
+assert "0000000000000000" not in open(stale_cp).read()
+
+print("PASS: v0.3.0 dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

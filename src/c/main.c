@@ -32,9 +32,9 @@ static const tmt_trial_result *find_checkpoint_result(const tmt_result_list *cp,
   return NULL;
 }
 
-static bool is_in_baseline(char ids[][128], size_t count, const char *id) {
+static bool is_in_baseline(const tmt_baseline_entry *entries, size_t count, const char *id) {
   for (size_t i = 0; i < count; i++) {
-    if (strcmp(ids[i], id) == 0) return true;
+    if (strcmp(entries[i].id, id) == 0) return true;
   }
   return false;
 }
@@ -104,7 +104,7 @@ typedef struct {
   size_t trace_count;
   const tmt_result_list *checkpoint_done;
   const char *ctx_hex;
-  char (*baseline_ids)[128];
+  const tmt_baseline_entry *baseline_entries;
   size_t baseline_count;
   tmt_result_list *results;
   size_t mutant_count;
@@ -153,7 +153,7 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
     } else if (!prev && p->config->checkpoint_path[0]) {
       tmt_checkpoint_append(p->config->checkpoint_path, p->ctx_hex, &p->results->items[idx]);
     }
-    if (is_in_baseline(p->baseline_ids, p->baseline_count, p->mutants[idx].finding_id)) {
+    if (is_in_baseline(p->baseline_entries, p->baseline_count, p->mutants[idx].finding_id)) {
       p->results->items[idx].suppressed_by_baseline = true;
     }
     p->completed++;
@@ -262,6 +262,43 @@ int main(int argc, char **argv) {
   /* Sort collected files lexicographically for deterministic shard partitioning */
   qsort(files, file_count, TMT_MAX_PATH, cmp_file_path);
 
+  /* Apply --exclude glob patterns (preserve excluded file dirs in F* include paths for dependencies) */
+  if (cfg.exclude_pattern_count > 0) {
+    uint32_t kept_files = 0;
+    for (uint32_t fi = 0; fi < file_count; fi++) {
+      char canonical[TMT_MAX_PATH];
+      tmt_normalize_display_path(cfg.work_root, files[fi], canonical, sizeof(canonical));
+      if (!tmt_path_excluded(&cfg, files[fi], canonical)) {
+        if (kept_files != fi) {
+          memcpy(files[kept_files], files[fi], TMT_MAX_PATH);
+        }
+        kept_files++;
+      } else if (cfg.include_count < TMT_MAX_INCLUDES) {
+        const char *slash = strrchr(files[fi], '/');
+        char dir[TMT_MAX_PATH];
+        if (slash && slash > files[fi]) {
+          size_t dl = (size_t)(slash - files[fi]);
+          if (dl >= sizeof(dir)) dl = sizeof(dir) - 1;
+          memcpy(dir, files[fi], dl);
+          dir[dl] = '\0';
+        } else {
+          snprintf(dir, sizeof(dir), ".");
+        }
+        bool have = false;
+        for (uint32_t k = 0; k < cfg.include_count; k++) {
+          if (strcmp(cfg.includes[k], dir) == 0) { have = true; break; }
+        }
+        if (!have) snprintf(cfg.includes[cfg.include_count++], TMT_MAX_PATH, "%s", dir);
+      }
+    }
+    file_count = kept_files;
+    if (file_count == 0) {
+      fprintf(stderr, "error: no .fst files remain after --exclude filtering\n");
+      free(files);
+      return 1;
+    }
+  }
+
   loaded_file *loaded = (loaded_file *)calloc(file_count, sizeof(loaded_file));
   uint32_t cand_cap = 4096;
   TmtPulseTypes_candidate *cand_buf = (TmtPulseTypes_candidate *)calloc(cand_cap, sizeof(*cand_buf));
@@ -358,6 +395,9 @@ int main(int argc, char **argv) {
       tmt_file_index_source_line(&fidx, c->edit.line, m->source_line, sizeof(m->source_line));
       m->index_in_file = ci;
       m->cand = *c;
+      if (m->cand.ignored) {
+        m->cand.ignored = tmt_ignore_matches_rule(&fidx, c->edit.line, c->rule_id);
+      }
       snprintf(m->original_text, sizeof(m->original_text), "%s", orig);
       snprintf(m->replacement_text, sizeof(m->replacement_text), "%s", repl);
       tmt_make_finding_id(canonical, c, orig, repl, m->finding_id, sizeof(m->finding_id));
@@ -437,7 +477,7 @@ int main(int argc, char **argv) {
   ch = tmt_fnv1a64_update(ch, cfg.c_file, strlen(cfg.c_file));
   ch = tmt_fnv1a64_update(ch, cfg.c_test_cmd, strlen(cfg.c_test_cmd));
   char cfg_bits[96];
-  int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "%u:%u:%d:%d:%d:%d",
+  int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "v3:%u:%u:%d:%d:%d:%d",
                      cfg.z3rlimit, cfg.timeout_sec,
                      cfg.proof_only ? 1 : 0, cfg.fast_fn ? 1 : 0,
                      cfg.no_fast_stage ? 1 : 0, cfg.full_mutators ? 1 : 0);
@@ -446,8 +486,25 @@ int main(int argc, char **argv) {
   snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
 
   tmt_result_list checkpoint_done = {0};
+  size_t checkpoint_mismatched = 0;
   if (cfg.checkpoint_path[0] && tmt_file_exists(cfg.checkpoint_path)) {
-    tmt_checkpoint_load(cfg.checkpoint_path, ctx_hex, &checkpoint_done);
+    tmt_checkpoint_load(cfg.checkpoint_path, ctx_hex, &checkpoint_done, &checkpoint_mismatched);
+    if (checkpoint_mismatched > 0) {
+      if (cfg.checkpoint_reset_on_mismatch) {
+        if (!cfg.quiet) {
+          fprintf(stderr, "warning: checkpoint '%s' had %zu stale entries from a different context; resetting\n",
+                  cfg.checkpoint_path, checkpoint_mismatched);
+        }
+        if (!tmt_checkpoint_reset_stale(cfg.checkpoint_path, ctx_hex)) {
+          fprintf(stderr, "error: failed to reset checkpoint '%s'\n", cfg.checkpoint_path);
+          return 1;
+        }
+      } else if (!cfg.quiet) {
+        fprintf(stderr, "warning: skipped %zu checkpoint entries from a different context "
+                        "(use --checkpoint-reset-on-mismatch to reset)\n",
+                checkpoint_mismatched);
+      }
+    }
   }
 
   size_t remaining_trials = 0;
@@ -530,10 +587,10 @@ int main(int argc, char **argv) {
     trace_count = tmt_c_run_trace_baseline(&cfg, scratch_dir, trace_entries, 4096);
   }
 
-  char (*baseline_ids)[128] = (char (*)[128])calloc(4096, 128);
+  tmt_baseline_entry *baseline_entries = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
   size_t baseline_count = 0;
-  if (baseline_ids && cfg.baseline_in[0]) {
-    tmt_baseline_load(cfg.baseline_in, baseline_ids, &baseline_count, 4096);
+  if (baseline_entries && cfg.baseline_in[0]) {
+    tmt_baseline_load(cfg.baseline_in, baseline_entries, &baseline_count, 4096);
   }
 
   tmt_result_list results = {0};
@@ -574,7 +631,7 @@ int main(int argc, char **argv) {
         }
       }
       evaluated_count++;
-      if (baseline_ids && is_in_baseline(baseline_ids, baseline_count, mutants[i].finding_id)) {
+      if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[i].finding_id)) {
         results.items[i].suppressed_by_baseline = true;
       }
       if (!cfg.quiet) {
@@ -596,7 +653,7 @@ int main(int argc, char **argv) {
     pool.trace_count = trace_count;
     pool.checkpoint_done = &checkpoint_done;
     pool.ctx_hex = ctx_hex;
-    pool.baseline_ids = baseline_ids;
+    pool.baseline_entries = baseline_entries;
     pool.baseline_count = baseline_count;
     pool.results = &results;
     pool.mutant_count = mutant_count;
@@ -650,7 +707,7 @@ int main(int argc, char **argv) {
             next_idx++;
             results.items[idx] = *prev;
             results.items[idx].mutant = mutants[idx];
-            if (baseline_ids && is_in_baseline(baseline_ids, baseline_count, mutants[idx].finding_id)) {
+            if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[idx].finding_id)) {
               results.items[idx].suppressed_by_baseline = true;
             }
             completed++;
@@ -719,7 +776,7 @@ int main(int argc, char **argv) {
             if (!results.items[idx].infra_error && cfg.checkpoint_path[0]) {
               tmt_checkpoint_append(cfg.checkpoint_path, ctx_hex, &results.items[idx]);
             }
-            if (baseline_ids && is_in_baseline(baseline_ids, baseline_count, mutants[idx].finding_id)) {
+            if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[idx].finding_id)) {
               results.items[idx].suppressed_by_baseline = true;
             }
             completed++;
@@ -739,7 +796,10 @@ int main(int argc, char **argv) {
   }
 
   if (cfg.baseline_out[0]) {
-    tmt_baseline_save(cfg.baseline_out, &results);
+    if (!tmt_baseline_save(cfg.baseline_out, &results, baseline_entries, baseline_count)) {
+      fprintf(stderr, "error: failed to write baseline file '%s'\n", cfg.baseline_out);
+      any_infra_error = true;
+    }
   }
 
   tmt_report_emit(&cfg, &results, stdout);
@@ -765,7 +825,8 @@ int main(int argc, char **argv) {
   free(mutants);
   free(mutant_file_idx);
   free(trace_entries);
-  free(baseline_ids);
+  tmt_baseline_free(baseline_entries, baseline_count);
+  free(baseline_entries);
   free(results.items);
   free(checkpoint_done.items);
   return exit_code;
