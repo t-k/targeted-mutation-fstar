@@ -77,6 +77,7 @@ static void add_unique_include(char dirs[][TMT_MAX_PATH], uint32_t *count, uint3
   (*count)++;
 }
 
+#ifndef _WIN32
 static bool is_under_any_dir(const char *path, char dirs[][TMT_MAX_PATH], uint32_t dir_count) {
   char rp[PATH_MAX];
   const char *norm = resolve_abs_path(path, rp, sizeof(rp));
@@ -91,6 +92,7 @@ static bool ends_with_str(const char *s, const char *suf) {
   size_t sl = strlen(s), sufl = strlen(suf);
   return sl >= sufl && strcmp(s + sl - sufl, suf) == 0;
 }
+#endif
 
 /* Discover local project .fst dependencies in topological order using `fstar.exe --dep full`. */
 static uint32_t collect_topo_deps(const tmt_config *cfg,
