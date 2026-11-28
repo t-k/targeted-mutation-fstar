@@ -191,7 +191,12 @@ static bool make_scratch_dir(char *out, size_t cap) {
 }
 
 int main(int argc, char **argv) {
-  tmt_config cfg;
+  tmt_config *cfg_ptr = (tmt_config *)calloc(1, sizeof(tmt_config));
+  if (!cfg_ptr) {
+    fprintf(stderr, "error: out of memory allocating config\n");
+    return 1;
+  }
+#define cfg (*cfg_ptr)
   tmt_config_init(&cfg);
   if (tmt_file_exists("targeted-mutation-fstar.json")) {
     tmt_config_load_project_file(&cfg, "targeted-mutation-fstar.json");

@@ -53,10 +53,10 @@ jobs:
         run: |
           mkdir -p build
           gcc -std=c11 -O2 -Wall -Wno-parentheses -Isrc/generated -Isrc/runtime -c src/generated/Custard.c -o build/Custard.o
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
+          gcc -static -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
             build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c src/c/main.c \
             -o build/targeted-mutation-fstar.exe
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
+          gcc -static -std=c11 -O2 -Wall -Wextra -Werror -Wno-format-truncation -Isrc/generated -Isrc/runtime -Isrc/c \
             build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c tests/test_core.c \
             -o build/test_core.exe
           ./build/test_core.exe verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
