@@ -732,6 +732,144 @@ uint32_t TmtPulseTypes_kind_true = 9U;
 
 uint32_t TmtPulseTypes_kind_false = 10U;
 
+uint32_t TmtPulseTypes_rule_unary_not_drop = 9U;
+
+uint32_t TmtPulseTypes_kind_not = 23U;
+
+uint32_t TmtPulseTypes_kind_id = 24U;
+
+uint32_t TmtPulseTypes_rule_option_constructor = 10U;
+
+uint32_t TmtPulseTypes_kind_some = 25U;
+
+uint32_t TmtPulseTypes_kind_none_fn = 26U;
+
+uint32_t TmtPulseTypes_rule_minmax_swap = 11U;
+
+uint32_t TmtPulseTypes_kind_min = 27U;
+
+uint32_t TmtPulseTypes_kind_max = 28U;
+
+uint32_t TmtPulseTypes_rule_if_cond_negate = 17U;
+
+uint32_t TmtPulseTypes_kind_if_neg = 35U;
+
+uint32_t TmtPulseTypes_kind_hd = 29U;
+
+uint32_t TmtPulseTypes_kind_head = 31U;
+
+uint32_t TmtPulseTypes_kind_last = 30U;
+
+uint32_t TmtPulseTypes_kind_tail = 32U;
+
+uint32_t TmtPulseTypes_kind_init = 33U;
+
+uint32_t
+TmtPulseExtractor_classify_seq_list_op(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+)
+{
+  bool __anf0 = TmtPulseExtractor_eq2(source, size, start, stop, 104U, 100U);
+  if (__anf0)
+    return TmtPulseTypes_kind_hd;
+  else
+  {
+    bool __anf01 = TmtPulseExtractor_eq4(source, size, start, stop, 104U, 101U, 97U, 100U);
+    if (__anf01)
+      return TmtPulseTypes_kind_head;
+    else
+    {
+      bool __anf02 = TmtPulseExtractor_eq4(source, size, start, stop, 108U, 97U, 115U, 116U);
+      if (__anf02)
+        return TmtPulseTypes_kind_last;
+      else
+      {
+        bool __anf03 = TmtPulseExtractor_eq4(source, size, start, stop, 116U, 97U, 105U, 108U);
+        if (__anf03)
+          return TmtPulseTypes_kind_tail;
+        else
+        {
+          bool __anf04 = TmtPulseExtractor_eq4(source, size, start, stop, 105U, 110U, 105U, 116U);
+          return __anf04 ? TmtPulseTypes_kind_init : 0U;
+        }
+      }
+    }
+  }
+}
+
+uint32_t TmtPulseTypes_rule_seq_list_boundary = 12U;
+
+uint32_t TmtPulseTypes_flip_kind(uint32_t k)
+{
+  return
+    k == 1U ? 2U
+            : k == 2U ? 1U
+                      : k == 3U ? 4U
+                                : k == 4U ? 3U
+                                          : k == 5U ? 6U
+                                                    : k == 6U ? 5U
+                                                              : k == 7U ? 8U
+                                                                        : k == 8U ? 7U
+                                                                                  : k == 9U ? 10U
+                                                                                            : k ==
+                                                                                              10U ? 9U
+                                                                                                  : k
+                                                                                                  ==
+                                                                                                    11U ? 12U
+                                                                                                        : k
+                                                                                                        ==
+                                                                                                          12U ? 11U
+                                                                                                              : k
+                                                                                                              ==
+                                                                                                                13U ? 14U
+                                                                                                                    : k
+                                                                                                                    ==
+                                                                                                                      14U ? 13U
+                                                                                                                          : k
+                                                                                                                          ==
+                                                                                                                            15U ? 16U
+                                                                                                                                : k
+                                                                                                                                ==
+                                                                                                                                  16U ? 15U
+                                                                                                                                      : k
+                                                                                                                                      ==
+                                                                                                                                        17U ? 18U
+                                                                                                                                            : k
+                                                                                                                                            ==
+                                                                                                                                              18U ? 17U
+                                                                                                                                                  : k
+                                                                                                                                                  ==
+                                                                                                                                                    21U ? 14U
+                                                                                                                                                        : k
+                                                                                                                                                        ==
+                                                                                                                                                          22U ? 15U
+                                                                                                                                                              : k
+                                                                                                                                                              ==
+                                                                                                                                                                27U ? 28U
+                                                                                                                                                                    : k
+                                                                                                                                                                    ==
+                                                                                                                                                                      28U ? 27U
+                                                                                                                                                                          : k
+                                                                                                                                                                          ==
+                                                                                                                                                                            29U ? 30U
+                                                                                                                                                                                : k
+                                                                                                                                                                                ==
+                                                                                                                                                                                  30U ? 29U
+                                                                                                                                                                                      : k
+                                                                                                                                                                                      ==
+                                                                                                                                                                                        31U ? 30U
+                                                                                                                                                                                            : k
+                                                                                                                                                                                            ==
+                                                                                                                                                                                              32U ? 33U
+                                                                                                                                                                                                  : k
+                                                                                                                                                                                                  ==
+                                                                                                                                                                                                    33U ? 32U
+                                                                                                                                                                                                        : 0U;
+}
+
 bool
 TmtPulseExtractor_is_mach_int_mod(
   uint8_t *source,
@@ -768,9 +906,13 @@ uint32_t TmtPulseTypes_kind_mul = 13U;
 
 uint32_t TmtPulseTypes_kind_div = 14U;
 
+uint32_t TmtPulseTypes_kind_rem = 21U;
+
 uint32_t TmtPulseTypes_kind_logand = 15U;
 
 uint32_t TmtPulseTypes_kind_logor = 16U;
+
+uint32_t TmtPulseTypes_kind_logxor = 22U;
 
 uint32_t
 TmtPulseExtractor_classify_mach_op(
@@ -820,34 +962,57 @@ TmtPulseExtractor_classify_mach_op(
                   return TmtPulseTypes_kind_div;
                 else
                 {
-                  bool
-                  __anf08 =
-                    TmtPulseExtractor_eq6(source,
-                      size,
-                      start,
-                      stop,
-                      108U,
-                      111U,
-                      103U,
-                      97U,
-                      110U,
-                      100U);
+                  bool __anf08 = TmtPulseExtractor_eq3(source, size, start, stop, 114U, 101U, 109U);
                   if (__anf08)
-                    return TmtPulseTypes_kind_logand;
+                    return TmtPulseTypes_kind_rem;
                   else
                   {
                     bool
                     __anf09 =
-                      TmtPulseExtractor_eq5(source,
+                      TmtPulseExtractor_eq6(source,
                         size,
                         start,
                         stop,
                         108U,
                         111U,
                         103U,
-                        111U,
-                        114U);
-                    return __anf09 ? TmtPulseTypes_kind_logor : 0U;
+                        97U,
+                        110U,
+                        100U);
+                    if (__anf09)
+                      return TmtPulseTypes_kind_logand;
+                    else
+                    {
+                      bool
+                      __anf010 =
+                        TmtPulseExtractor_eq5(source,
+                          size,
+                          start,
+                          stop,
+                          108U,
+                          111U,
+                          103U,
+                          111U,
+                          114U);
+                      if (__anf010)
+                        return TmtPulseTypes_kind_logor;
+                      else
+                      {
+                        bool
+                        __anf011 =
+                          TmtPulseExtractor_eq6(source,
+                            size,
+                            start,
+                            stop,
+                            108U,
+                            111U,
+                            103U,
+                            120U,
+                            111U,
+                            114U);
+                        return __anf011 ? TmtPulseTypes_kind_logxor : 0U;
+                      }
+                    }
                   }
                 }
               }
@@ -865,46 +1030,19 @@ uint32_t TmtPulseTypes_rule_mach_arith_swap = 6U;
 
 uint32_t TmtPulseTypes_rule_bitwise_op_swap = 8U;
 
-uint32_t TmtPulseTypes_flip_kind(uint32_t k)
+uint32_t TmtPulseTypes_rule_cmp_negation = 13U;
+
+uint32_t TmtPulseTypes_negate_cmp_kind(uint32_t k)
 {
-  return
-    k == 1U ? 2U
-            : k == 2U ? 1U
-                      : k == 3U ? 4U
-                                : k == 4U ? 3U
-                                          : k == 5U ? 6U
-                                                    : k == 6U ? 5U
-                                                              : k == 7U ? 8U
-                                                                        : k == 8U ? 7U
-                                                                                  : k == 9U ? 10U
-                                                                                            : k ==
-                                                                                              10U ? 9U
-                                                                                                  : k
-                                                                                                  ==
-                                                                                                    11U ? 12U
-                                                                                                        : k
-                                                                                                        ==
-                                                                                                          12U ? 11U
-                                                                                                              : k
-                                                                                                              ==
-                                                                                                                13U ? 14U
-                                                                                                                    : k
-                                                                                                                    ==
-                                                                                                                      14U ? 13U
-                                                                                                                          : k
-                                                                                                                          ==
-                                                                                                                            15U ? 16U
-                                                                                                                                : k
-                                                                                                                                ==
-                                                                                                                                  16U ? 15U
-                                                                                                                                      : k
-                                                                                                                                      ==
-                                                                                                                                        17U ? 18U
-                                                                                                                                            : k
-                                                                                                                                            ==
-                                                                                                                                              18U ? 17U
-                                                                                                                                                  : 0U;
+  return k == 1U ? 4U : k == 2U ? 3U : k == 3U ? 2U : k == 4U ? 1U : 0U;
 }
+
+uint32_t TmtPulseTypes_alt_arith_kind(uint32_t k)
+{
+  return k == 11U ? 13U : k == 12U ? 14U : k == 13U ? 11U : k == 14U ? 21U : k == 21U ? 11U : 0U;
+}
+
+uint32_t TmtPulseTypes_rule_mach_arith_alt = 14U;
 
 uint32_t TmtPulseLexer_scan_int_literal_end(uint8_t *source, uint32_t size, uint32_t start)
 {
@@ -947,6 +1085,10 @@ uint32_t TmtPulseTypes_kind_threshold_dec = 19U;
 
 uint32_t TmtPulseTypes_kind_threshold_inc = 20U;
 
+uint32_t TmtPulseTypes_rule_int_literal_zero = 16U;
+
+uint32_t TmtPulseTypes_kind_lit_zero = 34U;
+
 uint32_t TmtPulseTypes_rule_equality_negation = 3U;
 
 uint32_t TmtPulseTypes_kind_eq = 5U;
@@ -955,11 +1097,19 @@ uint32_t TmtPulseTypes_kind_neq = 6U;
 
 uint32_t TmtPulseTypes_rule_infix_cmp_boundary = 2U;
 
+uint32_t TmtPulseTypes_rule_infix_arith_swap = 15U;
+
 uint32_t TmtPulseTypes_rule_boolean_op_swap = 4U;
 
 uint32_t TmtPulseTypes_kind_and = 7U;
 
 uint32_t TmtPulseTypes_kind_or = 8U;
+
+uint32_t TmtPulseTypes_rule_boolean_rhs_negate = 18U;
+
+uint32_t TmtPulseTypes_kind_and_neg = 36U;
+
+uint32_t TmtPulseTypes_kind_or_neg = 37U;
 
 uint32_t
 TmtPulseExtractor_extract_fst(
@@ -967,7 +1117,8 @@ TmtPulseExtractor_extract_fst(
   uint32_t size,
   TmtPulseTypes_candidate *output,
   uint32_t capacity,
-  bool include_specs
+  bool include_specs,
+  bool full_mode
 )
 {
   uint32_t cursor = 0U;
@@ -1235,46 +1386,237 @@ TmtPulseExtractor_extract_fst(
               }
               else
               {
-                bool __anf1 = TmtPulseExtractor_is_mach_int_mod(source, size, at, stop);
+                bool __anf2 = TmtPulseExtractor_eq3(source, size, at, stop, 110U, 111U, 116U);
+                uint8_t __anf1 = TmtPulseLexer_peek(source, size, stop);
                 uint8_t __anf06 = TmtPulseLexer_peek(source, size, stop);
-                if (in_exec && __anf1 && stop < size && __anf06 == 46U)
+                if (in_exec && __anf2 && stop < size && (__anf1 == 32U || __anf06 == 40U))
                 {
-                  uint32_t member_start = stop + 1U;
-                  uint8_t __anf07 = TmtPulseLexer_peek(source, size, member_start);
-                  if (member_start < size && TmtPulseTypes_is_ident_start(__anf07))
+                  TmtPulseTypes_span sp = { .first = at, .last = stop, .line = ln, .col = col };
+                  TmtPulseExtractor_emit_candidate(output,
+                    capacity,
+                    &count_ref,
+                    true,
+                    TmtPulseTypes_make_candidate(TmtPulseTypes_rule_unary_not_drop,
+                      TmtPulseTypes_kind_not,
+                      TmtPulseTypes_kind_id,
+                      sp,
+                      is_ign));
+                  cursor = stop;
+                }
+                else
+                {
+                  bool
+                  __anf21 = TmtPulseExtractor_eq4(source, size, at, stop, 83U, 111U, 109U, 101U);
+                  uint8_t __anf11 = TmtPulseLexer_peek(source, size, stop);
+                  uint8_t __anf07 = TmtPulseLexer_peek(source, size, stop);
+                  if (in_exec && __anf21 && stop < size && (__anf11 == 32U || __anf07 == 40U))
                   {
-                    uint32_t
-                    member_stop = TmtPulseLexer_scan_ident_end(source, size, member_start + 1U);
-                    uint32_t
-                    kind =
-                      TmtPulseExtractor_classify_mach_op(source,
-                        size,
-                        member_start,
-                        member_stop);
-                    uint32_t
-                    rule =
-                      kind <= 4U ? TmtPulseTypes_rule_mach_cmp_boundary
-                                 : kind <= 14U ? TmtPulseTypes_rule_mach_arith_swap
-                                               : TmtPulseTypes_rule_bitwise_op_swap;
-                    uint32_t mcol = member_start - ls + 1U;
-                    TmtPulseTypes_span
-                    sp = { .first = member_start, .last = member_stop, .line = ln, .col = mcol };
+                    TmtPulseTypes_span sp = { .first = at, .last = stop, .line = ln, .col = col };
                     TmtPulseExtractor_emit_candidate(output,
                       capacity,
                       &count_ref,
-                      kind > 0U,
-                      TmtPulseTypes_make_candidate(rule,
-                        kind,
-                        TmtPulseTypes_flip_kind(kind),
+                      true,
+                      TmtPulseTypes_make_candidate(TmtPulseTypes_rule_option_constructor,
+                        TmtPulseTypes_kind_some,
+                        TmtPulseTypes_kind_none_fn,
                         sp,
                         is_ign));
-                    cursor = member_stop;
+                    cursor = stop;
                   }
                   else
-                    cursor = stop;
+                  {
+                    bool __anf12 = TmtPulseExtractor_eq3(source, size, at, stop, 109U, 105U, 110U);
+                    uint8_t __anf08 = TmtPulseLexer_peek(source, size, stop);
+                    if (in_exec && __anf12 && stop < size && __anf08 == 32U)
+                    {
+                      TmtPulseTypes_span sp = { .first = at, .last = stop, .line = ln, .col = col };
+                      TmtPulseExtractor_emit_candidate(output,
+                        capacity,
+                        &count_ref,
+                        true,
+                        TmtPulseTypes_make_candidate(TmtPulseTypes_rule_minmax_swap,
+                          TmtPulseTypes_kind_min,
+                          TmtPulseTypes_kind_max,
+                          sp,
+                          is_ign));
+                      cursor = stop;
+                    }
+                    else
+                    {
+                      bool __anf13 = TmtPulseExtractor_eq3(source, size, at, stop, 109U, 97U, 120U);
+                      uint8_t __anf09 = TmtPulseLexer_peek(source, size, stop);
+                      if (in_exec && __anf13 && stop < size && __anf09 == 32U)
+                      {
+                        TmtPulseTypes_span
+                        sp = { .first = at, .last = stop, .line = ln, .col = col };
+                        TmtPulseExtractor_emit_candidate(output,
+                          capacity,
+                          &count_ref,
+                          true,
+                          TmtPulseTypes_make_candidate(TmtPulseTypes_rule_minmax_swap,
+                            TmtPulseTypes_kind_max,
+                            TmtPulseTypes_kind_min,
+                            sp,
+                            is_ign));
+                        cursor = stop;
+                      }
+                      else
+                      {
+                        bool __anf22 = TmtPulseExtractor_eq2(source, size, at, stop, 105U, 102U);
+                        uint8_t __anf14 = TmtPulseLexer_peek(source, size, stop);
+                        uint8_t __anf010 = TmtPulseLexer_peek(source, size, stop + 1U);
+                        if
+                        (
+                          in_exec && full_mode && __anf22 && stop < size && stop + 1U < size &&
+                            __anf14 == 32U
+                          && __anf010 == 40U
+                        )
+                        {
+                          TmtPulseTypes_span
+                          sp = { .first = at, .last = stop, .line = ln, .col = col };
+                          TmtPulseExtractor_emit_candidate(output,
+                            capacity,
+                            &count_ref,
+                            true,
+                            TmtPulseTypes_make_candidate(TmtPulseTypes_rule_if_cond_negate,
+                              TmtPulseTypes_kind_if_neg,
+                              TmtPulseTypes_kind_if_neg,
+                              sp,
+                              is_ign));
+                          cursor = stop;
+                        }
+                        else
+                        {
+                          bool
+                          __anf23 =
+                            TmtPulseExtractor_eq4(source,
+                              size,
+                              at,
+                              stop,
+                              76U,
+                              105U,
+                              115U,
+                              116U);
+                          bool
+                          __anf15 = TmtPulseExtractor_eq3(source, size, at, stop, 83U, 101U, 113U);
+                          uint8_t __anf011 = TmtPulseLexer_peek(source, size, stop);
+                          if (in_exec && (__anf23 || __anf15) && stop < size && __anf011 == 46U)
+                          {
+                            uint32_t member_start = stop + 1U;
+                            uint8_t __anf012 = TmtPulseLexer_peek(source, size, member_start);
+                            if (member_start < size && TmtPulseTypes_is_ident_start(__anf012))
+                            {
+                              uint32_t
+                              member_stop =
+                                TmtPulseLexer_scan_ident_end(source,
+                                  size,
+                                  member_start + 1U);
+                              uint32_t
+                              kind =
+                                TmtPulseExtractor_classify_seq_list_op(source,
+                                  size,
+                                  member_start,
+                                  member_stop);
+                              uint32_t mcol = member_start - ls + 1U;
+                              TmtPulseTypes_span
+                              sp =
+                                {
+                                  .first = member_start,
+                                  .last = member_stop,
+                                  .line = ln,
+                                  .col = mcol
+                                };
+                              TmtPulseExtractor_emit_candidate(output,
+                                capacity,
+                                &count_ref,
+                                kind > 0U,
+                                TmtPulseTypes_make_candidate(TmtPulseTypes_rule_seq_list_boundary,
+                                  kind,
+                                  TmtPulseTypes_flip_kind(kind),
+                                  sp,
+                                  is_ign));
+                              cursor = member_stop;
+                            }
+                            else
+                              cursor = stop;
+                          }
+                          else
+                          {
+                            bool
+                            __anf16 = TmtPulseExtractor_is_mach_int_mod(source, size, at, stop);
+                            uint8_t __anf012 = TmtPulseLexer_peek(source, size, stop);
+                            if (in_exec && __anf16 && stop < size && __anf012 == 46U)
+                            {
+                              uint32_t member_start = stop + 1U;
+                              uint8_t __anf013 = TmtPulseLexer_peek(source, size, member_start);
+                              if (member_start < size && TmtPulseTypes_is_ident_start(__anf013))
+                              {
+                                uint32_t
+                                member_stop =
+                                  TmtPulseLexer_scan_ident_end(source,
+                                    size,
+                                    member_start + 1U);
+                                uint32_t
+                                kind =
+                                  TmtPulseExtractor_classify_mach_op(source,
+                                    size,
+                                    member_start,
+                                    member_stop);
+                                uint32_t
+                                rule =
+                                  kind <= 4U ? TmtPulseTypes_rule_mach_cmp_boundary
+                                             : kind <= 14U || kind == TmtPulseTypes_kind_rem ? TmtPulseTypes_rule_mach_arith_swap
+                                                                                             : TmtPulseTypes_rule_bitwise_op_swap;
+                                uint32_t mcol = member_start - ls + 1U;
+                                TmtPulseTypes_span
+                                sp =
+                                  {
+                                    .first = member_start,
+                                    .last = member_stop,
+                                    .line = ln,
+                                    .col = mcol
+                                  };
+                                TmtPulseExtractor_emit_candidate(output,
+                                  capacity,
+                                  &count_ref,
+                                  kind > 0U,
+                                  TmtPulseTypes_make_candidate(rule,
+                                    kind,
+                                    TmtPulseTypes_flip_kind(kind),
+                                    sp,
+                                    is_ign));
+                                TmtPulseExtractor_emit_candidate(output,
+                                  capacity,
+                                  &count_ref,
+                                  full_mode && kind > 0U && kind <= 4U,
+                                  TmtPulseTypes_make_candidate(TmtPulseTypes_rule_cmp_negation,
+                                    kind,
+                                    TmtPulseTypes_negate_cmp_kind(kind),
+                                    sp,
+                                    is_ign));
+                                uint32_t alt_k = TmtPulseTypes_alt_arith_kind(kind);
+                                TmtPulseExtractor_emit_candidate(output,
+                                  capacity,
+                                  &count_ref,
+                                  full_mode && alt_k > 0U,
+                                  TmtPulseTypes_make_candidate(TmtPulseTypes_rule_mach_arith_alt,
+                                    kind,
+                                    alt_k,
+                                    sp,
+                                    is_ign));
+                                cursor = member_stop;
+                              }
+                              else
+                                cursor = stop;
+                            }
+                            else
+                              cursor = stop;
+                          }
+                        }
+                      }
+                    }
+                  }
                 }
-                else
-                  cursor = stop;
               }
             }
           }
@@ -1306,6 +1648,15 @@ TmtPulseExtractor_extract_fst(
           TmtPulseTypes_make_candidate(TmtPulseTypes_rule_int_literal_threshold,
             TmtPulseTypes_kind_threshold_inc,
             TmtPulseTypes_kind_threshold_inc,
+            sp,
+            is_ign));
+        TmtPulseExtractor_emit_candidate(output,
+          capacity,
+          &count_ref,
+          full_mode && is_typed_lit,
+          TmtPulseTypes_make_candidate(TmtPulseTypes_rule_int_literal_zero,
+            TmtPulseTypes_kind_lit_zero,
+            TmtPulseTypes_kind_lit_zero,
             sp,
             is_ign));
         cursor = stop;
@@ -1416,6 +1767,15 @@ TmtPulseExtractor_extract_fst(
                 TmtPulseTypes_kind_lt,
                 sp,
                 is_ign));
+            TmtPulseExtractor_emit_candidate(output,
+              capacity,
+              &count_ref,
+              full_mode,
+              TmtPulseTypes_make_candidate(TmtPulseTypes_rule_cmp_negation,
+                TmtPulseTypes_kind_le,
+                TmtPulseTypes_kind_gt,
+                sp,
+                is_ign));
             cursor = op_end;
           }
         }
@@ -1430,6 +1790,15 @@ TmtPulseExtractor_extract_fst(
             TmtPulseTypes_make_candidate(TmtPulseTypes_rule_infix_cmp_boundary,
               TmtPulseTypes_kind_lt,
               TmtPulseTypes_kind_le,
+              sp,
+              is_ign));
+          TmtPulseExtractor_emit_candidate(output,
+            capacity,
+            &count_ref,
+            full_mode,
+            TmtPulseTypes_make_candidate(TmtPulseTypes_rule_cmp_negation,
+              TmtPulseTypes_kind_lt,
+              TmtPulseTypes_kind_ge,
               sp,
               is_ign));
           cursor = op_end;
@@ -1452,6 +1821,15 @@ TmtPulseExtractor_extract_fst(
               TmtPulseTypes_kind_gt,
               sp,
               is_ign));
+          TmtPulseExtractor_emit_candidate(output,
+            capacity,
+            &count_ref,
+            full_mode,
+            TmtPulseTypes_make_candidate(TmtPulseTypes_rule_cmp_negation,
+              TmtPulseTypes_kind_ge,
+              TmtPulseTypes_kind_lt,
+              sp,
+              is_ign));
           cursor = uu____1;
         }
         else
@@ -1467,8 +1845,42 @@ TmtPulseExtractor_extract_fst(
               TmtPulseTypes_kind_ge,
               sp,
               is_ign));
+          TmtPulseExtractor_emit_candidate(output,
+            capacity,
+            &count_ref,
+            full_mode,
+            TmtPulseTypes_make_candidate(TmtPulseTypes_rule_cmp_negation,
+              TmtPulseTypes_kind_gt,
+              TmtPulseTypes_kind_le,
+              sp,
+              is_ign));
           cursor = op_end;
         }
+      }
+      else if
+      (
+        in_exec && full_mode && (c0 == 43U || c0 == 45U || c0 == 42U || c0 == 47U) && at > 0U &&
+          next1 < size
+        && c1 == 32U
+      )
+      {
+        uint8_t prev_ch = TmtPulseLexer_peek(source, size, at - 1U);
+        uint32_t
+        kind =
+          c0 == 43U ? TmtPulseTypes_kind_add
+                    : c0 == 45U ? TmtPulseTypes_kind_sub
+                                : c0 == 42U ? TmtPulseTypes_kind_mul : TmtPulseTypes_kind_div;
+        TmtPulseTypes_span sp = { .first = at, .last = next1, .line = ln, .col = col };
+        TmtPulseExtractor_emit_candidate(output,
+          capacity,
+          &count_ref,
+          prev_ch == 32U,
+          TmtPulseTypes_make_candidate(TmtPulseTypes_rule_infix_arith_swap,
+            kind,
+            TmtPulseTypes_flip_kind(kind),
+            sp,
+            is_ign));
+        cursor = next1;
       }
       else if (in_exec && c0 == 38U && c1 == 38U && next1 < size)
       {
@@ -1481,6 +1893,15 @@ TmtPulseExtractor_extract_fst(
           TmtPulseTypes_make_candidate(TmtPulseTypes_rule_boolean_op_swap,
             TmtPulseTypes_kind_and,
             TmtPulseTypes_kind_or,
+            sp,
+            is_ign));
+        TmtPulseExtractor_emit_candidate(output,
+          capacity,
+          &count_ref,
+          full_mode,
+          TmtPulseTypes_make_candidate(TmtPulseTypes_rule_boolean_rhs_negate,
+            TmtPulseTypes_kind_and,
+            TmtPulseTypes_kind_and_neg,
             sp,
             is_ign));
         cursor = op_end;
@@ -1496,6 +1917,15 @@ TmtPulseExtractor_extract_fst(
           TmtPulseTypes_make_candidate(TmtPulseTypes_rule_boolean_op_swap,
             TmtPulseTypes_kind_or,
             TmtPulseTypes_kind_and,
+            sp,
+            is_ign));
+        TmtPulseExtractor_emit_candidate(output,
+          capacity,
+          &count_ref,
+          full_mode,
+          TmtPulseTypes_make_candidate(TmtPulseTypes_rule_boolean_rhs_negate,
+            TmtPulseTypes_kind_or,
+            TmtPulseTypes_kind_or_neg,
             sp,
             is_ign));
         cursor = op_end;

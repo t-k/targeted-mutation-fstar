@@ -11,7 +11,7 @@ type span = {
   col: U32.t
 }
 
-// Mutation rule IDs.
+// Targeted mutation rules (1..12, enabled in both `--mutators targeted` and `--mutators full`).
 let rule_mach_cmp_boundary : U32.t = 1ul
 let rule_infix_cmp_boundary : U32.t = 2ul
 let rule_equality_negation : U32.t = 3ul
@@ -20,6 +20,18 @@ let rule_boolean_literal_flip : U32.t = 5ul
 let rule_mach_arith_swap : U32.t = 6ul
 let rule_int_literal_threshold : U32.t = 7ul
 let rule_bitwise_op_swap : U32.t = 8ul
+let rule_unary_not_drop : U32.t = 9ul
+let rule_option_constructor : U32.t = 10ul
+let rule_minmax_swap : U32.t = 11ul
+let rule_seq_list_boundary : U32.t = 12ul
+
+// Full-profile conventional mutation rules (13..18, enabled with `--mutators full`).
+let rule_cmp_negation : U32.t = 13ul
+let rule_mach_arith_alt : U32.t = 14ul
+let rule_infix_arith_swap : U32.t = 15ul
+let rule_int_literal_zero : U32.t = 16ul
+let rule_if_cond_negate : U32.t = 17ul
+let rule_boolean_rhs_negate : U32.t = 18ul
 
 // Operator / literal kinds.
 let kind_lt : U32.t = 1ul
@@ -42,6 +54,23 @@ let kind_shl : U32.t = 17ul
 let kind_shr : U32.t = 18ul
 let kind_threshold_dec : U32.t = 19ul
 let kind_threshold_inc : U32.t = 20ul
+let kind_rem : U32.t = 21ul
+let kind_logxor : U32.t = 22ul
+let kind_not : U32.t = 23ul
+let kind_id : U32.t = 24ul
+let kind_some : U32.t = 25ul
+let kind_none_fn : U32.t = 26ul
+let kind_min : U32.t = 27ul
+let kind_max : U32.t = 28ul
+let kind_hd : U32.t = 29ul
+let kind_last : U32.t = 30ul
+let kind_head : U32.t = 31ul
+let kind_tail : U32.t = 32ul
+let kind_init : U32.t = 33ul
+let kind_lit_zero : U32.t = 34ul
+let kind_if_neg : U32.t = 35ul
+let kind_and_neg : U32.t = 36ul
+let kind_or_neg : U32.t = 37ul
 
 type candidate = {
   rule_id: U32.t;
@@ -70,11 +99,42 @@ let flip_kind (k: U32.t) : U32.t =
   else if k = 16ul then 15ul
   else if k = 17ul then 18ul
   else if k = 18ul then 17ul
+  else if k = 21ul then 14ul
+  else if k = 22ul then 15ul
+  else if k = 27ul then 28ul
+  else if k = 28ul then 27ul
+  else if k = 29ul then 30ul
+  else if k = 30ul then 29ul
+  else if k = 31ul then 30ul
+  else if k = 32ul then 33ul
+  else if k = 33ul then 32ul
+  else 0ul
+
+// Relational complement: < -> >=, <= -> >, > -> <=, >= -> <.
+let negate_cmp_kind (k: U32.t) : U32.t =
+  if k = 1ul then 4ul
+  else if k = 2ul then 3ul
+  else if k = 3ul then 2ul
+  else if k = 4ul then 1ul
+  else 0ul
+
+// Second arithmetic alternative for --mutators full.
+let alt_arith_kind (k: U32.t) : U32.t =
+  if k = 11ul then 13ul      // add -> mul
+  else if k = 12ul then 14ul // sub -> div
+  else if k = 13ul then 11ul // mul -> add
+  else if k = 14ul then 21ul // div -> rem
+  else if k = 21ul then 11ul // rem -> add
   else 0ul
 
 let flip_kind_involution (k: U32.t)
   : Lemma (requires U32.v k >= 1 /\ U32.v k <= 18)
           (ensures flip_kind (flip_kind k) == k)
+  = ()
+
+let negate_cmp_involution (k: U32.t)
+  : Lemma (requires U32.v k >= 1 /\ U32.v k <= 4)
+          (ensures negate_cmp_kind (negate_cmp_kind k) == k)
   = ()
 
 let make_candidate (rule_id orig_kind repl_kind: U32.t) (edit: span) (ignored: bool) : candidate =

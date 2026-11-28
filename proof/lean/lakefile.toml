@@ -1,0 +1,10 @@
+name = "tmt-pulse-proof"
+version = "0.1.0"
+defaultTargets = ["TmtPulseProof", "tmt-pulse-decide"]
+
+[[lean_lib]]
+name = "TmtPulseProof"
+
+[[lean_exe]]
+name = "tmt-pulse-decide"
+root = "Main"

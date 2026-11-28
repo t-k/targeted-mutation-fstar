@@ -132,8 +132,26 @@ fn classify_mach_op (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t
   else if (eq3 source size start stop 115uy 117uy 98uy) { T.kind_sub } // sub
   else if (eq3 source size start stop 109uy 117uy 108uy) { T.kind_mul } // mul
   else if (eq3 source size start stop 100uy 105uy 118uy) { T.kind_div } // div
+  else if (eq3 source size start stop 114uy 101uy 109uy) { T.kind_rem } // rem
   else if (eq6 source size start stop 108uy 111uy 103uy 97uy 110uy 100uy) { T.kind_logand } // logand
   else if (eq5 source size start stop 108uy 111uy 103uy 111uy 114uy) { T.kind_logor } // logor
+  else if (eq6 source size start stop 108uy 111uy 103uy 120uy 111uy 114uy) { T.kind_logxor } // logxor
+  else { 0ul }
+}
+
+// Classify `List.` / `Seq.` boundary members (`hd`, `head`, `last`, `tail`, `init`).
+fn classify_seq_list_op (source:array U8.t) (#bytes:FStar.Ghost.erased (Seq.seq U8.t))
+  (size:U32.t{U32.v size == Seq.length bytes})
+  (start:U32.t{U32.v start <= U32.v size}) (stop:U32.t{U32.v start <= U32.v stop /\ U32.v stop <= U32.v size}) (#p:perm)
+  requires pts_to source #p bytes
+  returns kind:U32.t
+  ensures pts_to source #p bytes
+{
+  if (eq2 source size start stop 104uy 100uy) { T.kind_hd }
+  else if (eq4 source size start stop 104uy 101uy 97uy 100uy) { T.kind_head }
+  else if (eq4 source size start stop 108uy 97uy 115uy 116uy) { T.kind_last }
+  else if (eq4 source size start stop 116uy 97uy 105uy 108uy) { T.kind_tail }
+  else if (eq4 source size start stop 105uy 110uy 105uy 116uy) { T.kind_init }
   else { 0ul }
 }
 
@@ -341,6 +359,7 @@ fn extract_fst
   (output:array T.candidate) (#cands:FStar.Ghost.erased (Seq.seq T.candidate))
   (capacity:U32.t{U32.v capacity == Seq.length cands})
   (include_specs:bool)
+  (full_mode:bool)
   (#p:perm)
   requires pts_to source #p bytes ** pts_to output cands
   returns count:U32.t
@@ -554,6 +573,57 @@ fn extract_fst
         emit_candidate output capacity count_ref true
           (T.make_candidate T.rule_boolean_literal_flip T.kind_false T.kind_true sp is_ign);
         cursor := stop;
+      } else if (in_exec && eq3 source size at stop 110uy 111uy 116uy &&
+                 U32.lt stop size && (L.peek source size stop = 32uy || L.peek source size stop = 40uy)) {
+        // `not` -> `id` (unary-not-drop/v1)
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_unary_not_drop T.kind_not T.kind_id sp is_ign);
+        cursor := stop;
+      } else if (in_exec && eq4 source size at stop 83uy 111uy 109uy 101uy &&
+                 U32.lt stop size && (L.peek source size stop = 32uy || L.peek source size stop = 40uy)) {
+        // `Some` -> `(fun _ -> None)` (option-constructor/v1)
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_option_constructor T.kind_some T.kind_none_fn sp is_ign);
+        cursor := stop;
+      } else if (in_exec && eq3 source size at stop 109uy 105uy 110uy &&
+                 U32.lt stop size && L.peek source size stop = 32uy) {
+        // `min` -> `max` (minmax-swap/v1)
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_minmax_swap T.kind_min T.kind_max sp is_ign);
+        cursor := stop;
+      } else if (in_exec && eq3 source size at stop 109uy 97uy 120uy &&
+                 U32.lt stop size && L.peek source size stop = 32uy) {
+        // `max` -> `min` (minmax-swap/v1)
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_minmax_swap T.kind_max T.kind_min sp is_ign);
+        cursor := stop;
+      } else if (in_exec && full_mode && eq2 source size at stop 105uy 102uy &&
+                 U32.lt stop size && U32.lt (U32.add stop 1ul) size &&
+                 L.peek source size stop = 32uy && L.peek source size (U32.add stop 1ul) = 40uy) {
+        // Full mode: `if (` -> `if not (` (if-cond-negate/v1)
+        let sp : T.span = { first = at; last = stop; line = ln; col = col };
+        emit_candidate output capacity count_ref true
+          (T.make_candidate T.rule_if_cond_negate T.kind_if_neg T.kind_if_neg sp is_ign);
+        cursor := stop;
+      } else if (in_exec && (eq4 source size at stop 76uy 105uy 115uy 116uy || eq3 source size at stop 83uy 101uy 113uy) &&
+                 U32.lt stop size && L.peek source size stop = 46uy) {
+        // `List.hd`/`last`, `Seq.head`/`last`/`tail`/`init` (seq-list-boundary/v1)
+        let member_start = U32.add stop 1ul;
+        if (U32.lt member_start size && T.is_ident_start (L.peek source size member_start)) {
+          let member_stop = L.scan_ident_end source size (U32.add member_start 1ul);
+          let kind = classify_seq_list_op source size member_start member_stop;
+          let mcol = U32.add (U32.sub member_start ls) 1ul;
+          let sp : T.span = { first = member_start; last = member_stop; line = ln; col = mcol };
+          emit_candidate output capacity count_ref (U32.gt kind 0ul)
+            (T.make_candidate T.rule_seq_list_boundary kind (T.flip_kind kind) sp is_ign);
+          cursor := member_stop;
+        } else {
+          cursor := stop;
+        }
       } else if (in_exec && is_mach_int_mod source size at stop &&
                  U32.lt stop size && L.peek source size stop = 46uy) {
         // Qualified machine-int operator e.g. `U32.lt`, `U32.add`, `Size.lte`
@@ -563,12 +633,18 @@ fn extract_fst
           let kind = classify_mach_op source size member_start member_stop;
           let rule =
             if (U32.lte kind 4ul) { T.rule_mach_cmp_boundary }
-            else if (U32.lte kind 14ul) { T.rule_mach_arith_swap }
+            else if (U32.lte kind 14ul || kind = T.kind_rem) { T.rule_mach_arith_swap }
             else { T.rule_bitwise_op_swap };
           let mcol = U32.add (U32.sub member_start ls) 1ul;
           let sp : T.span = { first = member_start; last = member_stop; line = ln; col = mcol };
           emit_candidate output capacity count_ref (U32.gt kind 0ul)
             (T.make_candidate rule kind (T.flip_kind kind) sp is_ign);
+          // Full mode extras: relational complement (rule 13) and 2nd arithmetic alternative (rule 14)
+          emit_candidate output capacity count_ref (full_mode && U32.gt kind 0ul && U32.lte kind 4ul)
+            (T.make_candidate T.rule_cmp_negation kind (T.negate_cmp_kind kind) sp is_ign);
+          let alt_k = T.alt_arith_kind kind;
+          emit_candidate output capacity count_ref (full_mode && U32.gt alt_k 0ul)
+            (T.make_candidate T.rule_mach_arith_alt kind alt_k sp is_ign);
           cursor := member_stop;
         } else {
           cursor := stop;
@@ -577,7 +653,7 @@ fn extract_fst
         cursor := stop;
       }
     } else if (in_exec && T.is_digit c0) {
-      // Suffixed integer literal e.g. `1ul`, `226uy`, `0sz` -> emit threshold dec/inc
+      // Suffixed integer literal e.g. `1ul`, `226uy`, `0sz` -> emit threshold dec/inc (+ zero in full mode)
       let stop = L.scan_int_literal_end source size next1;
       let last_ch = L.peek source size (U32.sub stop 1ul);
       let is_typed_lit =
@@ -588,6 +664,8 @@ fn extract_fst
         (T.make_candidate T.rule_int_literal_threshold T.kind_threshold_dec T.kind_threshold_dec sp is_ign);
       emit_candidate output capacity count_ref is_typed_lit
         (T.make_candidate T.rule_int_literal_threshold T.kind_threshold_inc T.kind_threshold_inc sp is_ign);
+      emit_candidate output capacity count_ref (full_mode && is_typed_lit)
+        (T.make_candidate T.rule_int_literal_zero T.kind_lit_zero T.kind_lit_zero sp is_ign);
       cursor := stop;
     } else if (c0 = 61uy) {
       // '='
@@ -650,6 +728,8 @@ fn extract_fst
           let sp : T.span = { first = at; last = op_end; line = ln; col = col };
           emit_candidate output capacity count_ref true
             (T.make_candidate T.rule_infix_cmp_boundary T.kind_le T.kind_lt sp is_ign);
+          emit_candidate output capacity count_ref full_mode
+            (T.make_candidate T.rule_cmp_negation T.kind_le T.kind_gt sp is_ign);
           cursor := op_end;
         }
       } else {
@@ -657,6 +737,8 @@ fn extract_fst
         let sp : T.span = { first = at; last = op_end; line = ln; col = col };
         emit_candidate output capacity count_ref true
           (T.make_candidate T.rule_infix_cmp_boundary T.kind_lt T.kind_le sp is_ign);
+        emit_candidate output capacity count_ref full_mode
+          (T.make_candidate T.rule_cmp_negation T.kind_lt T.kind_ge sp is_ign);
         cursor := op_end;
       }
     } else if (in_exec && c0 = 62uy) {
@@ -667,27 +749,48 @@ fn extract_fst
         let sp : T.span = { first = at; last = op_end; line = ln; col = col };
         emit_candidate output capacity count_ref true
           (T.make_candidate T.rule_infix_cmp_boundary T.kind_ge T.kind_gt sp is_ign);
+        emit_candidate output capacity count_ref full_mode
+          (T.make_candidate T.rule_cmp_negation T.kind_ge T.kind_lt sp is_ign);
         cursor := op_end;
       } else {
         let op_end = if (c1 = 94uy && U32.lt next1 size) { U32.add at 2ul } else { next1 };
         let sp : T.span = { first = at; last = op_end; line = ln; col = col };
         emit_candidate output capacity count_ref true
           (T.make_candidate T.rule_infix_cmp_boundary T.kind_gt T.kind_ge sp is_ign);
+        emit_candidate output capacity count_ref full_mode
+          (T.make_candidate T.rule_cmp_negation T.kind_gt T.kind_le sp is_ign);
         cursor := op_end;
       }
+    } else if (in_exec && full_mode && (c0 = 43uy || c0 = 45uy || c0 = 42uy || c0 = 47uy) &&
+               U32.gt at 0ul && U32.lt next1 size && c1 = 32uy) {
+      // Full mode: spaced infix arithmetic `+` <-> `-`, `*` <-> `/`
+      let prev_ch = L.peek source size (U32.sub at 1ul);
+      let kind =
+        if (c0 = 43uy) { T.kind_add }
+        else if (c0 = 45uy) { T.kind_sub }
+        else if (c0 = 42uy) { T.kind_mul }
+        else { T.kind_div };
+      let sp : T.span = { first = at; last = next1; line = ln; col = col };
+      emit_candidate output capacity count_ref (prev_ch = 32uy)
+        (T.make_candidate T.rule_infix_arith_swap kind (T.flip_kind kind) sp is_ign);
+      cursor := next1;
     } else if (in_exec && c0 = 38uy && c1 = 38uy && U32.lt next1 size) {
-      // '&&' -> '||'
+      // '&&' -> '||' (+ '&& not' in full mode)
       let op_end = U32.add at 2ul;
       let sp : T.span = { first = at; last = op_end; line = ln; col = col };
       emit_candidate output capacity count_ref true
         (T.make_candidate T.rule_boolean_op_swap T.kind_and T.kind_or sp is_ign);
+      emit_candidate output capacity count_ref full_mode
+        (T.make_candidate T.rule_boolean_rhs_negate T.kind_and T.kind_and_neg sp is_ign);
       cursor := op_end;
     } else if (in_exec && c0 = 124uy && c1 = 124uy && U32.lt next1 size) {
-      // '||' -> '&&'
+      // '||' -> '&&' (+ '|| not' in full mode)
       let op_end = U32.add at 2ul;
       let sp : T.span = { first = at; last = op_end; line = ln; col = col };
       emit_candidate output capacity count_ref true
         (T.make_candidate T.rule_boolean_op_swap T.kind_or T.kind_and sp is_ign);
+      emit_candidate output capacity count_ref full_mode
+        (T.make_candidate T.rule_boolean_rhs_negate T.kind_or T.kind_or_neg sp is_ign);
       cursor := op_end;
     } else {
       cursor := next1;

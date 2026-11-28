@@ -13,12 +13,15 @@ GEN_OBJ = build/Custard.o
 BIN = build/targeted-mutation-pulse
 TEST_BIN = build/test_core
 
-.PHONY: all verify-fstar build test clean
+.PHONY: all verify-fstar verify-lean build test clean
 
 all: build
 
 verify-fstar:
 	sh scripts/verify-fstar.sh
+
+verify-lean:
+	cd proof/lean && ~/.elan/bin/lake build && ./.lake/build/bin/tmt-pulse-decide --self-test
 
 $(GEN_OBJ): src/generated/Custard.c src/generated/Custard.h src/runtime/tmt_krml_runtime.h
 	@mkdir -p build

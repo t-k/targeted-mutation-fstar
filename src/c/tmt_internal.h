@@ -44,6 +44,7 @@ typedef struct {
   bool timeout_explicit;
   bool fast_fn;
   bool no_fast_stage;
+  bool full_mutators;
 
   tmt_format format;
   uint32_t z3rlimit;

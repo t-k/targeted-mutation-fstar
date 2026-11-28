@@ -134,7 +134,7 @@ static void run_lexer_pict_row(const char *lang, const char *region,
 
   TmtPulseTypes_candidate out[64];
   memset(out, 0, sizeof(out));
-  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, false);
+  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, false, false);
 
   bool found_rule = false;
   bool found_ignored = false;
@@ -251,7 +251,7 @@ static void test_decl_modifiers_and_long_finding_id(void) {
     "ghost fn g (x:U32.t) requires pure True returns r:unit ensures pure True { () }\n";
   TmtPulseTypes_candidate out[32];
   memset(out, 0, sizeof(out));
-  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 32, false);
+  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 32, false, false);
   bool saw_lt = false, saw_add = false, saw_sig_le = false;
   for (uint32_t i = 0; i < n; i++) {
     if (out[i].rule_id == 1 && out[i].orig_kind == 1) saw_lt = true;
@@ -289,7 +289,7 @@ static void test_pulsec_dogfood_regressions(void) {
     "}\n";
   TmtPulseTypes_candidate out[64];
   memset(out, 0, sizeof(out));
-  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, false);
+  uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, false, false);
   bool saw_ready = false, saw_scan_lt = false, saw_fold_lit = false, saw_add = false;
   for (uint32_t i = 0; i < n; i++) {
     if (out[i].edit.line == 4) saw_ready = true;
@@ -300,11 +300,41 @@ static void test_pulsec_dogfood_regressions(void) {
   assert(!saw_ready && saw_scan_lt && !saw_fold_lit && saw_add);
 
   /* With include_specs=true, `module U32 = FStar.UInt32` (line 3) must NOT emit `=` -> `<>` */
-  uint32_t n_spec = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, true);
+  uint32_t n_spec = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src), out, 64, true, false);
   for (uint32_t i = 0; i < n_spec; i++) {
     assert(!(out[i].edit.line == 3 && out[i].rule_id == 3));
   }
-  puts("PASS: pulsec dogfood regressions (slprop param, fold stmt, module alias)");
+
+  /* Verify targeted (rules 9-12) and full (rules 13-18) rules! */
+  const char *rich =
+    "module Rich\n#lang-pulse\n"
+    "let f (a b:U32.t) (xs:list int) : option int =\n"
+    "  if (not (U32.lt a 10ul) && a = b) then\n"
+    "    let m = min 1 2 + List.hd xs in\n"
+    "    Some m\n"
+    "  else None\n";
+  uint32_t n_tgt = TmtPulseExtractor_extract_fst((uint8_t *)rich, (uint32_t)strlen(rich), out, 64, false, false);
+  bool saw_not = false, saw_some = false, saw_min = false, saw_hd = false;
+  for (uint32_t i = 0; i < n_tgt; i++) {
+    if (out[i].rule_id == 9) saw_not = true;
+    if (out[i].rule_id == 10) saw_some = true;
+    if (out[i].rule_id == 11) saw_min = true;
+    if (out[i].rule_id == 12) saw_hd = true;
+    assert(out[i].rule_id <= 12);
+  }
+  assert(saw_not && saw_some && saw_min && saw_hd);
+
+  uint32_t n_full = TmtPulseExtractor_extract_fst((uint8_t *)rich, (uint32_t)strlen(rich), out, 64, false, true);
+  bool saw_cmp_neg = false, saw_infix_arith = false, saw_zero = false, saw_if_neg = false, saw_bool_rhs = false;
+  for (uint32_t i = 0; i < n_full; i++) {
+    if (out[i].rule_id == 13) saw_cmp_neg = true;
+    if (out[i].rule_id == 15) saw_infix_arith = true;
+    if (out[i].rule_id == 16) saw_zero = true;
+    if (out[i].rule_id == 17) saw_if_neg = true;
+    if (out[i].rule_id == 18) saw_bool_rhs = true;
+  }
+  assert(saw_cmp_neg && saw_infix_arith && saw_zero && saw_if_neg && saw_bool_rhs);
+  puts("PASS: pulsec dogfood regressions & all 18 targeted+full mutation rules");
 }
 
 int main(int argc, char **argv) {

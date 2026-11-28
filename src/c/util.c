@@ -133,21 +133,35 @@ const char *tmt_rule_name(uint32_t rule_id) {
     case 6: return "mach-arith-swap/v1";
     case 7: return "int-literal-threshold/v1";
     case 8: return "bitwise-op-swap/v1";
+    case 9: return "unary-not-drop/v1";
+    case 10: return "option-constructor/v1";
+    case 11: return "minmax-swap/v1";
+    case 12: return "seq-list-boundary/v1";
+    case 13: return "cmp-negation/v1";
+    case 14: return "mach-arith-alt/v1";
+    case 15: return "infix-arith-swap/v1";
+    case 16: return "int-literal-zero/v1";
+    case 17: return "if-cond-negate/v1";
+    case 18: return "boolean-rhs-negate/v1";
     default: return "unknown-rule/v1";
   }
 }
 
 bool tmt_is_valid_rule_name(const char *name) {
   if (!name || !name[0]) return false;
-  for (uint32_t r = 1; r <= 8; r++) {
+  for (uint32_t r = 1; r <= 18; r++) {
     if (strcmp(name, tmt_rule_name(r)) == 0) return true;
   }
   return false;
 }
 
 void tmt_print_rules(FILE *out) {
-  fprintf(out, "Available mutation rules:\n");
-  for (uint32_t r = 1; r <= 8; r++) {
+  fprintf(out, "Targeted mutation rules (--mutators targeted, default):\n");
+  for (uint32_t r = 1; r <= 12; r++) {
+    fprintf(out, "  %s\n", tmt_rule_name(r));
+  }
+  fprintf(out, "Additional conventional rules (--mutators full):\n");
+  for (uint32_t r = 13; r <= 18; r++) {
     fprintf(out, "  %s\n", tmt_rule_name(r));
   }
 }
@@ -432,7 +446,8 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
   memcpy(orig_out, src + c->edit.first, olen);
   orig_out[olen] = '\0';
 
-  if (c->rule_id == 1 || c->rule_id == 6 || c->rule_id == 8) {
+  if (c->rule_id == 1 || c->rule_id == 6 || c->rule_id == 8 || c->rule_id == 14 ||
+      (c->rule_id == 13 && isalpha((unsigned char)orig_out[0]))) {
     const char *rep = NULL;
     switch (c->repl_kind) {
       case 1: rep = "lt"; break;
@@ -447,13 +462,15 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
       case 16: rep = "logor"; break;
       case 17: rep = "shift_left"; break;
       case 18: rep = "shift_right"; break;
+      case 21: rep = "rem"; break;
+      case 22: rep = "logxor"; break;
       default: return false;
     }
     snprintf(repl_out, repl_cap, "%s", rep);
     return true;
   }
 
-  if (c->rule_id == 2 || c->rule_id == 3) {
+  if (c->rule_id == 2 || c->rule_id == 3 || c->rule_id == 13) {
     bool has_caret = (olen > 0 && orig_out[olen - 1] == '^');
     const char *base = NULL;
     switch (c->repl_kind) {
@@ -479,7 +496,59 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
     return true;
   }
 
-  if (c->rule_id == 7) {
+  if (c->rule_id == 9) {
+    snprintf(repl_out, repl_cap, "id");
+    return true;
+  }
+
+  if (c->rule_id == 10) {
+    snprintf(repl_out, repl_cap, "(fun _ -> None)");
+    return true;
+  }
+
+  if (c->rule_id == 11) {
+    snprintf(repl_out, repl_cap, "%s", c->repl_kind == 27 ? "min" : "max");
+    return true;
+  }
+
+  if (c->rule_id == 12) {
+    const char *rep = NULL;
+    switch (c->repl_kind) {
+      case 29: rep = "hd"; break;
+      case 30: rep = "last"; break;
+      case 31: rep = "head"; break;
+      case 32: rep = "tail"; break;
+      case 33: rep = "init"; break;
+      default: return false;
+    }
+    snprintf(repl_out, repl_cap, "%s", rep);
+    return true;
+  }
+
+  if (c->rule_id == 15) {
+    const char *rep = NULL;
+    switch (c->repl_kind) {
+      case 11: rep = "+"; break;
+      case 12: rep = "-"; break;
+      case 13: rep = "*"; break;
+      case 14: rep = "/"; break;
+      default: return false;
+    }
+    snprintf(repl_out, repl_cap, "%s", rep);
+    return true;
+  }
+
+  if (c->rule_id == 17) {
+    snprintf(repl_out, repl_cap, "if not");
+    return true;
+  }
+
+  if (c->rule_id == 18) {
+    snprintf(repl_out, repl_cap, "%s", c->repl_kind == 36 ? "&& not" : "|| not");
+    return true;
+  }
+
+  if (c->rule_id == 7 || c->rule_id == 16) {
     /* Parse decimal prefix and suffix (e.g. "226uy" -> 226, "uy") */
     size_t i = 0;
     uint64_t val = 0;
@@ -491,13 +560,17 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
       i++;
     }
     const char *suffix = orig_out + i;
+    if (c->rule_id == 16) {
+      /* Replace non-trivial literal (> 1) with 0<suffix> (avoid duplicating 1->0 from threshold dec) */
+      if (val <= 1) return false;
+      snprintf(repl_out, repl_cap, "0%s", suffix);
+      return true;
+    }
     if (c->repl_kind == 19) {
-      /* Decrement: skip 0 for unsigned literals */
       if (val == 0) return false;
       snprintf(repl_out, repl_cap, "%llu%s", (unsigned long long)(val - 1), suffix);
       return true;
     } else if (c->repl_kind == 20) {
-      /* Increment: avoid u8 overflow at 255uy */
       if (strcmp(suffix, "uy") == 0 && val >= 255) return false;
       snprintf(repl_out, repl_cap, "%llu%s", (unsigned long long)(val + 1), suffix);
       return true;

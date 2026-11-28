@@ -186,11 +186,20 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = (uint32_t)strtoul(argv[++i], NULL, 10);
       cfg->timeout_explicit = true;
+    } else if (strcmp(a, "--mutators") == 0 && i + 1 < argc) {
+      const char *m = argv[++i];
+      if (strcmp(m, "full") == 0) cfg->full_mutators = true;
+      else if (strcmp(m, "targeted") == 0) cfg->full_mutators = false;
+      else {
+        snprintf(err, err_cap, "unknown --mutators '%s' (expected targeted|full)", m);
+        return false;
+      }
     } else if (strcmp(a, "--profile") == 0 && i + 1 < argc) {
       const char *prof = argv[++i];
       if (strcmp(prof, "logic") == 0) {
-        if (cfg->exclude_rule_count < TMT_MAX_RULES) {
+        if (cfg->exclude_rule_count + 2 <= TMT_MAX_RULES) {
           snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "int-literal-threshold/v1");
+          snprintf(cfg->exclude_rules[cfg->exclude_rule_count++], 64, "int-literal-zero/v1");
         }
       } else if (strcmp(prof, "all") != 0) {
         snprintf(err, err_cap, "unknown --profile '%s' (expected all|logic)", prof);
@@ -318,7 +327,8 @@ void tmt_print_help(FILE *out) {
     "  --c-file PATH           Layer 2 KaRaMeL-extracted C file for operand tracing\n"
     "  --c-test-cmd CMD        Command running C test binary for operand tracing\n"
     "  --include-specs         Also mutate specification/proof regions\n"
-    "  --profile all|logic     Rule profile (`logic` skips int-literal-threshold noise)\n"
+    "  --mutators targeted|full Mutation profile: targeted (12 rules, default) or full (18 rules)\n"
+    "  --profile all|logic     Rule profile (`logic` skips literal-threshold/zero noise)\n"
     "  --fn NAME               Restrict to enclosing top-level fn/let name (repeatable)\n"
     "  --lines FILE:S[-E]      Restrict to line range (repeatable)\n"
     "  --since REV             Restrict to lines changed since Git revision\n"

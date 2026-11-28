@@ -156,7 +156,7 @@ int main(int argc, char **argv) {
     for (;;) {
       n = TmtPulseExtractor_extract_fst(
         (uint8_t *)loaded[fi].bytes, (uint32_t)loaded[fi].len,
-        cand_buf, cand_cap, cfg.include_specs);
+        cand_buf, cand_cap, cfg.include_specs, cfg.full_mutators);
       if (n < cand_cap) break;
       if (cand_cap >= 1048576) {
         fprintf(stderr, "error: candidate limit exceeded on '%s' (>%u candidates)\n", files[fi], cand_cap);

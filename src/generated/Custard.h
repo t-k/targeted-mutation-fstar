@@ -210,6 +210,50 @@ extern uint32_t TmtPulseTypes_kind_true;
 
 extern uint32_t TmtPulseTypes_kind_false;
 
+extern uint32_t TmtPulseTypes_rule_unary_not_drop;
+
+extern uint32_t TmtPulseTypes_kind_not;
+
+extern uint32_t TmtPulseTypes_kind_id;
+
+extern uint32_t TmtPulseTypes_rule_option_constructor;
+
+extern uint32_t TmtPulseTypes_kind_some;
+
+extern uint32_t TmtPulseTypes_kind_none_fn;
+
+extern uint32_t TmtPulseTypes_rule_minmax_swap;
+
+extern uint32_t TmtPulseTypes_kind_min;
+
+extern uint32_t TmtPulseTypes_kind_max;
+
+extern uint32_t TmtPulseTypes_rule_if_cond_negate;
+
+extern uint32_t TmtPulseTypes_kind_if_neg;
+
+extern uint32_t TmtPulseTypes_kind_hd;
+
+extern uint32_t TmtPulseTypes_kind_head;
+
+extern uint32_t TmtPulseTypes_kind_last;
+
+extern uint32_t TmtPulseTypes_kind_tail;
+
+extern uint32_t TmtPulseTypes_kind_init;
+
+uint32_t
+TmtPulseExtractor_classify_seq_list_op(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t start,
+  uint32_t stop
+);
+
+extern uint32_t TmtPulseTypes_rule_seq_list_boundary;
+
+uint32_t TmtPulseTypes_flip_kind(uint32_t k);
+
 bool
 TmtPulseExtractor_is_mach_int_mod(
   uint8_t *source,
@@ -234,9 +278,13 @@ extern uint32_t TmtPulseTypes_kind_mul;
 
 extern uint32_t TmtPulseTypes_kind_div;
 
+extern uint32_t TmtPulseTypes_kind_rem;
+
 extern uint32_t TmtPulseTypes_kind_logand;
 
 extern uint32_t TmtPulseTypes_kind_logor;
+
+extern uint32_t TmtPulseTypes_kind_logxor;
 
 uint32_t
 TmtPulseExtractor_classify_mach_op(
@@ -252,7 +300,13 @@ extern uint32_t TmtPulseTypes_rule_mach_arith_swap;
 
 extern uint32_t TmtPulseTypes_rule_bitwise_op_swap;
 
-uint32_t TmtPulseTypes_flip_kind(uint32_t k);
+extern uint32_t TmtPulseTypes_rule_cmp_negation;
+
+uint32_t TmtPulseTypes_negate_cmp_kind(uint32_t k);
+
+uint32_t TmtPulseTypes_alt_arith_kind(uint32_t k);
+
+extern uint32_t TmtPulseTypes_rule_mach_arith_alt;
 
 uint32_t TmtPulseLexer_scan_int_literal_end(uint8_t *source, uint32_t size, uint32_t start);
 
@@ -262,6 +316,10 @@ extern uint32_t TmtPulseTypes_kind_threshold_dec;
 
 extern uint32_t TmtPulseTypes_kind_threshold_inc;
 
+extern uint32_t TmtPulseTypes_rule_int_literal_zero;
+
+extern uint32_t TmtPulseTypes_kind_lit_zero;
+
 extern uint32_t TmtPulseTypes_rule_equality_negation;
 
 extern uint32_t TmtPulseTypes_kind_eq;
@@ -270,11 +328,19 @@ extern uint32_t TmtPulseTypes_kind_neq;
 
 extern uint32_t TmtPulseTypes_rule_infix_cmp_boundary;
 
+extern uint32_t TmtPulseTypes_rule_infix_arith_swap;
+
 extern uint32_t TmtPulseTypes_rule_boolean_op_swap;
 
 extern uint32_t TmtPulseTypes_kind_and;
 
 extern uint32_t TmtPulseTypes_kind_or;
+
+extern uint32_t TmtPulseTypes_rule_boolean_rhs_negate;
+
+extern uint32_t TmtPulseTypes_kind_and_neg;
+
+extern uint32_t TmtPulseTypes_kind_or_neg;
 
 uint32_t
 TmtPulseExtractor_extract_fst(
@@ -282,7 +348,8 @@ TmtPulseExtractor_extract_fst(
   uint32_t size,
   TmtPulseTypes_candidate *output,
   uint32_t capacity,
-  bool include_specs
+  bool include_specs,
+  bool full_mode
 );
 
 typedef struct TmtPulseInterval_observation_s

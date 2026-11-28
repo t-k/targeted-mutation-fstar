@@ -8,6 +8,7 @@ docs.local/
 
 # Build & verification caches
 build/
+proof/lean/.lake/
 *.checked
 *.krml
 *.o

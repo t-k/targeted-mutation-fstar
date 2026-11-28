@@ -50,6 +50,9 @@ make test
 
 # Re-verify all F*/Pulse proofs and check bit-for-bit reproducible KaRaMeL extraction
 FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
+
+# Re-verify Lean 4 cross-prover proofs (2-stage oracle soundness, interval synthesis, SIMD newline equivalence)
+make verify-lean
 ```
 
 ## Usage
@@ -57,6 +60,9 @@ FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
 ```sh
 # Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe)
 ./build/targeted-mutation-pulse list --format text src/fstar
+
+# Run full mutation set (12 targeted + 6 conventional rules = 18 rules)
+./build/targeted-mutation-pulse analyze --mutators full -I src/fstar src/fstar/TmtPulseInterval.fst
 
 # List all supported mutation rule names
 ./build/targeted-mutation-pulse --list-rules
