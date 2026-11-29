@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.6.0"
+#define TMT_VERSION "0.7.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -61,6 +61,8 @@ typedef struct {
   bool no_fast_stage;
   bool full_mutators;
   bool checkpoint_reset_on_mismatch;
+  bool no_config;
+  bool audit_ignores;
 
   tmt_format format;
   uint32_t z3rlimit;
@@ -77,6 +79,7 @@ typedef struct {
   char fstar_args[1024];
   char test_cmd[1024];
   char after_abnormal_exit[1024];
+  char after_failed_trial[1024];
   char c_file[TMT_MAX_PATH];
   char c_test_cmd[1024];
   char since_rev[128];
@@ -154,6 +157,7 @@ typedef struct {
   bool infra_error;
   bool grace_exited;
   bool grace_escalated;
+  bool ignored_killable;
   bool unevaluated;
   int64_t witness_val;
   int64_t synthesized_threshold;
@@ -190,6 +194,7 @@ typedef struct {
 
 typedef struct {
   bool check_dependents;
+  bool audit_ignores;
   bool trace_baseline_failed;
   char trace_warning[512];
   bool incomplete;
@@ -255,6 +260,7 @@ size_t tmt_warn_unused_ignore_directives(const tmt_file_index *idx,
                                          const char *src_bytes, size_t src_len,
                                          FILE *err_out);
 void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, const char *reason);
+void tmt_run_after_failed_trial(const tmt_config *cfg, const char *mutant_id, const char *outcome);
 void tmt_utf8_truncate_inplace(char *s, size_t max_bytes);
 
 static inline bool tmt_rc_is_signal_or_crash(int rc) {
@@ -315,6 +321,7 @@ void tmt_json_escape(FILE *out, const char *s);
 
 /* config.c */
 void tmt_config_init(tmt_config *cfg);
+bool tmt_argv_has_no_config(int argc, char **argv);
 void tmt_config_load_project_file(tmt_config *cfg, const char *path);
 bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, size_t err_cap);
 void tmt_config_autodiscover(tmt_config *cfg);
@@ -331,6 +338,7 @@ void tmt_dep_graph_free(tmt_dep_graph *g);
 bool tmt_fstar_build_dep_graph(const tmt_config *cfg,
                                char files[][TMT_MAX_PATH], uint32_t file_count,
                                tmt_dep_graph *out_graph,
+                               int *abnormal_kind_out,
                                char *err, size_t err_cap);
 bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     char files[][TMT_MAX_PATH], uint32_t file_count,
@@ -367,7 +375,8 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const char *worker_dir,
                                   bool *test_failed, bool *timed_out,
                                   bool *grace_exited, bool *grace_escalated,
-                                  bool *abnormal_signal);
+                                  bool *abnormal_signal,
+                                  char *detail, size_t detail_cap);
 size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
                                 const char *scratch_dir,
                                 tmt_trace_entry *entries, size_t max_entries,

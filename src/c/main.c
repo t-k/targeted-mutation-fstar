@@ -69,7 +69,7 @@ static void run_single_trial(const tmt_config *cfg,
   out->mutant = *m;
   double t0 = tmt_now_ms();
 
-  if (m->cand.ignored) {
+  if (m->cand.ignored && !cfg->audit_ignores) {
     out->verdict = TmtPulseTypes_classify_verdict(true, false, false, false, false, false, false, false, false);
     out->duration_ms = tmt_now_ms() - t0;
     return;
@@ -104,7 +104,8 @@ static void run_single_trial(const tmt_config *cfg,
     bool test_failed = false, test_to = false, test_grace_ex = false, test_grace_esc = false, test_abn_sig = false;
     if (!tmt_c_run_test_cmd_on_mutant(cfg, m, src_bytes, src_len, worker_dir,
                                       &test_failed, &test_to,
-                                      &test_grace_ex, &test_grace_esc, &test_abn_sig)) {
+                                      &test_grace_ex, &test_grace_esc, &test_abn_sig,
+                                      out->detail, sizeof(out->detail))) {
       out->infra_error = true;
       snprintf(out->detail, sizeof(out->detail), "failed to prepare isolated Layer 2 workspace");
       out->verdict = 7;
@@ -116,11 +117,32 @@ static void run_single_trial(const tmt_config *cfg,
     if (test_to) {
       timed_out = true;
       tmt_run_after_abnormal_exit(cfg, m->finding_id, "timeout");
+      tmt_run_after_failed_trial(cfg, m->finding_id, "timeout");
     } else if (test_abn_sig) {
       tmt_run_after_abnormal_exit(cfg, m->finding_id, "signal");
+      tmt_run_after_failed_trial(cfg, m->finding_id, "signal");
+    } else if (test_failed) {
+      tmt_run_after_failed_trial(cfg, m->finding_id, "failed");
     }
     if (test_grace_ex) out->grace_exited = true;
     if (test_grace_esc) out->grace_escalated = true;
+  }
+
+  if (m->cand.ignored && cfg->audit_ignores) {
+    if (timed_out) {
+      out->verdict = 7;
+      out->duration_ms = tmt_now_ms() - t0;
+      return;
+    }
+    if (!out->proof_passed || out->test_failed) {
+      out->ignored_killable = true;
+      snprintf(out->detail, sizeof(out->detail),
+               "tmt:ignore hides killable mutation (killed by %s)",
+               !out->proof_passed ? "F* proof" : "Layer 2 test");
+    }
+    out->verdict = 8;
+    out->duration_ms = tmt_now_ms() - t0;
+    return;
   }
 
   if (!timed_out && proof_passed && trace_count > 0) {
@@ -296,10 +318,12 @@ int main(int argc, char **argv) {
   }
 #define cfg (*cfg_ptr)
   tmt_config_init(&cfg);
-  if (tmt_file_exists("targeted-mutation-fstar.json")) {
-    tmt_config_load_project_file(&cfg, "targeted-mutation-fstar.json");
-  } else if (tmt_file_exists("targeted-mutation-pulse.json")) {
-    tmt_config_load_project_file(&cfg, "targeted-mutation-pulse.json");
+  if (!tmt_argv_has_no_config(argc, argv)) {
+    if (tmt_file_exists("targeted-mutation-fstar.json")) {
+      tmt_config_load_project_file(&cfg, "targeted-mutation-fstar.json");
+    } else if (tmt_file_exists("targeted-mutation-pulse.json")) {
+      tmt_config_load_project_file(&cfg, "targeted-mutation-pulse.json");
+    }
   }
 
   char err[512] = "";
@@ -682,7 +706,8 @@ int main(int argc, char **argv) {
     }
   }
   char pcfg_bits[96];
-  int pcbl = snprintf(pcfg_bits, sizeof(pcfg_bits), "v5p:%u:%u:%d:%d:%d:%d",
+  int pcbl = snprintf(pcfg_bits, sizeof(pcfg_bits),
+                      cfg.audit_ignores ? "v6p-audit:%u:%u:%d:%d:%d:%d" : "v5p:%u:%u:%d:%d:%d:%d",
                       cfg.z3rlimit, cfg.timeout_sec,
                       cfg.fast_fn ? 1 : 0, cfg.no_fast_stage ? 1 : 0,
                       cfg.full_mutators ? 1 : 0, cfg.check_dependents ? 1 : 0);
@@ -755,7 +780,7 @@ int main(int argc, char **argv) {
   size_t remaining_layer2_trials = 0;
   if (!cfg.report_only) {
     for (size_t i = 0; i < mutant_count; i++) {
-      if (mutants[i].cand.ignored) continue;
+      if (mutants[i].cand.ignored && !cfg.audit_ignores) continue;
       const tmt_trial_result *prev = find_checkpoint_result(&checkpoint_done, mutants[i].finding_id);
       if (!prev) {
         remaining_proof_trials++;
@@ -850,12 +875,24 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.check_dependents) {
-      if (!tmt_fstar_build_dep_graph(&cfg, files, file_count, &dep_graph, err, sizeof(err))) {
-        emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count);
-        free(base_timings);
-        tmt_dep_graph_free(&dep_graph);
-        tmt_rm_rf(scratch_dir);
-        return 1;
+      int dep_abnormal_kind = 0;
+      if (!tmt_fstar_build_dep_graph(&cfg, files, file_count, &dep_graph, &dep_abnormal_kind, err, sizeof(err))) {
+#ifndef _WIN32
+        if (g_tmt_interrupted != 0) {
+          /* Interrupted during dep-graph: fall through to emit partial report & cleanup */
+        } else
+#endif
+        {
+          if (dep_abnormal_kind != 0) {
+            tmt_run_after_abnormal_exit(&cfg, "baseline-dep-graph",
+                                        dep_abnormal_kind == 1 ? "timeout" : "signal");
+          }
+          emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count);
+          free(base_timings);
+          tmt_dep_graph_free(&dep_graph);
+          tmt_rm_rf(scratch_dir);
+          return 1;
+        }
       }
       if (!cfg.quiet) {
         uint32_t max_rev = 0;
@@ -891,9 +928,14 @@ int main(int argc, char **argv) {
         if (base_timings && base_timing_count < TMT_MAX_FILES + 2 && l2_timing.file[0]) {
           base_timings[base_timing_count++] = l2_timing;
         }
-        if (l2_abnormal_kind != 0) {
+        if (l2_abnormal_kind == 1 || l2_abnormal_kind == 2) {
           tmt_run_after_abnormal_exit(&cfg, "baseline-test-cmd",
                                       l2_abnormal_kind == 1 ? "timeout" : "signal");
+        }
+        if (l2_abnormal_kind != 0) {
+          tmt_run_after_failed_trial(&cfg, "baseline-test-cmd",
+                                     l2_abnormal_kind == 1 ? "timeout" :
+                                     (l2_abnormal_kind == 2 ? "signal" : "failed"));
         }
         emit_baseline_failure_report(&cfg, "test-cmd", err, base_timings, base_timing_count, mutant_count);
         free(base_timings);
@@ -912,6 +954,7 @@ int main(int argc, char **argv) {
   tmt_report_meta report_meta;
   memset(&report_meta, 0, sizeof(report_meta));
   report_meta.check_dependents = cfg.check_dependents;
+  report_meta.audit_ignores = cfg.audit_ignores;
 
   tmt_trace_entry *trace_entries = (tmt_trace_entry *)calloc(4096, sizeof(tmt_trace_entry));
   size_t trace_count = 0;
@@ -943,6 +986,12 @@ int main(int argc, char **argv) {
 
   uint32_t workers = cfg.concurrency > 0 ? cfg.concurrency : 1;
   if (workers > mutant_count && mutant_count > 0) workers = (uint32_t)mutant_count;
+  if (workers > 1 && cfg.after_failed_trial[0] && !cfg.proof_only && cfg.test_cmd[0]) {
+    workers = 1;
+    if (!cfg.quiet) {
+      fprintf(stderr, "note: --after-failed-trial serializes execution to 1 worker to prevent reset hooks from racing with concurrent trials\n");
+    }
+  }
   bool any_infra_error = false;
   size_t evaluated_count = 0;
   int interrupted_sig = 0;
@@ -966,7 +1015,7 @@ int main(int argc, char **argv) {
         results.items[i] = *prev;
         results.items[i].mutant = mutants[i];
         evaluated_count++;
-      } else if (mutants[i].cand.ignored) {
+      } else if (mutants[i].cand.ignored && !cfg.audit_ignores) {
         results.items[i].mutant = mutants[i];
         results.items[i].verdict = 8;
         evaluated_count++;
@@ -1308,6 +1357,19 @@ int main(int argc, char **argv) {
     } else if (!cfg.quiet && (preserved > 0 || removed > 0)) {
       fprintf(stderr, "Baseline '%s' updated (preserved %zu out-of-scope, removed %zu)\n",
               cfg.baseline_out, preserved, removed);
+    }
+  }
+
+  for (size_t i = 0; i < results.count; i++) {
+    if (!results.items[i].unevaluated && results.items[i].ignored_killable) {
+      const char *by = !results.items[i].proof_passed ? "F* proof" : "Layer 2 test";
+      fprintf(stderr, "warning: tmt:ignore at %s:%u hides a killable mutation (%s: %s `%s` -> `%s`, killed by %s)\n",
+              results.items[i].mutant.file, results.items[i].mutant.cand.edit.line,
+              results.items[i].mutant.finding_id,
+              tmt_rule_name(results.items[i].mutant.cand.rule_id),
+              results.items[i].mutant.original_text,
+              results.items[i].mutant.replacement_text,
+              by);
     }
   }
 

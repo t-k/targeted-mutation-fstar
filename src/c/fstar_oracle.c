@@ -13,8 +13,10 @@
 #include <windows.h>
 #else
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -101,34 +103,94 @@ void tmt_dep_graph_free(tmt_dep_graph *g) {
   g->count = 0;
 }
 
+#ifndef _WIN32
+static bool append_dep_out(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
+  if (!*buf) return false;
+  if (*len + n + 1 > *cap) {
+    size_t ncap = *cap;
+    while (ncap < *len + n + 1) {
+      if (ncap >= 16777216) return false;
+      ncap *= 2;
+      if (ncap > 16777216) ncap = 16777216;
+    }
+    if (*len + n + 1 > ncap) return false;
+    char *nb = (char *)realloc(*buf, ncap);
+    if (!nb) return false;
+    *buf = nb;
+    *cap = ncap;
+  }
+  memcpy(*buf + *len, data, n);
+  *len += n;
+  (*buf)[*len] = '\0';
+  return true;
+}
+
+static void terminate_dep_pgroup(pid_t pid, uint32_t kill_grace_sec, int *status_out, bool *leader_exited) {
+  kill(-pid, SIGTERM);
+  double grace_end = tmt_now_ms() + (double)kill_grace_sec * 1000.0;
+  bool group_alive = true;
+  while (tmt_now_ms() < grace_end) {
+    if (!*leader_exited) {
+      pid_t wp = waitpid(pid, status_out, WNOHANG);
+      if (wp == pid || (wp < 0 && errno != EINTR)) *leader_exited = true;
+    }
+    if (*leader_exited && kill(-pid, 0) != 0 && errno == ESRCH) {
+      group_alive = false;
+      break;
+    }
+    struct timespec ts = {0, 10000000};
+    nanosleep(&ts, NULL);
+  }
+  if (group_alive || !*leader_exited) {
+    kill(-pid, SIGKILL);
+    if (!*leader_exited) {
+      while (waitpid(pid, status_out, 0) < 0 && errno == EINTR) {}
+      *leader_exited = true;
+    }
+  }
+}
+#endif
+
 /* Discover local project .fst dependencies in topological order using `fstar.exe --dep full`. */
 static uint32_t collect_topo_deps(const tmt_config *cfg,
                                   char target_files[][TMT_MAX_PATH], uint32_t target_count,
                                   char inc_dirs[][TMT_MAX_PATH], uint32_t inc_count,
                                   char ordered[][TMT_MAX_PATH], uint32_t max_ordered,
-                                  tmt_dep_graph *out_graph) {
+                                  tmt_dep_graph *out_graph,
+                                  int *abnormal_kind_out,
+                                  char *err_out, size_t err_cap) {
   if (out_graph) { out_graph->nodes = NULL; out_graph->count = 0; }
+  if (abnormal_kind_out) *abnormal_kind_out = 0;
+  if (err_out && err_cap > 0) err_out[0] = '\0';
 #ifdef _WIN32
   (void)cfg; (void)target_files; (void)target_count; (void)inc_dirs; (void)inc_count;
   (void)ordered; (void)max_ordered;
   return 0;
 #else
   int pfd[2];
+  int efd[2];
   if (pipe(pfd) != 0) return 0;
+  if (pipe(efd) != 0) {
+    close(pfd[0]); close(pfd[1]);
+    return 0;
+  }
   pid_t pid = fork();
   if (pid < 0) {
     close(pfd[0]); close(pfd[1]);
+    close(efd[0]); close(efd[1]);
     return 0;
   }
   if (pid == 0) {
     setpgid(0, 0);
     close(pfd[0]);
+    close(efd[0]);
     dup2(pfd[1], STDOUT_FILENO);
+    dup2(efd[1], STDERR_FILENO);
     close(pfd[1]);
+    close(efd[1]);
     int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       dup2(devnull, STDIN_FILENO);
-      dup2(devnull, STDERR_FILENO);
       close(devnull);
     }
     char *argv[256];
@@ -149,6 +211,194 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
   }
   setpgid(pid, pid);
   close(pfd[1]);
+  close(efd[1]);
+  fcntl(pfd[0], F_SETFL, O_NONBLOCK);
+  fcntl(efd[0], F_SETFL, O_NONBLOCK);
+
+  uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 6);
+  if (base_to == 0) base_to = 60;
+  double deadline = tmt_now_ms() + (double)base_to * 1000.0;
+
+  size_t out_buf_cap = 16384;
+  size_t out_buf_len = 0;
+  char *out_buf = (char *)malloc(out_buf_cap);
+  if (out_buf) out_buf[0] = '\0';
+  char dep_err[512] = "";
+  size_t dep_err_len = 0;
+  bool timed_out = false;
+  bool out_overflow = (out_buf == NULL);
+  bool stdout_eof = false;
+  int status = 0;
+  bool exited = false;
+
+  for (;;) {
+    char tmp[4096];
+    ssize_t r;
+    int chunks = 0;
+    while (!stdout_eof && chunks < 16) {
+      r = read(pfd[0], tmp, sizeof(tmp));
+      if (r > 0) {
+        chunks++;
+        if (!out_overflow && !append_dep_out(&out_buf, &out_buf_len, &out_buf_cap, tmp, (size_t)r)) {
+          out_overflow = true;
+        }
+      } else if (r == 0) {
+        stdout_eof = true;
+        break;
+      } else {
+        break;
+      }
+    }
+    chunks = 0;
+    while (chunks < 16 && (r = read(efd[0], tmp, sizeof(tmp))) > 0) {
+      chunks++;
+      if (dep_err_len + 1 < sizeof(dep_err)) {
+        size_t cp = (size_t)r;
+        if (dep_err_len + cp >= sizeof(dep_err)) cp = sizeof(dep_err) - 1 - dep_err_len;
+        memcpy(dep_err + dep_err_len, tmp, cp);
+        dep_err_len += cp;
+        dep_err[dep_err_len] = '\0';
+      }
+    }
+
+    if (out_overflow) {
+      terminate_dep_pgroup(pid, 0, &status, &exited);
+      close(pfd[0]);
+      close(efd[0]);
+      free(out_buf);
+      if (err_out && err_cap > 0) {
+        snprintf(err_out, err_cap, "fstar.exe --dep full output exceeded 16 MiB limit or ran out of memory");
+      }
+      return 0;
+    }
+
+    if (g_tmt_interrupted != 0) {
+      terminate_dep_pgroup(pid, 0, &status, &exited);
+      close(pfd[0]);
+      close(efd[0]);
+      free(out_buf);
+      return 0;
+    }
+
+    if (!exited) {
+      pid_t wp = waitpid(pid, &status, WNOHANG);
+      if (wp == pid) {
+        exited = true;
+      } else if (wp < 0 && errno != EINTR) {
+        exited = true;
+      }
+    }
+
+    if (exited) {
+      /* Drain remaining stdout/stderr until EOF or deadline */
+      int drain_rounds = 0;
+      while (!stdout_eof && drain_rounds < 256 && tmt_now_ms() < deadline && g_tmt_interrupted == 0) {
+        r = read(pfd[0], tmp, sizeof(tmp));
+        if (r > 0) {
+          if (!append_dep_out(&out_buf, &out_buf_len, &out_buf_cap, tmp, (size_t)r)) {
+            out_overflow = true;
+            break;
+          }
+          drain_rounds++;
+          continue;
+        } else if (r == 0) {
+          stdout_eof = true;
+          break;
+        } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+          struct timespec ts = {0, 2000000};
+          nanosleep(&ts, NULL);
+          drain_rounds++;
+        } else {
+          break;
+        }
+      }
+      for (int er = 0; er < 16; er++) {
+        r = read(efd[0], tmp, sizeof(tmp));
+        if (r <= 0) break;
+        if (dep_err_len + 1 < sizeof(dep_err)) {
+          size_t cp = (size_t)r;
+          if (dep_err_len + cp >= sizeof(dep_err)) cp = sizeof(dep_err) - 1 - dep_err_len;
+          memcpy(dep_err + dep_err_len, tmp, cp);
+          dep_err_len += cp;
+          dep_err[dep_err_len] = '\0';
+        }
+      }
+      break;
+    }
+
+    if (tmt_now_ms() >= deadline) {
+      timed_out = true;
+      terminate_dep_pgroup(pid, cfg->kill_grace_sec, &status, &exited);
+      break;
+    }
+
+    struct timespec ts = {0, 5000000};
+    nanosleep(&ts, NULL);
+  }
+  close(pfd[0]);
+  close(efd[0]);
+
+  if (out_overflow) {
+    if (err_out && err_cap > 0) {
+      snprintf(err_out, err_cap, "fstar.exe --dep full output exceeded 16 MiB limit or ran out of memory");
+    }
+    free(out_buf);
+    return 0;
+  }
+  if (!timed_out && g_tmt_interrupted == 0 && !stdout_eof && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+    terminate_dep_pgroup(pid, 0, &status, &exited);
+    if (err_out && err_cap > 0) {
+      snprintf(err_out, err_cap, "fstar.exe --dep full stdout was incomplete before EOF");
+    }
+    free(out_buf);
+    return 0;
+  }
+
+  if (timed_out) {
+    if (abnormal_kind_out) *abnormal_kind_out = 1;
+    if (err_out && err_cap > 0) {
+      snprintf(err_out, err_cap,
+               "F* dependency graph (fstar.exe --dep full) timed out after %us (increase with --baseline-timeout SEC)",
+               base_to);
+      tmt_utf8_truncate_inplace(err_out, err_cap - 1);
+    }
+    free(out_buf);
+    return 0;
+  }
+  if (g_tmt_interrupted != 0) {
+    free(out_buf);
+    return 0;
+  }
+  if (WIFSIGNALED(status)) {
+    if (abnormal_kind_out) *abnormal_kind_out = 2;
+    if (err_out && err_cap > 0) {
+      snprintf(err_out, err_cap,
+               "F* dependency graph (fstar.exe --dep full) killed by signal %d",
+               WTERMSIG(status));
+    }
+    free(out_buf);
+    return 0;
+  }
+  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+    if (err_out && err_cap > 0) {
+      char *nl = strchr(dep_err, '\n');
+      if (nl) *nl = '\0';
+      size_t el = strlen(dep_err);
+      while (el > 0 && (dep_err[el - 1] == '\r' || dep_err[el - 1] == ' ')) dep_err[--el] = '\0';
+      tmt_utf8_truncate_inplace(dep_err, 200);
+      int ec = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+      if (dep_err[0]) {
+        snprintf(err_out, err_cap,
+                 "fstar.exe --dep full failed (exit %d): %s", ec, dep_err);
+      } else {
+        snprintf(err_out, err_cap,
+                 "fstar.exe --dep full failed (exit %d)", ec);
+      }
+      tmt_utf8_truncate_inplace(err_out, err_cap - 1);
+    }
+    free(out_buf);
+    return 0;
+  }
 
   typedef struct {
     char path[TMT_MAX_PATH];
@@ -161,12 +411,21 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
   dep_node *nodes = (dep_node *)calloc(max_nodes, sizeof(dep_node));
   uint32_t node_count = 0;
 
-  FILE *fp = fdopen(pfd[0], "r");
-  if (fp && nodes) {
-    char line[8192];
+  if (out_buf && out_buf_len > 0 && nodes) {
     uint32_t cur_mod_idx = UINT32_MAX;
     bool in_continuation = false;
-    while (fgets(line, sizeof(line), fp)) {
+    char *cursor = out_buf;
+    char *buf_end = out_buf + out_buf_len;
+    while (cursor < buf_end) {
+      char *nl = (char *)memchr(cursor, '\n', (size_t)(buf_end - cursor));
+      char *line = cursor;
+      if (nl) {
+        *nl = '\0';
+        cursor = nl + 1;
+      } else {
+        cursor = buf_end;
+      }
+
       /* Detect trailing backslash continuation before mutating line */
       size_t llen = strlen(line);
       while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r' ||
@@ -252,23 +511,8 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
       }
       in_continuation = next_cont;
     }
-    fclose(fp);
-  } else {
-    close(pfd[0]);
   }
-  int status = 0;
-  if (g_tmt_interrupted != 0) {
-    kill(-pid, SIGTERM);
-    kill(-pid, SIGKILL);
-    waitpid(pid, &status, 0);
-    free(nodes);
-    return 0;
-  }
-  waitpid(pid, &status, 0);
-  if (g_tmt_interrupted != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-    free(nodes);
-    return 0;
-  }
+  free(out_buf);
 
   uint32_t out_count = 0;
   if (nodes && node_count > 0) {
@@ -315,8 +559,10 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
 bool tmt_fstar_build_dep_graph(const tmt_config *cfg,
                                char files[][TMT_MAX_PATH], uint32_t file_count,
                                tmt_dep_graph *out_graph,
+                               int *abnormal_kind_out,
                                char *err, size_t err_cap) {
   if (out_graph) { out_graph->nodes = NULL; out_graph->count = 0; }
+  if (abnormal_kind_out) *abnormal_kind_out = 0;
 #ifdef _WIN32
   (void)cfg; (void)files; (void)file_count;
   snprintf(err, err_cap, "--check-dependents is not yet supported on Windows");
@@ -382,12 +628,19 @@ bool tmt_fstar_build_dep_graph(const tmt_config *cfg,
     snprintf(err, err_cap, "out of memory ordering dependency graph");
     return false;
   }
+  char dep_err[512] = "";
   uint32_t n = collect_topo_deps(cfg, all_fst, all_count, inc_dirs, inc_count,
-                                 ordered, TMT_MAX_FILES, out_graph);
+                                 ordered, TMT_MAX_FILES, out_graph,
+                                 abnormal_kind_out, dep_err, sizeof(dep_err));
   free(ordered);
   free(all_fst);
   if (n == 0 || !out_graph || out_graph->count == 0) {
-    snprintf(err, err_cap, "failed to build F* module dependency graph for --check-dependents (fstar.exe --dep full failed)");
+    if (dep_err[0]) {
+      snprintf(err, err_cap, "failed to build F* module dependency graph for --check-dependents: %s", dep_err);
+    } else {
+      snprintf(err, err_cap, "failed to build F* module dependency graph for --check-dependents (fstar.exe --dep full failed)");
+    }
+    if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
     return false;
   }
   return true;
@@ -426,8 +679,16 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
 
   /* Resolve local dependencies in topological order so sibling .checked files are cached! */
   char build_order[TMT_MAX_FILES][TMT_MAX_PATH];
+  int dep_abnormal = 0;
+  char dep_err[512] = "";
   uint32_t build_count = collect_topo_deps(cfg, files, file_count, inc_dirs, inc_count,
-                                           build_order, TMT_MAX_FILES, out_graph);
+                                           build_order, TMT_MAX_FILES, out_graph,
+                                           &dep_abnormal, dep_err, sizeof(dep_err));
+  if (dep_abnormal != 0) {
+    if (abnormal_kind_out) *abnormal_kind_out = dep_abnormal;
+    snprintf(err, err_cap, "%s", dep_err[0] ? dep_err : "F* dependency discovery failed abnormally");
+    return false;
+  }
   if (build_count == 0) {
     for (uint32_t i = 0; i < file_count; i++) {
       snprintf(build_order[build_count++], TMT_MAX_PATH, "%s", files[i]);
@@ -803,8 +1064,8 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
 #ifndef _WIN32
       if (grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif
-      snprintf(detail, detail_cap, "F* verification timed out after %us%s", cfg->timeout_sec,
-               (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
+      snprintf(detail, detail_cap, "F* verification timed out after %us (stage 1: --admit_except%s)", cfg->timeout_sec,
+               (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
       return true;
     }
     if (format_fstar_infra_rc(rc, NULL, detail, detail_cap)) {
@@ -834,8 +1095,8 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
 #ifndef _WIN32
     if (grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif
-    snprintf(detail, detail_cap, "F* verification timed out after %us%s", cfg->timeout_sec,
-             (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
+    snprintf(detail, detail_cap, "F* verification timed out after %us (stage 2: full module%s)", cfg->timeout_sec,
+             (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
     return true;
   }
   if (format_fstar_infra_rc(rc, NULL, detail, detail_cap)) {
@@ -905,8 +1166,8 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
 #ifndef _WIN32
         if (grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif
-        snprintf(detail, detail_cap, "dependent module %s timed out after %us%s", dep_base, cfg->timeout_sec,
-                 (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
+        snprintf(detail, detail_cap, "dependent module %s timed out after %us (stage 3: --check-dependents%s)", dep_base, cfg->timeout_sec,
+                 (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
         return true;
       }
       if (format_fstar_infra_rc(rc, dep_base, detail, detail_cap)) {

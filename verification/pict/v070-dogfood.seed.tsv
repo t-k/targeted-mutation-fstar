@@ -1,0 +1,8 @@
+AuditIgnores	AfterFailedTrial	TimeoutStage	ConfigMode	OutputFormat
+Off	Unset	None	DefaultFile	Json
+OnKilledByProof	Unset	None	NoConfigFile	Json
+OnKilledByTest	OnTestFail	None	NoConfigFlag	Text
+OnEquivalent	Unset	Layer1Stage1	NoConfigFile	Json
+Off	OnTestTimeout	Layer2TestCmd	DefaultFile	Json
+Off	OnHookFail	TraceBaseline	NoConfigFlag	Text
+Off	Unset	Layer1Stage2	NoConfigFile	Sarif

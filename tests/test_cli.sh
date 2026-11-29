@@ -405,7 +405,7 @@ with open(fake_esc, "w") as f:
     f.write(
         "#!/bin/sh\n"
         "for a in \"$@\"; do\n"
-        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
         "done\n"
         "trap \"\" TERM\n"
         "sleep 10\n"
@@ -475,7 +475,7 @@ with open(fake_crash, "w") as f:
     f.write(
         "#!/bin/sh\n"
         "for a in \"$@\"; do\n"
-        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
         "done\n"
         "kill -9 $$\n"
     )
@@ -509,7 +509,7 @@ with open(fake_grace_exit, "w") as f:
     f.write(
         "#!/bin/sh\n"
         "for a in \"$@\"; do\n"
-        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
         "done\n"
         "trap \"exit 0\" TERM\n"
         "sleep 10\n"
@@ -557,6 +557,9 @@ fake_multi_base = os.path.join(scratch, "fake_multi_base.sh")
 with open(fake_multi_base, "w") as f:
     f.write(
         "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
+        "done\n"
         "for a in \"$@\"; do\n"
         "  case \"$a\" in\n"
         "    *B_slow.fst) sleep 5 ;;\n"
@@ -618,7 +621,7 @@ with open(fake_exit134, "w") as f:
     f.write(
         "#!/bin/sh\n"
         "for a in \"$@\"; do\n"
-        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
         "done\n"
         "exit 134\n"
     )
@@ -660,6 +663,209 @@ assert res_sc.returncode == 0, res_sc.stderr
 assert "unused tmt:ignore" not in res_sc.stderr, res_sc.stderr
 
 print("PASS: v0.6.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
+echo "=== CLI Test 8: v0.7.0 dogfood fixes (--audit-ignores, --after-failed-trial, stage timeout detail, --no-config, dep-graph timeout/stderr) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+# 1. --audit-ignores catches tmt:ignore hiding a mutation killed by F* proof (and does not collide with normal checkpoint)
+fake_kill_fstar = os.path.join(scratch, "fake_kill_fstar_v070.sh")
+with open(fake_kill_fstar, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
+        "done\n"
+        "echo \"proof rejected\" >&2\n"
+        "exit 1\n"
+    )
+os.chmod(fake_kill_fstar, 0o755)
+
+ign_fst = os.path.join(scratch, "IgnAudit.fst")
+with open(ign_fst, "w") as f:
+    f.write(
+        "module IgnAudit\n"
+        "let f (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary:>]\n"
+    )
+
+cp_v070 = os.path.join(scratch, "cp_v070.jsonl")
+res_norm = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_kill_fstar,
+    "--checkpoint", cp_v070, "--only-rule", "infix-cmp-boundary/v1", "-j", "1", ign_fst
+], capture_output=True, text=True)
+assert res_norm.returncode == 0, res_norm.stderr
+d_norm = json.loads(res_norm.stdout)
+assert d_norm["summary"]["ignored"] == 1, d_norm
+assert "ignoredKillable" not in d_norm["summary"], d_norm
+
+res_aud = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_kill_fstar,
+    "--audit-ignores", "--checkpoint", cp_v070, "--only-rule", "infix-cmp-boundary/v1", "-j", "1", ign_fst
+], capture_output=True, text=True)
+assert res_aud.returncode == 0, res_aud.stderr
+d_aud = json.loads(res_aud.stdout)
+assert d_aud["summary"]["ignored"] == 1, d_aud
+assert d_aud["summary"]["ignoredKillable"] == 1, d_aud
+assert d_aud["results"][0].get("ignoredKillable") is True, d_aud
+assert "hides a killable mutation" in res_aud.stderr and "killed by F* proof" in res_aud.stderr, res_aud.stderr
+
+# 2. --audit-ignores + Layer 2 --test-cmd catches tmt:ignore hiding a mutation killed by Layer 2 test
+fake_ok_fstar = os.path.join(scratch, "fake_ok_fstar_v070.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+
+aft_log = os.path.join(scratch, "aft_v070.log")
+res_aud_l2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--audit-ignores", "--only-rule", "infix-cmp-boundary/v1", "-j", "1",
+    "--test-cmd", "if grep -q \"x > 18\" \"$TMT_MUTANT_FILE\"; then exit 1; fi; exit 0",
+    "--after-failed-trial", f"echo \"$TMT_MUTANT_ID:$TMT_TRIAL_OUTCOME\" >> \"{aft_log}\"",
+    ign_fst
+], capture_output=True, text=True)
+assert res_aud_l2.returncode == 0, res_aud_l2.stderr
+d_aud_l2 = json.loads(res_aud_l2.stdout)
+assert d_aud_l2["summary"]["ignoredKillable"] == 1, d_aud_l2
+assert "killed by Layer 2 test" in res_aud_l2.stderr, res_aud_l2.stderr
+aft_lines = open(aft_log).read().strip().splitlines()
+assert len(aft_lines) == 1 and aft_lines[0].endswith(":failed"), aft_lines
+
+# 3. Layer 1 stage 1 timeout detail includes stage breakdown
+fake_slow_fstar = os.path.join(scratch, "fake_slow_fstar_v070.sh")
+with open(fake_slow_fstar, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
+        "done\n"
+        "sleep 5\n"
+    )
+os.chmod(fake_slow_fstar, 0o755)
+res_st1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_slow_fstar,
+    "--timeout", "1", "--kill-grace", "1", "-j", "1",
+    "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_st1.returncode == 0, res_st1.stderr
+d_st1 = json.loads(res_st1.stdout)
+assert d_st1["summary"]["timeout"] == 1, d_st1
+assert "stage 1: --admit_except" in d_st1["results"][0].get("detail", ""), d_st1
+
+# 3b. --audit-ignores timeout reports verdict=timeout, triggers --fail-on-timeout (exit 2), and preserves detail in --report-only
+cp_aud_to = os.path.join(scratch, "cp_aud_to_v070.jsonl")
+res_aud_to = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_slow_fstar,
+    "--audit-ignores", "--timeout", "1", "--kill-grace", "1", "--fail-on-timeout",
+    "--checkpoint", cp_aud_to, "--only-rule", "infix-cmp-boundary/v1", "-j", "1", ign_fst
+], capture_output=True, text=True)
+assert res_aud_to.returncode == 2, (res_aud_to.returncode, res_aud_to.stderr)
+d_aud_to = json.loads(res_aud_to.stdout)
+assert d_aud_to["summary"]["timeout"] == 1 and d_aud_to["summary"]["ignored"] == 0, d_aud_to
+assert "stage 1: --admit_except" in d_aud_to["results"][0].get("detail", ""), d_aud_to
+
+res_aud_ro = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--audit-ignores",
+    "--timeout", "1", "--checkpoint", cp_aud_to, "--report-only",
+    "--only-rule", "infix-cmp-boundary/v1", ign_fst
+], capture_output=True, text=True)
+assert res_aud_ro.returncode == 0, res_aud_ro.stderr
+d_aud_ro = json.loads(res_aud_ro.stdout)
+assert d_aud_ro["summary"]["timeout"] == 1, d_aud_ro
+assert "stage 1: --admit_except" in d_aud_ro["results"][0].get("detail", ""), d_aud_ro
+
+# 4. --no-config bypasses targeted-mutation-fstar.json in cwd
+cfg_dir = os.path.join(scratch, "noconfig_dir")
+os.makedirs(cfg_dir, exist_ok=True)
+with open(os.path.join(cfg_dir, "targeted-mutation-fstar.json"), "w") as f:
+    json.dump({"unknownKeyForNoConfigTest": True, "exclude": ["*.fst"]}, f)
+sub_fst = os.path.join(cfg_dir, "Sub.fst")
+with open(sub_fst, "w") as f:
+    f.write("module Sub\nlet g (x: int) : bool = x >= 10\n")
+
+res_with_cfg = subprocess.run([bin_path, "list", "--format", "json", "Sub.fst"], cwd=cfg_dir, capture_output=True, text=True)
+assert res_with_cfg.returncode == 1, res_with_cfg.stderr
+assert "unknownKeyForNoConfigTest" in res_with_cfg.stderr, res_with_cfg.stderr
+
+res_no_cfg = subprocess.run([bin_path, "list", "--no-config", "--format", "json", "Sub.fst"], cwd=cfg_dir, capture_output=True, text=True)
+assert res_no_cfg.returncode == 0, res_no_cfg.stderr
+assert "unknownKeyForNoConfigTest" not in res_no_cfg.stderr, res_no_cfg.stderr
+assert json.loads(res_no_cfg.stdout)["count"] >= 1
+
+# --exclude --no-config must treat --no-config as a pattern value, NOT disable config loading
+res_val_cfg = subprocess.run([bin_path, "list", "--exclude", "--no-config", "--format", "json", "Sub.fst"], cwd=cfg_dir, capture_output=True, text=True)
+assert res_val_cfg.returncode == 1, res_val_cfg.stderr
+assert "unknownKeyForNoConfigTest" in res_val_cfg.stderr, res_val_cfg.stderr
+
+# 5. --check-dependents dep-graph failure surfaces stderr excerpt and timeout honors --baseline-timeout + --after-abnormal-exit
+fake_dep_fail = os.path.join(scratch, "fake_dep_fail_v070.sh")
+with open(fake_dep_fail, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--dep\" ]; then echo \"dep-parse-boom-99\" >&2; exit 2; fi\n"
+        "done\n"
+        "exit 0\n"
+    )
+os.chmod(fake_dep_fail, 0o755)
+res_df = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_dep_fail,
+    "--check-dependents", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_df.returncode == 1, res_df.stderr
+d_df = json.loads(res_df.stdout)
+assert d_df.get("evaluation") == "baseline-failed" and d_df.get("baselineStage") == "dep-graph", d_df
+assert "dep-parse-boom-99" in d_df.get("baselineError", ""), d_df
+
+fake_dep_slow = os.path.join(scratch, "fake_dep_slow_v070.sh")
+with open(fake_dep_slow, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--dep\" ]; then sleep 5; exit 0; fi\n"
+        "done\n"
+        "exit 0\n"
+    )
+os.chmod(fake_dep_slow, 0o755)
+dep_hook_log = os.path.join(scratch, "dep_hook_v070.log")
+res_dt = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_dep_slow,
+    "--check-dependents", "--baseline-timeout", "1", "--kill-grace", "1",
+    "--after-abnormal-exit", f"echo \"$TMT_MUTANT_ID:$TMT_ABNORMAL_REASON\" >> \"{dep_hook_log}\"",
+    "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_dt.returncode == 1, res_dt.stderr
+d_dt = json.loads(res_dt.stdout)
+assert d_dt.get("evaluation") == "baseline-failed" and d_dt.get("baselineStage") == "fstar", d_dt
+assert "--baseline-timeout" in d_dt.get("baselineError", ""), d_dt
+dep_hook_lines = open(dep_hook_log).read().strip().splitlines()
+assert "baseline:timeout" in dep_hook_lines, dep_hook_lines
+
+# 5b. With --cache-dir (skipping baseline cache build), dep-graph timeout reports baselineStage=dep-graph and baseline-dep-graph:timeout
+cache_dir_v070 = os.path.join(scratch, "empty_cache_v070")
+os.makedirs(cache_dir_v070, exist_ok=True)
+dep_hook_log2 = os.path.join(scratch, "dep_hook2_v070.log")
+res_dt2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_dep_slow,
+    "--cache-dir", cache_dir_v070, "--check-dependents", "--baseline-timeout", "1", "--kill-grace", "1",
+    "--after-abnormal-exit", f"echo \"$TMT_MUTANT_ID:$TMT_ABNORMAL_REASON\" >> \"{dep_hook_log2}\"",
+    "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_dt2.returncode == 1, res_dt2.stderr
+d_dt2 = json.loads(res_dt2.stdout)
+assert d_dt2.get("evaluation") == "baseline-failed" and d_dt2.get("baselineStage") == "dep-graph", d_dt2
+assert "--baseline-timeout" in d_dt2.get("baselineError", ""), d_dt2
+dep_hook_lines2 = open(dep_hook_log2).read().strip().splitlines()
+assert "baseline-dep-graph:timeout" in dep_hook_lines2, dep_hook_lines2
+
+print("PASS: v0.7.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
 echo "ALL CLI INTEGRATION TESTS PASSED"

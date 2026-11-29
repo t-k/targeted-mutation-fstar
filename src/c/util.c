@@ -1643,26 +1643,38 @@ static char *build_win_env_block(const char *k1, const char *v1, const char *k2,
 }
 
 static int run_win_hook_with_env(const char *cmd, const char *cwd,
-                                 const char *mid, const char *rsn,
+                                 const char *mid, const char *env_key, const char *rsn,
                                  uint32_t timeout_sec, bool *timed_out) {
   if (timed_out) *timed_out = false;
   char cmdline[1600];
   snprintf(cmdline, sizeof(cmdline), "cmd.exe /c %s", cmd);
-  char *env_block = build_win_env_block("TMT_MUTANT_ID", mid, "TMT_ABNORMAL_REASON", rsn);
+  char *env_block = build_win_env_block("TMT_MUTANT_ID", mid, env_key, rsn);
+  if (!env_block) return -1;
   STARTUPINFOA si;
   memset(&si, 0, sizeof(si));
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi;
   memset(&pi, 0, sizeof(pi));
   HANDLE job = CreateJobObjectA(NULL, NULL);
+  if (!job) {
+    free(env_block);
+    return -1;
+  }
   if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
                       env_block, (cwd && cwd[0]) ? cwd : NULL, &si, &pi)) {
     free(env_block);
-    if (job) CloseHandle(job);
+    CloseHandle(job);
     return -1;
   }
   free(env_block);
-  if (job) AssignProcessToJobObject(job, pi.hProcess);
+  if (!AssignProcessToJobObject(job, pi.hProcess)) {
+    TerminateProcess(pi.hProcess, 1);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(job);
+    return -1;
+  }
   ResumeThread(pi.hThread);
   DWORD wr = WaitForSingleObject(pi.hProcess, timeout_sec * 1000UL);
   if (wr == WAIT_TIMEOUT) {
@@ -1680,10 +1692,12 @@ static int run_win_hook_with_env(const char *cmd, const char *cwd,
 }
 #endif
 
-void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, const char *reason) {
-  if (!cfg || !cfg->after_abnormal_exit[0]) return;
+static void run_lifecycle_hook(const tmt_config *cfg, const char *cmd,
+                               const char *flag_name, const char *env_key,
+                               const char *mutant_id, const char *val, const char *val_label) {
+  if (!cfg || !cmd || !cmd[0]) return;
   const char *mid = (mutant_id && mutant_id[0]) ? mutant_id : "unknown";
-  const char *rsn = (reason && reason[0]) ? reason : "abnormal";
+  const char *v = (val && val[0]) ? val : "unknown";
   uint32_t hook_to = cfg->kill_grace_sec + 10;
   if (hook_to < 10) hook_to = 10;
   if (hook_to > 60) hook_to = 60;
@@ -1691,30 +1705,44 @@ void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, c
   char hook_err[256] = "";
   int rc = 0;
 #ifdef _WIN32
-  rc = run_win_hook_with_env(cfg->after_abnormal_exit, cfg->work_root, mid, rsn, hook_to, &hook_to_flag);
+  rc = run_win_hook_with_env(cmd, cfg->work_root, mid, env_key, v, hook_to, &hook_to_flag);
 #else
   char wrapped[1536];
-  snprintf(wrapped, sizeof(wrapped), "export TMT_ABNORMAL_REASON='%s'; %s", rsn, cfg->after_abnormal_exit);
+  snprintf(wrapped, sizeof(wrapped), "export %s='%s'; %s", env_key, v, cmd);
   rc = tmt_run_shell_timeout_capture(wrapped, cfg->work_root,
                                      "TMT_MUTANT_ID", mid,
                                      hook_to, cfg->kill_grace_sec, &hook_to_flag,
                                      hook_err, sizeof(hook_err));
 #endif
   if (hook_to_flag) {
-    fprintf(stderr, "warning: --after-abnormal-exit hook timed out after %us (mutant=%s, reason=%s)\n",
-            hook_to, mid, rsn);
+    fprintf(stderr, "warning: %s hook timed out after %us (mutant=%s, %s=%s)\n",
+            flag_name, hook_to, mid, val_label, v);
   } else if (rc != 0) {
     size_t el = strlen(hook_err);
     while (el > 0 && (hook_err[el - 1] == '\n' || hook_err[el - 1] == '\r')) hook_err[--el] = '\0';
     tmt_utf8_truncate_inplace(hook_err, 160);
     if (hook_err[0]) {
-      fprintf(stderr, "warning: --after-abnormal-exit hook exited %d (mutant=%s, reason=%s): %s\n",
-              rc, mid, rsn, hook_err);
+      fprintf(stderr, "warning: %s hook exited %d (mutant=%s, %s=%s): %s\n",
+              flag_name, rc, mid, val_label, v, hook_err);
     } else {
-      fprintf(stderr, "warning: --after-abnormal-exit hook exited %d (mutant=%s, reason=%s)\n",
-              rc, mid, rsn);
+      fprintf(stderr, "warning: %s hook exited %d (mutant=%s, %s=%s)\n",
+              flag_name, rc, mid, val_label, v);
     }
   }
+}
+
+void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, const char *reason) {
+  if (!cfg || !cfg->after_abnormal_exit[0]) return;
+  run_lifecycle_hook(cfg, cfg->after_abnormal_exit, "--after-abnormal-exit",
+                     "TMT_ABNORMAL_REASON", mutant_id,
+                     (reason && reason[0]) ? reason : "abnormal", "reason");
+}
+
+void tmt_run_after_failed_trial(const tmt_config *cfg, const char *mutant_id, const char *outcome) {
+  if (!cfg || !cfg->after_failed_trial[0]) return;
+  run_lifecycle_hook(cfg, cfg->after_failed_trial, "--after-failed-trial",
+                     "TMT_TRIAL_OUTCOME", mutant_id,
+                     (outcome && outcome[0]) ? outcome : "failed", "outcome");
 }
 
 static bool ends_with(const char *s, const char *suffix) {

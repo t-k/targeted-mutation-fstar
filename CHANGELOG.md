@@ -2,6 +2,20 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.7.0] - 2026-11-30
+
+### Added
+
+- **Killable `tmt:ignore` auditing (`--audit-ignores`, config `auditIgnores`)**: Evaluates `tmt:ignore`-annotated candidates instead of skipping them, warns on `stderr` whenever a `tmt:ignore` hides a mutation that F\* proofs or Layer 2 tests already kill, and reports `"ignoredKillable"` in JSON/text output and JSONL checkpoints (included in the `v6p` checkpoint fingerprint so normal and audited runs never collide).
+- **Failed-trial reset hook (`--after-failed-trial CMD`, config `afterFailedTrial`)**: Runs a user-configured reset hook whenever a Layer 2 `--test-cmd` trial (or baseline pre-check) exits non-zero, times out, or crashes, passing `TMT_MUTANT_ID` and `TMT_TRIAL_OUTCOME` (`failed`, `timeout`, or `signal`) in the child environment on both POSIX and Windows.
+- **Stage-aware timeout diagnostics**: Timeout `detail` messages now identify which phase timed out — Layer 1 `stage 1: --admit_except`, `stage 2: full module`, `stage 3: --check-dependents`, or Layer 2 `--test-cmd` with separate `setup` and `exec` durations.
+- **Project config bypass (`--no-config`)**: Allows ignoring `targeted-mutation-fstar.json` / `targeted-mutation-pulse.json` for a single CLI run without editing or removing the file.
+
+### Fixed
+
+- **Baseline timeout & diagnostics for C trace and dependency graph**: Honors `--baseline-timeout` in both `--c-test-cmd` operand-trace baseline and `fstar.exe --dep full` dependency-graph construction, captures stderr excerpts from failed `--dep full` runs into `baselineError`, names `--baseline-timeout SEC` on timeouts, and invokes `--after-abnormal-exit` on timeouts or signal crashes.
+- **Documentation**: Documented mid-run parent-session caveats for `--after-abnormal-exit`, Layer 2 external-state idempotency / `--after-failed-trial`, `--audit-ignores`, `--no-config`, and formatter-safe `(* tmt:ignore[...] ... *)` placement in `README.md`.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

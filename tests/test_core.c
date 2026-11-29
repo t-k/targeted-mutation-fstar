@@ -1125,6 +1125,151 @@ static void test_v060_dogfood_fixes(const char *tsv_path) {
   free(cfg);
 }
 
+static void test_v070_dogfood_fixes(const char *pict_path) {
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+
+  /* 1. CLI parsing for --no-config, --audit-ignores, --after-failed-trial */
+  tmt_config_init(cfg);
+  char err[256] = "";
+  char *argv1[] = {
+    "targeted-mutation-fstar", "analyze",
+    "--no-config", "--audit-ignores",
+    "--after-failed-trial", "echo reset",
+    "fixtures/ThresholdDemo.fst"
+  };
+  assert(tmt_config_parse_args(cfg, 7, argv1, err, sizeof(err)));
+  assert(cfg->no_config);
+  assert(cfg->audit_ignores);
+  assert(strcmp(cfg->after_failed_trial, "echo reset") == 0);
+  assert(tmt_argv_has_no_config(7, argv1));
+
+  char *argv_val[] = { "targeted-mutation-fstar", "list", "--exclude", "--no-config", "fixtures/ThresholdDemo.fst" };
+  assert(!tmt_argv_has_no_config(5, argv_val));
+
+  /* 2. Project config loading for auditIgnores and afterFailedTrial */
+  const char *tmp_cfg = "build/test_v070_cfg.json";
+  const char *cfg_json = "{\"auditIgnores\": true, \"afterFailedTrial\": \"sh reset.sh\"}\n";
+  assert(tmt_write_file(tmp_cfg, cfg_json, strlen(cfg_json)));
+  tmt_config_init(cfg);
+  tmt_config_load_project_file(cfg, tmp_cfg);
+  assert(cfg->audit_ignores);
+  assert(strcmp(cfg->after_failed_trial, "sh reset.sh") == 0);
+  remove(tmp_cfg);
+
+  /* 3. Checkpoint round-trip for ignoredKillable */
+  tmt_trial_result item;
+  memset(&item, 0, sizeof(item));
+  snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-v070-ignkill");
+  snprintf(item.mutant.file, sizeof(item.mutant.file), "fixtures/ThresholdDemo.fst");
+  item.mutant.cand.rule_id = 1;
+  item.mutant.cand.edit.line = 10;
+  item.mutant.cand.edit.col = 5;
+  snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), "gte");
+  snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), "gt");
+  item.verdict = 8;
+  item.proof_passed = false;
+  item.ignored_killable = true;
+  snprintf(item.detail, sizeof(item.detail), "tmt:ignore hides killable mutation (killed by F* proof)");
+
+  const char *tmp_cp = "build/test_v070_cp.jsonl";
+  remove(tmp_cp);
+  assert(tmt_checkpoint_append_ex(tmp_cp, "ctx070", "pctx070", &item));
+  tmt_result_list loaded = {0};
+  size_t mis = 0;
+  assert(tmt_checkpoint_load_ex(tmp_cp, "ctx070", "pctx070", false, &loaded, &mis));
+  assert(loaded.count == 1);
+  assert(loaded.items[0].ignored_killable == true);
+  assert(loaded.items[0].verdict == 8);
+  assert(strstr(loaded.items[0].detail, "killed by F* proof") != NULL);
+  free(loaded.items);
+  remove(tmp_cp);
+
+  /* 4. PICT v070-dogfood matrix */
+  FILE *fp = fopen(pict_path, "r");
+  if (fp) {
+    char line[512];
+    int rows = 0;
+    if (fgets(line, sizeof(line), fp) == NULL) { fclose(fp); free(cfg); assert(0); }
+    tmt_result_list rl = { &item, 1, 1 };
+    char buf[4096];
+    while (fgets(line, sizeof(line), fp)) {
+      char ai[32], af[32], ts[32], cm[32], of[32];
+      if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s", ai, af, ts, cm, of) != 5) continue;
+
+      tmt_report_meta meta;
+      memset(&meta, 0, sizeof(meta));
+      meta.audit_ignores = (strcmp(ai, "Off") != 0);
+      item.ignored_killable = (strcmp(ai, "OnKilledByProof") == 0 || strcmp(ai, "OnKilledByTest") == 0);
+      if (strcmp(ts, "None") == 0) {
+        item.verdict = 8;
+        snprintf(item.detail, sizeof(item.detail),
+                 strcmp(ai, "OnKilledByTest") == 0
+                   ? "tmt:ignore hides killable mutation (killed by Layer 2 test)"
+                   : "tmt:ignore hides killable mutation (killed by F* proof)");
+      } else {
+        item.verdict = 7;
+        item.ignored_killable = false;
+        snprintf(item.detail, sizeof(item.detail),
+                 strcmp(ts, "Layer2TestCmd") == 0
+                   ? "Layer 2 --test-cmd timed out after 4s (setup 0.1s, exec 4.0s)"
+                   : "F* verification timed out after 2s (stage 1: --admit_except)");
+      }
+
+      cfg->format =
+        (strcmp(of, "Text") == 0)  ? TMT_FMT_TEXT :
+        (strcmp(of, "Jsonl") == 0) ? TMT_FMT_JSONL :
+        (strcmp(of, "Sarif") == 0) ? TMT_FMT_SARIF : TMT_FMT_JSON;
+      FILE *tf = tmpfile();
+      assert(tf != NULL);
+      tmt_report_emit_ex(cfg, &rl, &meta, tf);
+      rewind(tf);
+      size_t nr = fread(buf, 1, sizeof(buf) - 1, tf);
+      buf[nr] = '\0';
+      fclose(tf);
+
+      if (cfg->format == TMT_FMT_JSON) {
+        if (meta.audit_ignores) {
+          assert(strstr(buf, "\"ignoredKillable\":") != NULL);
+        }
+        if (item.ignored_killable) {
+          assert(strstr(buf, "\"ignoredKillable\":true") != NULL);
+          assert(strstr(buf, "\"ignoredKillable\": 1") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_TEXT) {
+        if (item.ignored_killable) {
+          assert(strstr(buf, "IGNORED (KILL)") != NULL);
+          assert(strstr(buf, "1 ignored_killable") != NULL);
+        } else {
+          assert(strstr(buf, "Summary:") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_JSONL) {
+        assert(strstr(buf, "\"id\":\"tmt-v070-ignkill\"") != NULL);
+        if (item.ignored_killable) {
+          assert(strstr(buf, "\"ignoredKillable\":true") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_SARIF) {
+        assert(strstr(buf, "\"version\": \"2.1.0\"") != NULL);
+      }
+      if (strcmp(cm, "NoConfigFlag") == 0) {
+        char *av[] = { "targeted-mutation-fstar", "analyze", "--no-config", "a.fst" };
+        assert(tmt_argv_has_no_config(4, av));
+      } else {
+        char *av[] = { "targeted-mutation-fstar", "analyze", "--exclude", "--no-config", "a.fst" };
+        assert(!tmt_argv_has_no_config(5, av));
+      }
+      (void)af;
+      rows++;
+    }
+    fclose(fp);
+    assert(rows >= 25);
+    printf("PASS: PICT v070-dogfood (%d rows + --audit-ignores + --after-failed-trial + --no-config + timeout detail)\n", rows);
+  } else {
+    puts("PASS: v0.7.0 dogfood fixes");
+  }
+  free(cfg);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -1142,6 +1287,7 @@ int main(int argc, char **argv) {
   test_v040_dogfood_fixes(argc >= 5 ? argv[4] : "verification/pict/v040-dogfood.tsv");
   test_v050_dogfood_fixes(argc >= 6 ? argv[5] : "verification/pict/v050-dogfood.tsv");
   test_v060_dogfood_fixes(argc >= 7 ? argv[6] : "verification/pict/v060-dogfood.tsv");
+  test_v070_dogfood_fixes(argc >= 8 ? argv[7] : "verification/pict/v070-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

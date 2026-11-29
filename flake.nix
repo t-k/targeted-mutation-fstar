@@ -14,7 +14,7 @@
       packages = forAllSystems (pkgs: rec {
         targeted-mutation-fstar = pkgs.stdenv.mkDerivation {
           pname = "targeted-mutation-fstar";
-          version = "0.6.0";
+          version = "0.7.0";
           src = self;
 
           buildPhase = ''

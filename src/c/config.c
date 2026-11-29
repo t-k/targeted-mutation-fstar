@@ -132,10 +132,11 @@ static void find_json_string_list(const char *json, const char *key,
 
 static bool is_known_config_key(const char *key) {
   static const char *const known[] = {
-    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "afterAbnormalExit", "cFile", "cTestCmd",
+    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "afterAbnormalExit", "afterFailedTrial",
+    "cFile", "cTestCmd",
     "baseline", "include", "exclude", "checkpointInputs",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
-    "proofOnly", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
+    "proofOnly", "auditIgnores", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
     "minCompletionRate", "requireCandidates", "checkDependents",
     "retest", "replaceBaseline", "checkpointResetOnMismatch"
   };
@@ -193,6 +194,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   if (find_json_string(json, "fstarArgs", tmp, sizeof(tmp))) snprintf(cfg->fstar_args, sizeof(cfg->fstar_args), "%s", tmp);
   if (find_json_string(json, "testCmd", tmp, sizeof(tmp))) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", tmp);
   if (find_json_string(json, "afterAbnormalExit", tmp, sizeof(tmp))) snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", tmp);
+  if (find_json_string(json, "afterFailedTrial", tmp, sizeof(tmp))) snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", tmp);
   if (find_json_string(json, "cFile", tmp, sizeof(tmp))) snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", tmp);
   if (find_json_string(json, "cTestCmd", tmp, sizeof(tmp))) snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "%s", tmp);
   if (find_json_string(json, "baseline", tmp, sizeof(tmp))) snprintf(cfg->baseline_in, sizeof(cfg->baseline_in), "%s", tmp);
@@ -211,6 +213,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_uint(json, "killGrace", &cfg->kill_grace_sec);
   find_json_uint(json, "concurrency", &cfg->concurrency);
   find_json_bool(json, "proofOnly", &cfg->proof_only);
+  find_json_bool(json, "auditIgnores", &cfg->audit_ignores);
   find_json_bool(json, "failOnGaps", &cfg->fail_on_gaps);
   find_json_bool(json, "failOnSpecGaps", &cfg->fail_on_spec_gaps);
   find_json_bool(json, "failOnTimeout", &cfg->fail_on_timeout);
@@ -253,6 +256,40 @@ static bool parse_line_filter(const char *arg, tmt_line_filter *out) {
   return true;
 }
 
+static bool option_takes_value(const char *a) {
+  static const char *const opts[] = {
+    "--min-completion-rate", "--checkpoint-input", "--fstar", "--krml",
+    "-I", "--include", "--cache-dir", "--fstar-args", "--test-cmd",
+    "--after-abnormal-exit", "--after-failed-trial", "--c-file", "--c-test-cmd",
+    "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
+    "--exclude", "--mutators", "--profile", "--fn", "-j", "--concurrency",
+    "--since", "--baseline", "--write-baseline", "--checkpoint",
+    "--exclude-rule", "--only-rule", "--lines", "--shard", "--format"
+  };
+  size_t n = sizeof(opts) / sizeof(opts[0]);
+  for (size_t i = 0; i < n; i++) {
+    if (strcmp(a, opts[i]) == 0) return true;
+  }
+  return false;
+}
+
+bool tmt_argv_has_no_config(int argc, char **argv) {
+  int i = 1;
+  if (i < argc &&
+      (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
+       strcmp(argv[i], "version") == 0 || strcmp(argv[i], "help") == 0)) {
+    i++;
+  }
+  for (; i < argc; i++) {
+    const char *a = argv[i];
+    if (strcmp(a, "--no-config") == 0) return true;
+    if (option_takes_value(a) && i + 1 < argc) {
+      i++;
+    }
+  }
+  return false;
+}
+
 bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, size_t err_cap) {
   int i = 1;
   if (i < argc) {
@@ -285,6 +322,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       return true;
     } else if (strcmp(a, "--proof-only") == 0) {
       cfg->proof_only = true;
+    } else if (strcmp(a, "--no-config") == 0) {
+      cfg->no_config = true;
+    } else if (strcmp(a, "--audit-ignores") == 0) {
+      cfg->audit_ignores = true;
     } else if (strcmp(a, "--fast-fn") == 0) {
       cfg->fast_fn = true;
     } else if (strcmp(a, "--no-fast-stage") == 0) {
@@ -348,6 +389,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", argv[++i]);
     } else if (strcmp(a, "--after-abnormal-exit") == 0 && i + 1 < argc) {
       snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", argv[++i]);
+    } else if (strcmp(a, "--after-failed-trial") == 0 && i + 1 < argc) {
+      snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", argv[++i]);
     } else if (strcmp(a, "--c-file") == 0 && i + 1 < argc) {
       snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", argv[++i]);
     } else if (strcmp(a, "--c-test-cmd") == 0 && i + 1 < argc) {
@@ -548,10 +591,13 @@ void tmt_print_help(FILE *out) {
     "  --kill-grace SEC        Grace period after SIGTERM before SIGKILL on timeout (POSIX; default: 2)\n"
     "  -j, --concurrency N     Parallel workers (default: auto CPU cores, capped at 8)\n"
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
+    "  --no-config             Ignore project targeted-mutation-fstar.json config file\n"
+    "  --audit-ignores         Evaluate tmt:ignore candidates and warn if they hide killable mutations\n"
     "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
     "  --check-dependents      Re-verify dependent local modules when a mutant survives its own module\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
     "  --after-abnormal-exit CMD Cleanup hook run when a trial times out or exits by signal\n"
+    "  --after-failed-trial CMD  Reset hook run after a failed/timed-out/crashed Layer 2 --test-cmd trial\n"
     "  --c-file PATH           Layer 2 KaRaMeL-extracted C file for operand tracing\n"
     "  --c-test-cmd CMD        Command running C test binary for operand tracing\n"
     "  --include-specs         Also mutate specification/proof regions\n"

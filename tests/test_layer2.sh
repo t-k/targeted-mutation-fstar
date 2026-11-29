@@ -240,4 +240,41 @@ assert "exit 17" in d.get("traceWarning", ""), d
 assert "synthetic trace error boom" in d.get("traceWarning", ""), d
 ' "$SCRATCH/trace_fail.json"
 
+echo "=== Layer 2 Test 6: v0.7.0 fixes (Layer 2 timeout breakdown, --c-test-cmd --baseline-timeout + abnormal hook) ==="
+# 6a. Verify Layer 2 --test-cmd timeout detail from Test 5b includes setup/exec breakdown
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["summary"]["timeout"] >= 1, d
+det = d["results"][0].get("detail", "")
+assert "Layer 2 --test-cmd timed out" in det and "setup " in det and "exec " in det, det
+' "$SCRATCH/to_out.json"
+
+# 6b. --c-test-cmd respects --baseline-timeout and invokes --after-abnormal-exit
+cat > "$SCRATCH/fast_ok_fstar.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$SCRATCH/fast_ok_fstar.sh"
+cat > "$SCRATCH/slow_trace.sh" <<'EOF'
+#!/bin/sh
+sleep 5
+EOF
+chmod +x "$SCRATCH/slow_trace.sh"
+TRACE_HOOK_LOG="$SCRATCH/trace_hook.log"
+"$BIN" analyze --quiet --format json --fstar "$SCRATCH/fast_ok_fstar.sh" -j 1 \
+  --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
+  --baseline-timeout 1 --kill-grace 1 \
+  --after-abnormal-exit "echo \"\$TMT_MUTANT_ID:\$TMT_ABNORMAL_REASON\" >> \"$TRACE_HOOK_LOG\"" \
+  --test-cmd 'true' --c-file "$SCRATCH/harness.c" --c-test-cmd "sh $SCRATCH/slow_trace.sh" \
+  fixtures/ThresholdDemo.fst > "$SCRATCH/trace_to.json" 2>"$SCRATCH/trace_to.stderr"
+python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("traceBaselineFailed") is True, d
+assert "--baseline-timeout" in d.get("traceWarning", ""), d
+lines = open(sys.argv[2]).read().strip().splitlines()
+assert "baseline-c-trace:timeout" in lines, lines
+' "$SCRATCH/trace_to.json" "$TRACE_HOOK_LOG"
+
 echo "ALL LAYER 2 TESTS PASSED"

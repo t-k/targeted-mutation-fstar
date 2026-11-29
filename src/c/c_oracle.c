@@ -239,7 +239,9 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
     return false;
   }
   if (rc != 0) {
-    if (abnormal_kind_out && tmt_shell_rc_is_signal_or_crash(rc)) *abnormal_kind_out = 2;
+    if (abnormal_kind_out && rc != -1) {
+      *abnormal_kind_out = tmt_shell_rc_is_signal_or_crash(rc) ? 2 : 3;
+    }
     char *nl = strchr(cmd_err, '\n');
     if (nl) *nl = '\0';
     size_t el = strlen(cmd_err);
@@ -262,7 +264,8 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const char *worker_dir,
                                   bool *test_failed, bool *timed_out,
                                   bool *grace_exited, bool *grace_escalated,
-                                  bool *abnormal_signal) {
+                                  bool *abnormal_signal,
+                                  char *detail, size_t detail_cap) {
   *test_failed = false;
   *timed_out = false;
   if (grace_exited) *grace_exited = false;
@@ -270,6 +273,7 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   if (abnormal_signal) *abnormal_signal = false;
   if (!cfg->test_cmd[0]) return false;
 
+  double setup_t0 = tmt_now_ms();
   size_t rlen = strlen(m->replacement_text);
   size_t first = m->cand.edit.first;
   size_t last = m->cand.edit.last;
@@ -283,6 +287,7 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   memcpy(mutated + first + rlen, src_bytes + last, src_len - last);
   mutated[new_len] = '\0';
 
+  uint32_t l2_to = cfg->timeout_sec * 2;
   if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
     char mut_path[TMT_MAX_PATH];
     snprintf(mut_path, sizeof(mut_path), "%s/mutant.fst", worker_dir);
@@ -290,13 +295,22 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
     bool ok = tmt_write_file(mut_path, mutated, new_len);
     free(mutated);
     if (!ok) return false;
+    double exec_t0 = tmt_now_ms();
     int rc = tmt_run_shell_timeout_capture_ex(cfg->test_cmd, cfg->work_root,
                                               "TMT_MUTANT_FILE", mut_path,
-                                              cfg->timeout_sec * 2, cfg->kill_grace_sec,
+                                              l2_to, cfg->kill_grace_sec,
                                               timed_out, grace_escalated, NULL, 0);
+    double exec_t1 = tmt_now_ms();
 #ifndef _WIN32
     if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif
+    if (*timed_out && detail && detail_cap > 0) {
+      snprintf(detail, detail_cap,
+               "Layer 2 --test-cmd timed out after %us (setup %.1fs, exec %.1fs%s)",
+               l2_to, (exec_t0 - setup_t0) / 1000.0, (exec_t1 - exec_t0) / 1000.0,
+               (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
+    }
+    if (!*timed_out && rc == -1) return false;
     if (!*timed_out && tmt_shell_rc_is_signal_or_crash(rc) && abnormal_signal) *abnormal_signal = true;
     *test_failed = (!*timed_out && rc != 0);
     return true;
@@ -320,13 +334,22 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
     return false;
   }
 
+  double exec_t0 = tmt_now_ms();
   int rc = tmt_run_shell_timeout_capture_ex(cfg->test_cmd, iso_dir, NULL, NULL,
-                                            cfg->timeout_sec * 2, cfg->kill_grace_sec,
+                                            l2_to, cfg->kill_grace_sec,
                                             timed_out, grace_escalated, NULL, 0);
+  double exec_t1 = tmt_now_ms();
   tmt_rm_rf(iso_dir);
 #ifndef _WIN32
   if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif
+  if (*timed_out && detail && detail_cap > 0) {
+    snprintf(detail, detail_cap,
+             "Layer 2 --test-cmd timed out after %us (setup %.1fs, exec %.1fs%s)",
+             l2_to, (exec_t0 - setup_t0) / 1000.0, (exec_t1 - exec_t0) / 1000.0,
+             (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
+  }
+  if (!*timed_out && rc == -1) return false;
   if (!*timed_out && tmt_shell_rc_is_signal_or_crash(rc) && abnormal_signal) *abnormal_signal = true;
   *test_failed = (!*timed_out && rc != 0);
   return true;
@@ -374,25 +397,34 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
   snprintf(trace_path, sizeof(trace_path), "%s/c_trace.tsv", scratch_dir);
   bool timed_out = false;
   char cmd_err[512] = "";
+  uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 2);
   int rc = tmt_run_shell_timeout_capture(cfg->c_test_cmd, cfg->work_root,
                                          "TMT_TRACE_OUT", trace_path,
-                                         cfg->timeout_sec * 2, cfg->kill_grace_sec,
+                                         base_to, cfg->kill_grace_sec,
                                          &timed_out, cmd_err, sizeof(cmd_err));
   if (timed_out || rc != 0) {
+    if (timed_out) {
+      tmt_run_after_abnormal_exit(cfg, "baseline-c-trace", "timeout");
+    } else if (tmt_shell_rc_is_signal_or_crash(rc)) {
+      tmt_run_after_abnormal_exit(cfg, "baseline-c-trace", "signal");
+    }
     if (failed_out) *failed_out = true;
     if (warn_buf && warn_cap > 0) {
       /* Trim trailing newlines from stderr excerpt */
       size_t el = strlen(cmd_err);
       while (el > 0 && (cmd_err[el - 1] == '\n' || cmd_err[el - 1] == '\r')) cmd_err[--el] = '\0';
+      tmt_utf8_truncate_inplace(cmd_err, 200);
       if (timed_out) {
-        snprintf(warn_buf, warn_cap, "--c-test-cmd timed out after %us (continuing without C operand trace)",
-                 cfg->timeout_sec * 2);
+        snprintf(warn_buf, warn_cap,
+                 "--c-test-cmd timed out after %us (increase with --baseline-timeout SEC; continuing without C operand trace)",
+                 base_to);
       } else if (cmd_err[0]) {
-        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d): %.240s (continuing without C operand trace)",
+        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d): %s (continuing without C operand trace)",
                  rc, cmd_err);
       } else {
         snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d) (continuing without C operand trace)", rc);
       }
+      tmt_utf8_truncate_inplace(warn_buf, warn_cap - 1);
     }
     return 0;
   }

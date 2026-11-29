@@ -1,0 +1,6 @@
+# PICT model for v0.7.0 dogfooding fixes (Go v0.8.0 / npm 0.10.4 cross-language parity)
+AuditIgnores: Off, OnKilledByProof, OnKilledByTest, OnEquivalent
+AfterFailedTrial: Unset, OnTestFail, OnTestTimeout, OnHookFail
+TimeoutStage: None, Layer1Stage1, Layer1Stage2, Layer2TestCmd, TraceBaseline
+ConfigMode: DefaultFile, NoConfigFlag, NoConfigFile
+OutputFormat: Text, Json, Jsonl, Sarif
