@@ -55,10 +55,28 @@ static bool should_skip_workspace_dir(const char *name) {
          strcmp(name, "docs.local") == 0 || strcmp(name, "node_modules") == 0;
 }
 
-static bool create_isolated_workspace(const char *src_root, const char *dst_root,
-                                      const char *rel_mut_file,
-                                      const char *mut_data, size_t mut_len,
-                                      bool *placed) {
+static bool path_is_same_or_inside(const char *candidate, const char *skip_dir) {
+  if (!candidate || !candidate[0] || !skip_dir || !skip_dir[0]) return false;
+#ifdef _WIN32
+  char rc[TMT_MAX_PATH], rs[TMT_MAX_PATH];
+  const char *nc = _fullpath(rc, candidate, sizeof(rc)) ? rc : candidate;
+  const char *ns = _fullpath(rs, skip_dir, sizeof(rs)) ? rs : skip_dir;
+  size_t sl = strlen(ns);
+  return _strnicmp(nc, ns, sl) == 0 && (nc[sl] == '\0' || nc[sl] == '\\' || nc[sl] == '/');
+#else
+  char rc[PATH_MAX], rs[PATH_MAX];
+  const char *nc = realpath(candidate, rc) ? rc : candidate;
+  const char *ns = realpath(skip_dir, rs) ? rs : skip_dir;
+  size_t sl = strlen(ns);
+  return strncmp(nc, ns, sl) == 0 && (nc[sl] == '\0' || nc[sl] == '/');
+#endif
+}
+
+static bool create_isolated_workspace_rec(const char *src_root, const char *dst_root,
+                                          const char *skip_abs_dst,
+                                          const char *rel_mut_file,
+                                          const char *mut_data, size_t mut_len,
+                                          bool *placed) {
   if (!tmt_mkdir_p(dst_root)) return false;
 #ifdef _WIN32
   char pat[TMT_MAX_PATH];
@@ -76,14 +94,15 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
     char src_item[TMT_MAX_PATH], dst_item[TMT_MAX_PATH];
     snprintf(src_item, sizeof(src_item), "%s\\%s", src_root, fd.cFileName);
     snprintf(dst_item, sizeof(dst_item), "%s\\%s", dst_root, fd.cFileName);
+    if (is_dir && path_is_same_or_inside(src_item, skip_abs_dst)) continue;
     if (is_mut_ancestor) {
-      if (!create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1,
-                                     mut_data, mut_len, placed)) { FindClose(h); return false; }
+      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, rel_mut_file + name_len + 1,
+                                         mut_data, mut_len, placed)) { FindClose(h); return false; }
     } else if (rel_mut_file[0] && strcmp(rel_mut_file, fd.cFileName) == 0) {
       if (!tmt_write_file(dst_item, mut_data, mut_len)) { FindClose(h); return false; }
       *placed = true;
     } else if (is_dir) {
-      if (!create_isolated_workspace(src_item, dst_item, "", mut_data, mut_len, placed)) {
+      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, "", mut_data, mut_len, placed)) {
         FindClose(h); return false;
       }
     } else {
@@ -113,9 +132,12 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
     if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(ent->d_name)) {
       continue;
     }
+    if (is_dir && path_is_same_or_inside(src_item, skip_abs_dst)) {
+      continue;
+    }
     if (is_mut_ancestor) {
-      if (!create_isolated_workspace(src_item, dst_item, rel_mut_file + name_len + 1,
-                                     mut_data, mut_len, placed)) {
+      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, rel_mut_file + name_len + 1,
+                                         mut_data, mut_len, placed)) {
         closedir(d);
         return false;
       }
@@ -126,7 +148,7 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
       }
       *placed = true;
     } else if (is_dir) {
-      if (!create_isolated_workspace(src_item, dst_item, "", mut_data, mut_len, placed)) {
+      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, "", mut_data, mut_len, placed)) {
         closedir(d);
         return false;
       }
@@ -142,6 +164,22 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
 #endif
 }
 
+static bool create_isolated_workspace(const char *src_root, const char *dst_root,
+                                      const char *rel_mut_file,
+                                      const char *mut_data, size_t mut_len,
+                                      bool *placed) {
+  if (!tmt_mkdir_p(dst_root)) return false;
+  char abs_dst[TMT_MAX_PATH];
+#ifdef _WIN32
+  if (!_fullpath(abs_dst, dst_root, sizeof(abs_dst))) snprintf(abs_dst, sizeof(abs_dst), "%s", dst_root);
+#else
+  char rp[PATH_MAX];
+  if (realpath(dst_root, rp)) snprintf(abs_dst, sizeof(abs_dst), "%s", rp);
+  else snprintf(abs_dst, sizeof(abs_dst), "%s", dst_root);
+#endif
+  return create_isolated_workspace_rec(src_root, dst_root, abs_dst, rel_mut_file, mut_data, mut_len, placed);
+}
+
 bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                    const char *sample_file,
                                    const char *sample_bytes, size_t sample_len,
@@ -150,6 +188,7 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
   if (!cfg->test_cmd[0]) return true;
   bool timed_out = false;
   int rc = 0;
+  uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 2);
   if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
     char base_path[TMT_MAX_PATH];
     snprintf(base_path, sizeof(base_path), "%s/baseline_unmutated.fst", scratch_dir);
@@ -159,7 +198,7 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
     }
     rc = tmt_run_shell_timeout(cfg->test_cmd, cfg->work_root,
                                "TMT_MUTANT_FILE", base_path,
-                               cfg->timeout_sec * 2, cfg->kill_grace_sec, &timed_out);
+                               base_to, cfg->kill_grace_sec, &timed_out);
   } else {
     char rel[TMT_MAX_PATH];
     if (!normalize_rel_path(cfg->work_root, sample_file, rel, sizeof(rel))) {
@@ -175,11 +214,12 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
       return false;
     }
     rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
-                               cfg->timeout_sec * 2, cfg->kill_grace_sec, &timed_out);
+                               base_to, cfg->kill_grace_sec, &timed_out);
     tmt_rm_rf(iso_dir);
   }
   if (timed_out) {
-    snprintf(err, err_cap, "baseline --test-cmd timed out before mutation analysis");
+    snprintf(err, err_cap, "baseline --test-cmd timed out after %us before mutation analysis (increase with --baseline-timeout SEC)",
+             base_to);
     return false;
   }
   if (rc != 0) {
@@ -193,9 +233,11 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const tmt_mutant *m,
                                   const char *src_bytes, size_t src_len,
                                   const char *worker_dir,
-                                  bool *test_failed, bool *timed_out) {
+                                  bool *test_failed, bool *timed_out,
+                                  bool *grace_escalated) {
   *test_failed = false;
   *timed_out = false;
+  if (grace_escalated) *grace_escalated = false;
   if (!cfg->test_cmd[0]) return false;
 
   size_t rlen = strlen(m->replacement_text);
@@ -218,9 +260,10 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
     bool ok = tmt_write_file(mut_path, mutated, new_len);
     free(mutated);
     if (!ok) return false;
-    int rc = tmt_run_shell_timeout(cfg->test_cmd, cfg->work_root,
-                                   "TMT_MUTANT_FILE", mut_path,
-                                   cfg->timeout_sec * 2, cfg->kill_grace_sec, timed_out);
+    int rc = tmt_run_shell_timeout_capture_ex(cfg->test_cmd, cfg->work_root,
+                                              "TMT_MUTANT_FILE", mut_path,
+                                              cfg->timeout_sec * 2, cfg->kill_grace_sec,
+                                              timed_out, grace_escalated, NULL, 0);
     *test_failed = (!*timed_out && rc != 0);
     return true;
   }
@@ -243,8 +286,9 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
     return false;
   }
 
-  int rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
-                                 cfg->timeout_sec * 2, cfg->kill_grace_sec, timed_out);
+  int rc = tmt_run_shell_timeout_capture_ex(cfg->test_cmd, iso_dir, NULL, NULL,
+                                            cfg->timeout_sec * 2, cfg->kill_grace_sec,
+                                            timed_out, grace_escalated, NULL, 0);
   tmt_rm_rf(iso_dir);
   *test_failed = (!*timed_out && rc != 0);
   return true;

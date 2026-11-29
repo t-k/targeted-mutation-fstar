@@ -547,7 +547,64 @@ static bool rule_token_matches(const char *tok, size_t tok_len, const char *rule
   return false;
 }
 
+static bool is_valid_rule_token(const char *tok, size_t tok_len) {
+  if (tok_len == 0) return false;
+  for (uint32_t r = 1; r <= 18; r++) {
+    if (rule_token_matches(tok, tok_len, tmt_rule_name(r))) return true;
+  }
+  return false;
+}
+
+/* Parse qualified ignore token: `rule`, `rule@col`, `rule:repl`, or `rule@col:repl`.
+   Returns false if syntax is invalid (e.g. non-numeric @col or empty :repl). */
+static bool parse_ignore_token(const char *tok, size_t tok_len,
+                               const char **rule_ptr, size_t *rule_len,
+                               bool *has_col, uint32_t *col_val,
+                               bool *has_repl, const char **repl_ptr, size_t *repl_len) {
+  *rule_ptr = tok;
+  *rule_len = tok_len;
+  *has_col = false;
+  *col_val = 0;
+  *has_repl = false;
+  *repl_ptr = NULL;
+  *repl_len = 0;
+  if (tok_len == 0) return false;
+
+  const char *colon = (const char *)memchr(tok, ':', tok_len);
+  size_t left_len = tok_len;
+  if (colon) {
+    left_len = (size_t)(colon - tok);
+    size_t rlen = tok_len - left_len - 1;
+    if (rlen == 0) return false;
+    *has_repl = true;
+    *repl_ptr = colon + 1;
+    *repl_len = rlen;
+  }
+
+  const char *at = (const char *)memchr(tok, '@', left_len);
+  if (at) {
+    size_t rlen = (size_t)(at - tok);
+    size_t clen = left_len - rlen - 1;
+    if (rlen == 0 || clen == 0) return false;
+    uint64_t cv = 0;
+    for (size_t i = 0; i < clen; i++) {
+      unsigned char ch = (unsigned char)at[1 + i];
+      if (!isdigit(ch)) return false;
+      cv = cv * 10 + (uint64_t)(ch - '0');
+      if (cv > 4294967295ULL) return false;
+    }
+    if (cv == 0) return false;
+    *rule_len = rlen;
+    *has_col = true;
+    *col_val = (uint32_t)cv;
+  } else {
+    *rule_len = left_len;
+  }
+  return *rule_len > 0;
+}
+
 static void scan_comment_for_ignore(const char *s, size_t len, const char *rule_name,
+                                    uint32_t col, const char *replacement,
                                     bool *found_directive, bool *matched) {
   const char *needle = "tmt:ignore";
   const size_t nlen = 10;
@@ -571,9 +628,22 @@ static void scan_comment_for_ignore(const char *s, size_t len, const char *rule_
           while (p < close && s[p] != ',') p++;
           size_t te = p;
           while (te > ts && (s[te - 1] == ' ' || s[te - 1] == '\t')) te--;
-          if (rule_token_matches(s + ts, te - ts, rule_name)) {
-            *matched = true;
-            return;
+          const char *rtok = NULL, *repl_tok = NULL;
+          size_t rtok_len = 0, repl_tok_len = 0;
+          bool has_col = false, has_repl = false;
+          uint32_t col_val = 0;
+          if (parse_ignore_token(s + ts, te - ts, &rtok, &rtok_len,
+                                 &has_col, &col_val, &has_repl, &repl_tok, &repl_tok_len)) {
+            bool ok = rule_token_matches(rtok, rtok_len, rule_name);
+            if (ok && has_col) ok = (col > 0 && col == col_val);
+            if (ok && has_repl) {
+              ok = (replacement != NULL && strlen(replacement) == repl_tok_len &&
+                    memcmp(replacement, repl_tok, repl_tok_len) == 0);
+            }
+            if (ok) {
+              *matched = true;
+              return;
+            }
           }
         }
         i = close + 1;
@@ -588,7 +658,8 @@ static void scan_comment_for_ignore(const char *s, size_t len, const char *rule_
 }
 
 static void scan_line_for_ignore(const char *src, size_t src_len, size_t line_start, size_t line_end,
-                                 const char *rule_name, bool *found_directive, bool *matched) {
+                                 const char *rule_name, uint32_t col, const char *replacement,
+                                 bool *found_directive, bool *matched) {
   size_t i = line_start;
   bool in_str = false;
   while (i < line_end) {
@@ -604,7 +675,8 @@ static void scan_line_for_ignore(const char *src, size_t src_len, size_t line_st
       continue;
     }
     if (src[i] == '/' && i + 1 < line_end && src[i + 1] == '/') {
-      scan_comment_for_ignore(src + i + 2, line_end - (i + 2), rule_name, found_directive, matched);
+      scan_comment_for_ignore(src + i + 2, line_end - (i + 2), rule_name, col, replacement,
+                              found_directive, matched);
       return;
     }
     if (src[i] == '(' && i + 1 < line_end && src[i + 1] == '*') {
@@ -618,7 +690,8 @@ static void scan_line_for_ignore(const char *src, size_t src_len, size_t line_st
         else j++;
       }
       size_t ce = (depth == 0 && j >= 2) ? (j - 2) : src_len;
-      scan_comment_for_ignore(src + cs, ce - cs, rule_name, found_directive, matched);
+      scan_comment_for_ignore(src + cs, ce - cs, rule_name, col, replacement,
+                              found_directive, matched);
       if (*matched) return;
       i = j;
       continue;
@@ -627,23 +700,148 @@ static void scan_line_for_ignore(const char *src, size_t src_len, size_t line_st
   }
 }
 
-bool tmt_ignore_matches_rule(const tmt_file_index *idx, uint32_t line_no, uint32_t rule_id) {
+bool tmt_ignore_matches_candidate(const tmt_file_index *idx, uint32_t line_no, uint32_t col,
+                                  uint32_t rule_id, const char *replacement) {
   if (!idx || !idx->src || line_no == 0 || line_no > idx->line_count) return true;
   const char *rule_name = tmt_rule_name(rule_id);
   bool found = false, matched = false;
 
   size_t s0 = idx->line_starts[line_no - 1];
   size_t e0 = (line_no < idx->line_count) ? (size_t)idx->line_starts[line_no] : idx->len;
-  scan_line_for_ignore(idx->src, idx->len, s0, e0, rule_name, &found, &matched);
+  scan_line_for_ignore(idx->src, idx->len, s0, e0, rule_name, col, replacement, &found, &matched);
   if (found) return matched;
 
   if (line_no > 1) {
     size_t s1 = idx->line_starts[line_no - 2];
     size_t e1 = idx->line_starts[line_no - 1];
-    scan_line_for_ignore(idx->src, idx->len, s1, e1, rule_name, &found, &matched);
+    scan_line_for_ignore(idx->src, idx->len, s1, e1, rule_name, col, replacement, &found, &matched);
     if (found) return matched;
   }
   return true;
+}
+
+bool tmt_ignore_matches_rule(const tmt_file_index *idx, uint32_t line_no, uint32_t rule_id) {
+  return tmt_ignore_matches_candidate(idx, line_no, 0, rule_id, NULL);
+}
+
+static size_t warn_comment_ignore_directives(const char *s, size_t len,
+                                             const char *file_path, uint32_t line_no,
+                                             FILE *err_out) {
+  const char *needle = "tmt:ignore";
+  const size_t nlen = 10;
+  size_t warnings = 0;
+  size_t i = 0;
+  while (i + nlen <= len) {
+    if (memcmp(s + i, needle, nlen) == 0) {
+      size_t j = i + nlen;
+      if (j < len && s[j] == '[') {
+        j++;
+        size_t close = j;
+        while (close < len && s[close] != ']') close++;
+        if (close >= len || s[close] != ']') {
+          if (err_out) {
+            fprintf(err_out, "warning: %s:%u: malformed tmt:ignore directive (missing closing ']') — ignored\n",
+                    file_path ? file_path : "<input>", line_no);
+          }
+          return warnings + 1;
+        }
+        size_t p = j;
+        size_t tok_count = 0;
+        while (p < close) {
+          while (p < close && (s[p] == ' ' || s[p] == '\t' || s[p] == ',')) p++;
+          size_t ts = p;
+          while (p < close && s[p] != ',') p++;
+          size_t te = p;
+          while (te > ts && (s[te - 1] == ' ' || s[te - 1] == '\t')) te--;
+          if (te == ts) continue;
+          tok_count++;
+          const char *rtok = NULL, *repl_tok = NULL;
+          size_t rtok_len = 0, repl_tok_len = 0;
+          bool has_col = false, has_repl = false;
+          uint32_t col_val = 0;
+          if (!parse_ignore_token(s + ts, te - ts, &rtok, &rtok_len,
+                                  &has_col, &col_val, &has_repl, &repl_tok, &repl_tok_len)) {
+            if (err_out) {
+              fprintf(err_out, "warning: %s:%u: invalid tmt:ignore[...] qualifier '%.*s'\n",
+                      file_path ? file_path : "<input>", line_no, (int)(te - ts), s + ts);
+            }
+            warnings++;
+          } else if (!is_valid_rule_token(rtok, rtok_len)) {
+            char rbuf[64];
+            size_t cl = rtok_len < sizeof(rbuf) - 1 ? rtok_len : sizeof(rbuf) - 1;
+            memcpy(rbuf, rtok, cl);
+            rbuf[cl] = '\0';
+            const char *sugg = tmt_suggest_rule_name(rbuf);
+            if (err_out) {
+              if (sugg) {
+                fprintf(err_out, "warning: %s:%u: unknown rule '%s' in tmt:ignore[...] (did you mean '%s'?)\n",
+                        file_path ? file_path : "<input>", line_no, rbuf, sugg);
+              } else {
+                fprintf(err_out, "warning: %s:%u: unknown rule '%s' in tmt:ignore[...] — will not suppress any mutant\n",
+                        file_path ? file_path : "<input>", line_no, rbuf);
+              }
+            }
+            warnings++;
+          }
+        }
+        if (tok_count == 0) {
+          if (err_out) {
+            fprintf(err_out, "warning: %s:%u: empty tmt:ignore[] directive — ignored\n",
+                    file_path ? file_path : "<input>", line_no);
+          }
+          warnings++;
+        }
+        i = close + 1;
+        continue;
+      }
+      i = j;
+      continue;
+    }
+    i++;
+  }
+  return warnings;
+}
+
+size_t tmt_warn_invalid_ignore_directives(const tmt_file_index *idx, const char *file_path, FILE *err_out) {
+  if (!idx || !idx->src || idx->line_count == 0) return 0;
+  size_t total = 0;
+  for (size_t li = 0; li < idx->line_count; li++) {
+    size_t ls = idx->line_starts[li];
+    size_t le = (li + 1 < idx->line_count) ? (size_t)idx->line_starts[li + 1] : idx->len;
+    size_t i = ls;
+    bool in_str = false;
+    while (i < le) {
+      if (in_str) {
+        if (idx->src[i] == '\\' && i + 1 < le) { i += 2; continue; }
+        if (idx->src[i] == '"') in_str = false;
+        i++;
+        continue;
+      }
+      if (idx->src[i] == '"') { in_str = true; i++; continue; }
+      if (idx->src[i] == '/' && i + 1 < le && idx->src[i + 1] == '/') {
+        total += warn_comment_ignore_directives(idx->src + i + 2, le - (i + 2),
+                                                file_path, (uint32_t)(li + 1), err_out);
+        break;
+      }
+      if (idx->src[i] == '(' && i + 1 < le && idx->src[i + 1] == '*') {
+        size_t cs = i + 2;
+        int depth = 1;
+        size_t j = cs;
+        while (j < idx->len && depth > 0) {
+          if (idx->src[j] == '(' && j + 1 < idx->len && idx->src[j + 1] == '*') { depth++; j += 2; }
+          else if (idx->src[j] == '*' && j + 1 < idx->len && idx->src[j + 1] == ')') { depth--; j += 2; }
+          else j++;
+        }
+        size_t ce = (depth == 0 && j >= 2) ? (j - 2) : idx->len;
+        total += warn_comment_ignore_directives(idx->src + cs, ce - cs,
+                                                file_path, (uint32_t)(li + 1), err_out);
+        i = j;
+        continue;
+      }
+      i++;
+    }
+  }
+  return total;
 }
 
 void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap) {
@@ -854,6 +1052,8 @@ void tmt_make_finding_id(const char *file, const TmtPulseTypes_candidate *c,
 }
 
 #ifndef _WIN32
+volatile sig_atomic_t g_tmt_interrupted = 0;
+
 static void drain_fd_nonblock(int fd, char *err_buf, size_t err_cap, size_t *err_used) {
   if (fd < 0) return;
   char discard[256];
@@ -873,7 +1073,7 @@ static void drain_fd_nonblock(int fd, char *err_buf, size_t err_cap, size_t *err
   }
 }
 
-static void terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, int *status,
+static bool terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, int *status,
                                       int err_fd, char *err_buf, size_t err_cap, size_t *err_used) {
   kill(-pid, SIGTERM);
   double grace_deadline = tmt_now_ms() + (double)grace_sec * 1000.0;
@@ -888,7 +1088,7 @@ static void terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, int *status
     }
     if (leader_reaped) {
       /* Also ensure no descendants remain in process group -pid */
-      if (kill(-pid, 0) != 0 && errno == ESRCH) return;
+      if (kill(-pid, 0) != 0 && errno == ESRCH) return false;
     }
     if (tmt_now_ms() >= grace_deadline) break;
     struct timespec ts = {0, 10000000};
@@ -899,14 +1099,16 @@ static void terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, int *status
     while (waitpid(pid, status, 0) < 0 && errno == EINTR) {}
   }
   drain_fd_nonblock(err_fd, err_buf, err_cap, err_used);
+  return true;
 }
 #endif
 
-int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
-                        uint32_t timeout_sec, uint32_t kill_grace_sec,
-                        bool *timed_out,
-                        char *err_buf, size_t err_cap) {
+int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
+                           uint32_t timeout_sec, uint32_t kill_grace_sec,
+                           bool *timed_out, bool *grace_escalated,
+                           char *err_buf, size_t err_cap) {
   if (timed_out) *timed_out = false;
+  if (grace_escalated) *grace_escalated = false;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
 
 #ifdef _WIN32
@@ -1056,10 +1258,17 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
       if (errno == EINTR) continue;
       break;
     }
+    if (g_tmt_interrupted != 0) {
+      uint32_t int_grace = kill_grace_sec < 2 ? kill_grace_sec : 2;
+      terminate_pgroup_graceful(pid, int_grace, &status,
+                                err_pipe[0], err_buf, err_cap, &err_used);
+      break;
+    }
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
-      terminate_pgroup_graceful(pid, kill_grace_sec, &status,
-                                err_pipe[0], err_buf, err_cap, &err_used);
+      bool escalated = terminate_pgroup_graceful(pid, kill_grace_sec, &status,
+                                                 err_pipe[0], err_buf, err_cap, &err_used);
+      if (grace_escalated) *grace_escalated = escalated;
       break;
     }
     struct timespec ts = {0, 2000000};
@@ -1080,27 +1289,38 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
     close(err_pipe[0]);
   }
 
+  if (g_tmt_interrupted != 0) return -1;
   if (timed_out && *timed_out) return 124;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
-  /* Return negative signal number so callers distinguish crashes/OOM-kill from normal proof rejection! */
-  if (WIFSIGNALED(status)) return -WTERMSIG(status);
+  /* Encode POSIX signal termination as -(1000 + sig) to avoid colliding with -1 launch errors */
+  if (WIFSIGNALED(status)) return -(1000 + WTERMSIG(status));
   return -1;
 #endif
 }
 
-int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
-                                  const char *extra_env_key, const char *extra_env_val,
-                                  uint32_t timeout_sec, uint32_t kill_grace_sec,
-                                  bool *timed_out,
-                                  char *err_buf, size_t err_cap) {
+int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
+                        uint32_t timeout_sec, uint32_t kill_grace_sec,
+                        bool *timed_out,
+                        char *err_buf, size_t err_cap) {
+  return tmt_run_cmd_timeout_ex(argv, cwd, timeout_sec, kill_grace_sec,
+                                timed_out, NULL, err_buf, err_cap);
+}
+
+int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
+                                     const char *extra_env_key, const char *extra_env_val,
+                                     uint32_t timeout_sec, uint32_t kill_grace_sec,
+                                     bool *timed_out, bool *grace_escalated,
+                                     char *err_buf, size_t err_cap) {
   if (timed_out) *timed_out = false;
+  if (grace_escalated) *grace_escalated = false;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
 #ifdef _WIN32
   if (extra_env_key && extra_env_key[0] && extra_env_val) {
     SetEnvironmentVariableA(extra_env_key, extra_env_val);
   }
   char *argv[] = {"cmd.exe", "/c", (char *)cmd, NULL};
-  return tmt_run_cmd_timeout(argv, cwd, timeout_sec, kill_grace_sec, timed_out, err_buf, err_cap);
+  return tmt_run_cmd_timeout_ex(argv, cwd, timeout_sec, kill_grace_sec,
+                                timed_out, grace_escalated, err_buf, err_cap);
 #else
   int err_pipe[2] = {-1, -1};
   if (err_buf && err_cap > 0) {
@@ -1151,10 +1371,17 @@ int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
       if (errno == EINTR) continue;
       break;
     }
+    if (g_tmt_interrupted != 0) {
+      uint32_t int_grace = kill_grace_sec < 2 ? kill_grace_sec : 2;
+      terminate_pgroup_graceful(pid, int_grace, &status,
+                                err_pipe[0], err_buf, err_cap, &err_used);
+      break;
+    }
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
-      terminate_pgroup_graceful(pid, kill_grace_sec, &status,
-                                err_pipe[0], err_buf, err_cap, &err_used);
+      bool escalated = terminate_pgroup_graceful(pid, kill_grace_sec, &status,
+                                                 err_pipe[0], err_buf, err_cap, &err_used);
+      if (grace_escalated) *grace_escalated = escalated;
       break;
     }
     struct timespec ts = {0, 2000000};
@@ -1164,19 +1391,30 @@ int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
     drain_fd_nonblock(err_pipe[0], err_buf, err_cap, &err_used);
     close(err_pipe[0]);
   }
+  if (g_tmt_interrupted != 0) return -1;
   if (timed_out && *timed_out) return 124;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
-  if (WIFSIGNALED(status)) return -WTERMSIG(status);
+  if (WIFSIGNALED(status)) return -(1000 + WTERMSIG(status));
   return -1;
 #endif
+}
+
+int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
+                                  const char *extra_env_key, const char *extra_env_val,
+                                  uint32_t timeout_sec, uint32_t kill_grace_sec,
+                                  bool *timed_out,
+                                  char *err_buf, size_t err_cap) {
+  return tmt_run_shell_timeout_capture_ex(cmd, cwd, extra_env_key, extra_env_val,
+                                          timeout_sec, kill_grace_sec, timed_out, NULL,
+                                          err_buf, err_cap);
 }
 
 int tmt_run_shell_timeout(const char *cmd, const char *cwd,
                           const char *extra_env_key, const char *extra_env_val,
                           uint32_t timeout_sec, uint32_t kill_grace_sec,
                           bool *timed_out) {
-  return tmt_run_shell_timeout_capture(cmd, cwd, extra_env_key, extra_env_val,
-                                       timeout_sec, kill_grace_sec, timed_out, NULL, 0);
+  return tmt_run_shell_timeout_capture_ex(cmd, cwd, extra_env_key, extra_env_val,
+                                          timeout_sec, kill_grace_sec, timed_out, NULL, NULL, 0);
 }
 
 static bool ends_with(const char *s, const char *suffix) {

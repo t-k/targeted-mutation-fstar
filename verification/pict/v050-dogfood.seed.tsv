@@ -1,0 +1,8 @@
+IgnoreQualifier	KillGraceOutcome	BaselineTimeout	RunMode	ConfigKeys
+RuleOnly	CleanExit	Default	Normal	AllKnown
+RuleAtColMatch	GraceTermExit	ExplicitCustom	ReportOnlyComplete	UnknownKey
+RuleAtColMismatch	GraceEscalatedKill	Default	ReportOnlyPartial	AllKnown
+RuleReplMatch	GraceEscalatedKill	ExplicitCustom	InterruptedPartial	UnknownKey
+RuleReplMismatch	CleanExit	Default	Normal	AllKnown
+UnknownRule	GraceTermExit	Default	Normal	UnknownKey
+MalformedBracket	CleanExit	ExplicitCustom	ReportOnlyPartial	AllKnown

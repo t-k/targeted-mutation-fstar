@@ -130,10 +130,62 @@ static void find_json_string_list(const char *json, const char *key,
   }
 }
 
+static bool is_known_config_key(const char *key) {
+  static const char *const known[] = {
+    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "cFile", "cTestCmd",
+    "baseline", "include", "exclude", "checkpointInputs",
+    "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
+    "proofOnly", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
+    "minCompletionRate", "requireCandidates", "checkDependents",
+    "retest", "replaceBaseline", "checkpointResetOnMismatch"
+  };
+  size_t n = sizeof(known) / sizeof(known[0]);
+  for (size_t i = 0; i < n; i++) {
+    if (strcmp(key, known[i]) == 0) return true;
+  }
+  return false;
+}
+
+static void warn_unknown_config_keys(const char *json, const char *path) {
+  const char *p = json;
+  int obj_depth = 0;
+  int arr_depth = 0;
+  while (*p) {
+    if (*p == '{') { obj_depth++; p++; continue; }
+    if (*p == '}') { if (obj_depth > 0) obj_depth--; p++; continue; }
+    if (*p == '[') { arr_depth++; p++; continue; }
+    if (*p == ']') { if (arr_depth > 0) arr_depth--; p++; continue; }
+    if (*p == '"') {
+      p++;
+      char key[128];
+      size_t ki = 0;
+      while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p++;
+        if (ki + 1 < sizeof(key)) key[ki++] = *p;
+        p++;
+      }
+      key[ki] = '\0';
+      if (*p == '"') p++;
+      if (obj_depth == 1 && arr_depth == 0) {
+        const char *q = p;
+        while (*q && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
+        if (*q == ':' && key[0] && !is_known_config_key(key)) {
+          fprintf(stderr, "warning: unknown config key \"%s\" in '%s' (targeted-mutation-fstar %s) — ignored\n",
+                  key, path, TMT_VERSION);
+        }
+      }
+      continue;
+    }
+    p++;
+  }
+}
+
 void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   size_t len = 0;
   char *json = tmt_read_file(path, &len);
   if (!json) return;
+
+  warn_unknown_config_keys(json, path);
 
   char tmp[1024];
   if (find_json_string(json, "fstar", tmp, sizeof(tmp))) snprintf(cfg->fstar_exe, sizeof(cfg->fstar_exe), "%s", tmp);
@@ -148,6 +200,13 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_string_list(json, "checkpointInputs", cfg->checkpoint_inputs, &cfg->checkpoint_input_count, TMT_MAX_CHECKPOINT_INPUTS);
   find_json_uint(json, "z3rlimit", &cfg->z3rlimit);
   find_json_uint(json, "timeout", &cfg->timeout_sec);
+  if (find_json_uint(json, "baselineTimeout", &cfg->baseline_timeout_sec)) {
+    if (cfg->baseline_timeout_sec == 0 || cfg->baseline_timeout_sec > 86400U) {
+      fprintf(stderr, "warning: invalid baselineTimeout %u in '%s' (expected 1..86400) — using default\n",
+              cfg->baseline_timeout_sec, path);
+      cfg->baseline_timeout_sec = 0;
+    }
+  }
   find_json_uint(json, "killGrace", &cfg->kill_grace_sec);
   find_json_uint(json, "concurrency", &cfg->concurrency);
   find_json_bool(json, "proofOnly", &cfg->proof_only);
@@ -257,6 +316,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->check_dependents = true;
     } else if (strcmp(a, "--retest") == 0) {
       cfg->retest = true;
+    } else if (strcmp(a, "--report-only") == 0) {
+      cfg->report_only = true;
     } else if (strcmp(a, "--replace-baseline") == 0) {
       cfg->replace_baseline = true;
     } else if (strcmp(a, "--checkpoint-input") == 0 && i + 1 < argc) {
@@ -293,6 +354,19 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
       cfg->timeout_sec = (uint32_t)strtoul(argv[++i], NULL, 10);
       cfg->timeout_explicit = true;
+    } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {
+      const char *val = argv[++i];
+      if (!isdigit((unsigned char)val[0])) {
+        snprintf(err, err_cap, "invalid --baseline-timeout '%s' (expected positive integer seconds)", val);
+        return false;
+      }
+      char *end = NULL;
+      unsigned long sec = strtoul(val, &end, 10);
+      if (!end || *end != '\0' || sec == 0UL || sec > 86400UL) {
+        snprintf(err, err_cap, "invalid --baseline-timeout '%s' (expected 1..86400 seconds)", val);
+        return false;
+      }
+      cfg->baseline_timeout_sec = (uint32_t)sec;
     } else if (strcmp(a, "--kill-grace") == 0 && i + 1 < argc) {
       const char *val = argv[++i];
       if (!isdigit((unsigned char)val[0])) {
@@ -467,6 +541,7 @@ void tmt_print_help(FILE *out) {
     "  --fstar-args ARGS       Extra flags for fstar.exe (e.g. \"--warn_error -288\")\n"
     "  --z3rlimit N            Z3 rlimit per mutant trial (default: 20)\n"
     "  --timeout SEC           Per-trial timeout in seconds (default: auto >= 30s / 2x baseline)\n"
+    "  --baseline-timeout SEC  Baseline verification / --test-cmd timeout in seconds (default: 6x/2x --timeout)\n"
     "  --kill-grace SEC        Grace period after SIGTERM before SIGKILL on timeout (POSIX; default: 2)\n"
     "  -j, --concurrency N     Parallel workers (default: auto CPU cores, capped at 8)\n"
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
@@ -495,6 +570,7 @@ void tmt_print_help(FILE *out) {
     "  --checkpoint-input PATH Extra file to include in checkpoint fingerprint (repeatable)\n"
     "  --checkpoint-reset-on-mismatch  Reset stale checkpoint file when context fingerprint changes\n"
     "  --retest                Reuse Layer 1 proof verdicts from checkpoint and re-run Layer 2 tests\n"
+    "  --report-only           Emit report directly from --checkpoint without running F* or Layer 2\n"
     "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains\n"
     "  --fail-on-spec-gaps     Exit 2 when any SPEC GAP remains\n"
     "  --fail-on-timeout       Exit 2 when any mutant trial times out\n"

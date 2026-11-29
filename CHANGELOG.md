@@ -2,6 +2,21 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.5.0] - 2026-11-29
+
+### Added
+
+- **Candidate-scoped `tmt:ignore` qualifiers & directive validation**: Supports `tmt:ignore[rule@col]`, `tmt:ignore[rule:replacement]`, and `tmt:ignore[rule@col:replacement]` to suppress a single equivalent mutant without hiding killable mutations on the same line, and warns on `stderr` for unknown rule names (with suggestions) or malformed brackets.
+- **Graceful `SIGINT`/`SIGTERM` partial reporting & `--report-only`**: Interrupting `analyze` on POSIX stops active workers, cleans up temporary scratch directories, and emits a valid partial report with `"incomplete": true` and `"unevaluated": N` (instead of 0-byte output). `--checkpoint FILE --report-only` regenerates reports from completed checkpoint entries without invoking F\* or Layer 2 tests.
+- **`--baseline-timeout SEC` (`baselineTimeout`) & `--check-dependents` scope summary**: Exposes explicit baseline timeout control for both F\* `.checked` builds and Layer 2 `--test-cmd` pre-checks, names `--baseline-timeout SEC` in timeout error messages, and reports reverse-dependent module counts and baseline cost on `stderr` when `--check-dependents` is active.
+- **`--kill-grace` escalation visibility (`graceEscalated`)**: Tracks when timed-out trials exceed `--kill-grace` and escalate from `SIGTERM` to `SIGKILL`, reporting `graceEscalated` per item and in JSON `summary.graceEscalated` (and `forced_kill` in text summaries).
+- **Unknown project config key warnings**: Warns on `stderr` with the active `targeted-mutation-fstar` version when `targeted-mutation-fstar.json` contains unrecognized top-level keys.
+
+### Fixed
+
+- **Infrastructure failure diagnostics**: Surfaces the triggering mutant `id`, `file:line`, and exit code / signal detail on `stderr` and marks `"infraError": true` in JSON when a worker or verifier process crashes or is killed by a signal.
+- **`TMPDIR`-aware scratch directories**: Honors `TMPDIR` on POSIX when creating temporary scratch directories instead of hardcoding `/tmp`.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

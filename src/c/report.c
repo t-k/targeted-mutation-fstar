@@ -398,8 +398,8 @@ bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
       bool inconclusive = false;
       for (size_t j = 0; j < results->count; j++) {
         if (strcmp(results->items[j].mutant.finding_id, prior[i].id) == 0) {
-          if (is_gap_verdict(results->items[j].verdict)) still_gap = true;
-          else if (results->items[j].verdict == 7 || results->items[j].infra_error) inconclusive = true;
+          if (is_gap_verdict(results->items[j].verdict) && !results->items[j].unevaluated) still_gap = true;
+          else if (results->items[j].unevaluated || results->items[j].verdict == 7 || results->items[j].infra_error) inconclusive = true;
           break;
         }
       }
@@ -521,6 +521,7 @@ bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
     r->reached = (strstr(line, "\"reached\":true") != NULL);
     r->diverged = (strstr(line, "\"diverged\":true") != NULL);
     r->has_witness = (strstr(line, "\"hasWitness\":true") != NULL);
+    r->grace_escalated = (strstr(line, "\"graceEscalated\":true") != NULL);
     const char *wk = strstr(line, "\"witness\":");
     if (wk) r->witness_val = (int64_t)strtoll(wk + 10, NULL, 10);
     const char *sk = strstr(line, "\"synthesizedThreshold\":");
@@ -552,7 +553,7 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
   fprintf(fp, ",\"verdictCode\":%u,\"verdict\":", (unsigned)res->verdict);
   json_escape(fp, tmt_verdict_name(res->verdict));
   fprintf(fp, ",\"proofPassed\":%s,\"testRan\":%s,\"testFailed\":%s,\"hasTrace\":%s,"
-              "\"reached\":%s,\"diverged\":%s,\"hasWitness\":%s,"
+              "\"reached\":%s,\"diverged\":%s,\"hasWitness\":%s,\"graceEscalated\":%s,"
               "\"witness\":%lld,\"synthesizedThreshold\":%lld,\"durationMs\":%.2f}\n",
           res->proof_passed ? "true" : "false",
           res->test_ran ? "true" : "false",
@@ -561,6 +562,7 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
           res->reached ? "true" : "false",
           res->diverged ? "true" : "false",
           res->has_witness ? "true" : "false",
+          res->grace_escalated ? "true" : "false",
           (long long)res->witness_val,
           (long long)res->synthesized_threshold,
           res->duration_ms);
@@ -572,8 +574,9 @@ bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_re
 }
 
 static void emit_text(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
-  size_t proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
+  size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
+  size_t grace_escalated = 0, unevaluated = 0;
 
   if (meta && meta->trace_baseline_failed && meta->trace_warning[0]) {
     fprintf(out, "WARNING: %s\n", meta->trace_warning);
@@ -581,6 +584,9 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
 
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
+    if (r->unevaluated) { unevaluated++; continue; }
+    evaluated++;
+    if (r->grace_escalated) grace_escalated++;
     if (r->suppressed_by_baseline) { suppressed++; continue; }
     switch (r->verdict) {
       case 1: proof_killed++; break;
@@ -625,12 +631,17 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
     }
   }
 
+  size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
   fprintf(out,
           "\nSummary: %zu total | %zu proof_killed | %zu spec_gap | %zu input_gap | "
           "%zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
-          results->count, proof_killed, spec_gaps, input_gaps,
+          evaluated, proof_killed, spec_gaps, input_gaps,
           assertion_gaps, survived, unreached, timeouts, ignored);
+  if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
+  if ((meta && meta->incomplete) || total_uneval > 0) {
+    fprintf(out, " | %zu unevaluated (incomplete)", total_uneval);
+  }
   if (meta) {
     fprintf(out, " | scope: %s", meta->check_dependents ? "module+dependents" : "module");
   }
@@ -661,6 +672,12 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
           r->test_failed ? "true" : "false",
           r->suppressed_by_baseline ? "true" : "false",
           r->duration_ms);
+  if (r->grace_escalated) {
+    fprintf(out, ",\"graceEscalated\":true");
+  }
+  if (r->infra_error) {
+    fprintf(out, ",\"infraError\":true");
+  }
   if (r->has_witness) {
     fprintf(out, ",\"witness\":%lld,\"synthesizedThreshold\":%lld",
             (long long)r->witness_val, (long long)r->synthesized_threshold);
@@ -673,9 +690,13 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
 }
 
 static void emit_json(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
-  size_t proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
+  size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0;
+  size_t grace_escalated = 0, unevaluated = 0;
   for (size_t i = 0; i < results->count; i++) {
+    if (results->items[i].unevaluated) { unevaluated++; continue; }
+    evaluated++;
+    if (results->items[i].grace_escalated) grace_escalated++;
     switch (results->items[i].verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
@@ -688,11 +709,16 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
       default: break;
     }
   }
+  size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
+  bool is_incomplete = (meta && meta->incomplete) || total_uneval > 0;
   fprintf(out,
     "{\n  \"schemaVersion\": %d,\n  \"tool\": \"targeted-mutation-fstar\",\n  \"version\": \"%s\",\n"
     "  \"verificationScope\": \"%s\",\n",
     TMT_SCHEMA_VERSION, TMT_VERSION,
     (meta && meta->check_dependents) ? "module+dependents" : "module");
+  if (is_incomplete) {
+    fprintf(out, "  \"incomplete\": true,\n  \"unevaluated\": %zu,\n", total_uneval);
+  }
   if (meta && meta->trace_baseline_failed) {
     fprintf(out, "  \"traceBaselineFailed\": true,\n  \"traceWarning\": ");
     json_escape(out, meta->trace_warning);
@@ -700,21 +726,31 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
   }
   fprintf(out,
     "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"inputGap\": %zu, "
-    "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu},\n"
-    "  \"results\": [\n",
-    results->count, proof_killed, spec_gaps, input_gaps,
+    "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu",
+    evaluated, proof_killed, spec_gaps, input_gaps,
     assertion_gaps, survived, unreached, timeouts, ignored);
+  if (grace_escalated > 0) {
+    fprintf(out, ", \"graceEscalated\": %zu", grace_escalated);
+  }
+  if (is_incomplete) {
+    fprintf(out, ", \"unevaluated\": %zu", total_uneval);
+  }
+  fprintf(out, "},\n  \"results\": [\n");
+  bool first = true;
   for (size_t i = 0; i < results->count; i++) {
+    if (results->items[i].unevaluated) continue;
+    if (!first) fprintf(out, ",\n");
+    first = false;
     fprintf(out, "    ");
     emit_json_item(&results->items[i], out);
-    if (i + 1 < results->count) fputc(',', out);
-    fputc('\n', out);
   }
+  if (!first) fputc('\n', out);
   fprintf(out, "  ]\n}\n");
 }
 
 static void emit_jsonl(const tmt_result_list *results, FILE *out) {
   for (size_t i = 0; i < results->count; i++) {
+    if (results->items[i].unevaluated) continue;
     emit_json_item(&results->items[i], out);
     fputc('\n', out);
   }
@@ -739,7 +775,7 @@ static void emit_sarif(const tmt_result_list *results, FILE *out) {
   bool first = true;
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
-    if (r->suppressed_by_baseline || !is_gap_verdict(r->verdict)) continue;
+    if (r->unevaluated || r->suppressed_by_baseline || !is_gap_verdict(r->verdict)) continue;
     if (!first) fprintf(out, ",\n");
     first = false;
     char msg[256];

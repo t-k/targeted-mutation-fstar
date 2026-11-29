@@ -1,0 +1,6 @@
+# PICT model for v0.5.0 dogfooding fixes (Go/npm cross-language parity)
+IgnoreQualifier: RuleOnly, RuleAtColMatch, RuleAtColMismatch, RuleReplMatch, RuleReplMismatch, UnknownRule, MalformedBracket
+KillGraceOutcome: CleanExit, GraceTermExit, GraceEscalatedKill
+BaselineTimeout: Default, ExplicitCustom
+RunMode: Normal, ReportOnlyComplete, ReportOnlyPartial, InterruptedPartial
+ConfigKeys: AllKnown, UnknownKey

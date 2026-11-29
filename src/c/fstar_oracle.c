@@ -121,6 +121,7 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
     return 0;
   }
   if (pid == 0) {
+    setpgid(0, 0);
     close(pfd[0]);
     dup2(pfd[1], STDOUT_FILENO);
     close(pfd[1]);
@@ -146,6 +147,7 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
     execvp(argv[0], argv);
     _exit(127);
   }
+  setpgid(pid, pid);
   close(pfd[1]);
 
   typedef struct {
@@ -255,8 +257,15 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
     close(pfd[0]);
   }
   int status = 0;
+  if (g_tmt_interrupted != 0) {
+    kill(-pid, SIGTERM);
+    kill(-pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    free(nodes);
+    return 0;
+  }
   waitpid(pid, &status, 0);
-  if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+  if (g_tmt_interrupted != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     free(nodes);
     return 0;
   }
@@ -446,13 +455,15 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     double t0 = tmt_now_ms();
     bool timed_out = false;
     char fstar_err[512];
-    int rc = tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec * 6, cfg->kill_grace_sec,
+    uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 6);
+    int rc = tmt_run_cmd_timeout(argv, NULL, base_to, cfg->kill_grace_sec,
                                  &timed_out, fstar_err, sizeof(fstar_err));
     double elapsed_sec = (tmt_now_ms() - t0) / 1000.0;
     if (max_file_sec && elapsed_sec > *max_file_sec) *max_file_sec = elapsed_sec;
 
     if (timed_out) {
-      snprintf(err, err_cap, "baseline verification timed out on %s", build_order[i]);
+      snprintf(err, err_cap, "baseline verification timed out after %us on %s (increase with --baseline-timeout SEC)",
+               base_to, build_order[i]);
       return false;
     }
     if (rc != 0) {
@@ -511,6 +522,7 @@ static int invoke_fstar_trial(const tmt_config *cfg,
                               const char *admit_target,
                               bool write_checked,
                               bool *timed_out,
+                              bool *grace_escalated,
                               char *err_buf, size_t err_cap) {
   char rlimit_buf[32];
   snprintf(rlimit_buf, sizeof(rlimit_buf), "%u", cfg->z3rlimit);
@@ -543,8 +555,8 @@ static int invoke_fstar_trial(const tmt_config *cfg,
   argv[argc++] = (char *)mut_path;
   argv[argc] = NULL;
 
-  return tmt_run_cmd_timeout(argv, NULL, cfg->timeout_sec, cfg->kill_grace_sec,
-                             timed_out, err_buf, err_cap);
+  return tmt_run_cmd_timeout_ex(argv, NULL, cfg->timeout_sec, cfg->kill_grace_sec,
+                                timed_out, grace_escalated, err_buf, err_cap);
 }
 
 static uint32_t collect_reverse_dependents(const tmt_dep_graph *g, const char *mut_file,
@@ -615,6 +627,46 @@ static uint32_t collect_reverse_dependents(const tmt_dep_graph *g, const char *m
   return out_cnt;
 }
 
+uint32_t tmt_fstar_count_reverse_dependents(const tmt_dep_graph *g, const char *mut_file) {
+  uint32_t tmp[256];
+  return collect_reverse_dependents(g, mut_file, tmp, 256, NULL);
+}
+
+static bool format_fstar_infra_rc(int rc, const char *dep_base, char *detail, size_t detail_cap) {
+#ifdef _WIN32
+  if (rc == -1) {
+    if (dep_base) snprintf(detail, detail_cap, "F* process failed to launch on dependent %s", dep_base);
+    else snprintf(detail, detail_cap, "F* process failed to launch");
+    return true;
+  }
+  if (rc < 0) {
+    unsigned int ucode = (unsigned int)rc;
+    if (dep_base) snprintf(detail, detail_cap, "F* process crashed on dependent %s (status 0x%08x)", dep_base, ucode);
+    else snprintf(detail, detail_cap, "F* process crashed (status 0x%08x)", ucode);
+    return true;
+  }
+  if (rc >= 126) {
+    if (dep_base) snprintf(detail, detail_cap, "F* process failed to launch on dependent %s (exit %d)", dep_base, rc);
+    else snprintf(detail, detail_cap, "F* process failed to launch (exit %d)", rc);
+    return true;
+  }
+  return false;
+#else
+  if (rc <= -1000) {
+    int sig = -(rc + 1000);
+    if (dep_base) snprintf(detail, detail_cap, "F* process killed by signal %d on dependent %s", sig, dep_base);
+    else snprintf(detail, detail_cap, "F* process killed by signal %d", sig);
+    return true;
+  }
+  if (rc < 0 || rc >= 126) {
+    if (dep_base) snprintf(detail, detail_cap, "F* process failed to launch on dependent %s (exit %d)", dep_base, rc);
+    else snprintf(detail, detail_cap, "F* process failed to launch (exit %d)", rc);
+    return true;
+  }
+  return false;
+#endif
+}
+
 bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const tmt_mutant *m,
                             const char *src_bytes, size_t src_len,
@@ -622,9 +674,11 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const char *worker_dir,
                             const tmt_dep_graph *dep_graph,
                             bool *proof_passed, bool *timed_out,
+                            bool *grace_escalated,
                             char *detail, size_t detail_cap) {
   *proof_passed = false;
   *timed_out = false;
+  if (grace_escalated) *grace_escalated = false;
   if (detail && detail_cap > 0) detail[0] = '\0';
 
   char overlay_dir[TMT_MAX_PATH], wcache_dir[TMT_MAX_PATH], marker_path[TMT_MAX_PATH];
@@ -712,13 +766,13 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
     snprintf(admit_target, sizeof(admit_target), "%s.%s", m->module_name, m->enclosing_fn);
     rc = invoke_fstar_trial(cfg, mut_path, wcache_dir, inc_dirs, inc_count,
                             extra_argv, extra_argc, admit_target, false,
-                            timed_out, err_buf, sizeof(err_buf));
+                            timed_out, grace_escalated, err_buf, sizeof(err_buf));
     if (*timed_out) {
-      snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
+      snprintf(detail, detail_cap, "F* verification timed out after %us%s", cfg->timeout_sec,
+               (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
       return true;
     }
-    if (rc < 0 || rc >= 126) {
-      snprintf(detail, detail_cap, "F* process crashed or failed to launch (rc=%d)", rc);
+    if (format_fstar_infra_rc(rc, NULL, detail, detail_cap)) {
       return false;
     }
     if (rc != 0) {
@@ -738,13 +792,13 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
   /* Stage 2 (or single-stage when --no-fast-stage): full-module verification */
   rc = invoke_fstar_trial(cfg, mut_path, wcache_dir, inc_dirs, inc_count,
                           extra_argv, extra_argc, NULL, dep_count > 0,
-                          timed_out, err_buf, sizeof(err_buf));
+                          timed_out, grace_escalated, err_buf, sizeof(err_buf));
   if (*timed_out) {
-    snprintf(detail, detail_cap, "F* verification timed out after %us", cfg->timeout_sec);
+    snprintf(detail, detail_cap, "F* verification timed out after %us%s", cfg->timeout_sec,
+             (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
     return true;
   }
-  if (rc < 0 || rc >= 126) {
-    snprintf(detail, detail_cap, "F* process crashed or failed to launch (rc=%d)", rc);
+  if (format_fstar_infra_rc(rc, NULL, detail, detail_cap)) {
     return false;
   }
   if (rc != 0) {
@@ -804,13 +858,13 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
       snprintf(staged_dep, sizeof(staged_dep), "%s/%s", overlay_dir, dep_base);
       rc = invoke_fstar_trial(cfg, staged_dep, wcache_dir, dep_inc_dirs, dep_inc_count,
                               extra_argv, extra_argc, NULL, (di + 1 < dep_count),
-                              timed_out, err_buf, sizeof(err_buf));
+                              timed_out, grace_escalated, err_buf, sizeof(err_buf));
       if (*timed_out) {
-        snprintf(detail, detail_cap, "dependent module %s timed out after %us", dep_base, cfg->timeout_sec);
+        snprintf(detail, detail_cap, "dependent module %s timed out after %us%s", dep_base, cfg->timeout_sec,
+                 (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
         return true;
       }
-      if (rc < 0 || rc >= 126) {
-        snprintf(detail, detail_cap, "F* process crashed on dependent %s (rc=%d)", dep_base, rc);
+      if (format_fstar_infra_rc(rc, dep_base, detail, detail_cap)) {
         return false;
       }
       if (rc != 0) {

@@ -292,4 +292,207 @@ assert "Caller.fst" in d_single["results"][0].get("detail", ""), d_single["resul
 print("PASS: v0.4.0 dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 6: v0.5.0 cross-language dogfood fixes (unknown config key, @col/:repl ignore, --baseline-timeout, --report-only, SIGTERM partial JSON, graceEscalated, infraError) ==="
+python3 -c '
+import json, os, signal, stat, subprocess, sys, time
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+# 1. Unknown config key warns with tool version
+cfg_dir = os.path.join(scratch, "cfg_warn_case")
+os.makedirs(cfg_dir, exist_ok=True)
+with open(os.path.join(cfg_dir, "targeted-mutation-fstar.json"), "w") as f:
+    json.dump({"z3rlimit": 20, "bogusOptionKey": True}, f)
+with open(os.path.join(cfg_dir, "M.fst"), "w") as f:
+    f.write("module M\nlet f (x: int) : bool = x >= 10\n")
+res = subprocess.run([bin_path, "list", "--format", "json", "M.fst"], cwd=cfg_dir, capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+assert "unknown config key \"bogusOptionKey\"" in res.stderr, res.stderr
+assert "targeted-mutation-fstar " in res.stderr, res.stderr
+
+# 2. Candidate-scoped tmt:ignore[rule:repl] and tmt:ignore[rule@col] + unknown rule warning
+ig_fst = os.path.join(scratch, "IgnoreQual.fst")
+with open(ig_fst, "w") as f:
+    f.write(
+        "module IgnoreQual\n"
+        "module U32 = FStar.UInt32\n"
+        "let f (x: U32.t) : bool = U32.gte x 18ul // tmt:ignore[int-literal-threshold:17ul]\n"
+        "let g (a b: int) : bool = a < 10 && b < 20 // tmt:ignore[infix-cmp-boundary@29]\n"
+        "let h (x: int) : bool = x >= 5 // tmt:ignore[typo-rule]\n"
+    )
+res = subprocess.run([bin_path, "list", "--format", "json", ig_fst], capture_output=True, text=True)
+assert res.returncode == 0, res.stderr
+assert "unknown rule \x27typo-rule\x27" in res.stderr, res.stderr
+cands = json.loads(res.stdout)["candidates"]
+f_17 = [c for c in cands if c["line"] == 3 and c["replacement"] == "17ul"]
+f_19 = [c for c in cands if c["line"] == 3 and c["replacement"] == "19ul"]
+assert len(f_17) == 1 and f_17[0]["ignored"] is True, f_17
+assert len(f_19) == 1 and f_19[0]["ignored"] is False, f_19
+g_cmps = sorted([c for c in cands if c["line"] == 4 and c["rule"] == "infix-cmp-boundary/v1"], key=lambda x: x["column"])
+assert len(g_cmps) == 2 and g_cmps[0]["ignored"] is True and g_cmps[1]["ignored"] is False, g_cmps
+
+# 3. --report-only validation & partial checkpoint report generation (no F* execution)
+res_no_cp = subprocess.run([bin_path, "analyze", "--report-only", ig_fst], capture_output=True, text=True)
+assert res_no_cp.returncode == 1 and "--report-only requires --checkpoint" in res_no_cp.stderr, res_no_cp.stderr
+
+# Generate a full checkpoint on fixtures/ThresholdDemo.fst, then truncate to partial and run --report-only
+cp_full = os.path.join(scratch, "cp_v050.jsonl")
+res_run = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
+    "--checkpoint", cp_full, "-j", "1", "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_run.returncode == 0, res_run.stderr
+cp_lines = [l for l in open(cp_full).read().splitlines() if l.strip()]
+assert len(cp_lines) == 3, cp_lines
+
+cp_partial = os.path.join(scratch, "cp_partial.jsonl")
+with open(cp_partial, "w") as f:
+    f.write(cp_lines[0] + "\n")
+
+res_ro = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
+    "--fstar", "/nonexistent/fstar-must-not-run",
+    "--checkpoint", cp_partial, "--report-only", "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_ro.returncode == 0, res_ro.stderr
+d_ro = json.loads(res_ro.stdout)
+assert d_ro.get("incomplete") is True, d_ro
+assert d_ro.get("unevaluated") == 2, d_ro
+assert d_ro["summary"]["total"] == 1 and len(d_ro["results"]) == 1, d_ro
+
+# 3b. --report-only with --min-completion-rate 95 must fail (exit 2) when 2/3 are unevaluated
+res_ro_gate = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
+    "--fstar", "/nonexistent/fstar-must-not-run",
+    "--checkpoint", cp_partial, "--report-only", "--min-completion-rate", "95",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_ro_gate.returncode == 2, (res_ro_gate.returncode, res_ro_gate.stderr)
+
+# 3c. --report-only --write-baseline must preserve unevaluated entries in existing baseline
+ro_base = os.path.join(scratch, "ro_base.json")
+with open(os.path.join(scratch, "base.json")) as src, open(ro_base, "w") as dst:
+    dst.write(src.read())
+before_cnt = len(json.load(open(ro_base))["findings"])
+res_ro_bl = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
+    "--fstar", "/nonexistent/fstar-must-not-run",
+    "--checkpoint", cp_partial, "--report-only",
+    "--baseline", ro_base, "--write-baseline", ro_base,
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_ro_bl.returncode == 0, res_ro_bl.stderr
+after_cnt = len(json.load(open(ro_base))["findings"])
+assert after_cnt == before_cnt, (before_cnt, after_cnt)
+
+# 4. --baseline-timeout error message names --baseline-timeout SEC
+fake_slow_base = os.path.join(scratch, "fake_slow_base.sh")
+with open(fake_slow_base, "w") as f:
+    f.write("#!/bin/sh\nsleep 5\n")
+os.chmod(fake_slow_base, 0o755)
+res_bt = subprocess.run([
+    bin_path, "analyze", "--quiet", "--fstar", fake_slow_base,
+    "--baseline-timeout", "1", "--kill-grace", "0", "--fn", "is_adult_weak",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_bt.returncode == 1, (res_bt.returncode, res_bt.stderr)
+assert "--baseline-timeout" in res_bt.stderr and "1s" in res_bt.stderr, res_bt.stderr
+
+# 5. Fake fstar that passes baseline, then ignores SIGTERM on mutant -> graceEscalated: true
+fake_esc = os.path.join(scratch, "fake_esc.sh")
+with open(fake_esc, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "done\n"
+        "trap \"\" TERM\n"
+        "sleep 10\n"
+    )
+os.chmod(fake_esc, 0o755)
+res_esc = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_esc,
+    "--timeout", "1", "--kill-grace", "0", "-j", "1",
+    "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_esc.returncode == 0, res_esc.stderr
+d_esc = json.loads(res_esc.stdout)
+assert d_esc["summary"].get("graceEscalated") == 1, d_esc
+assert d_esc["results"][0].get("graceEscalated") is True, d_esc["results"][0]
+assert "SIGKILL after --kill-grace" in d_esc["results"][0].get("detail", ""), d_esc["results"][0]
+
+# 6. SIGTERM during -j 2 and -j 1 emits partial valid JSON and cleans up grandchild processes
+pid_log = os.path.join(scratch, "grandchild_pids.txt")
+fake_sigterm = os.path.join(scratch, "fake_sigterm.sh")
+with open(fake_sigterm, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
+        "done\n"
+        f"echo $$ >> \"{pid_log}\"\n"
+        "sleep 30\n"
+        "exit 1\n"
+    )
+os.chmod(fake_sigterm, 0o755)
+for jobs in ["2", "1"]:
+    if os.path.exists(pid_log):
+        os.remove(pid_log)
+    t0 = time.time()
+    proc = subprocess.Popen([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_sigterm,
+        "--timeout", "30", "--kill-grace", "1", "-j", jobs,
+        "--fn", "is_adult_weak", "fixtures/ThresholdDemo.fst"
+    ], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # Wait until at least one grandchild fstar process starts
+    for _ in range(40):
+        if os.path.exists(pid_log) and os.path.getsize(pid_log) > 0:
+            break
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    out_sig, err_sig = proc.communicate(timeout=10)
+    elapsed = time.time() - t0
+    assert proc.returncode == 143, (jobs, proc.returncode, err_sig)
+    assert elapsed < 8.0, f"jobs={jobs} took too long to stop on SIGTERM: {elapsed:.2f}s"
+    d_sig = json.loads(out_sig)
+    assert d_sig.get("incomplete") is True and d_sig.get("unevaluated", 0) > 0, (jobs, d_sig)
+    if os.path.exists(pid_log):
+        for line in open(pid_log).read().splitlines():
+            if not line.strip():
+                continue
+            gpid = int(line.strip())
+            try:
+                os.kill(gpid, 0)
+                raise AssertionError(f"grandchild PID {gpid} still alive after SIGTERM (jobs={jobs})")
+            except ProcessLookupError:
+                pass
+
+# 7. Infrastructure failure (fstar killed by signal) reports mutant id + file:line on stderr and infraError:true in JSON
+fake_crash = os.path.join(scratch, "fake_crash.sh")
+with open(fake_crash, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "done\n"
+        "kill -9 $$\n"
+    )
+os.chmod(fake_crash, 0o755)
+res_cr = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_crash,
+    "-j", "1", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_cr.returncode == 1, (res_cr.returncode, res_cr.stderr)
+assert "infrastructure failure on tmt-" in res_cr.stderr, res_cr.stderr
+assert "fixtures/ThresholdDemo.fst:" in res_cr.stderr, res_cr.stderr
+d_cr = json.loads(res_cr.stdout)
+assert d_cr["results"][0].get("infraError") is True, d_cr["results"][0]
+assert "killed by signal 9" in d_cr["results"][0].get("detail", ""), d_cr["results"][0]
+
+print("PASS: v0.5.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

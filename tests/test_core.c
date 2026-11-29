@@ -776,6 +776,119 @@ static void test_v040_dogfood_fixes(const char *tsv_path) {
   }
 }
 
+static void test_v050_dogfood_fixes(const char *tsv_path) {
+  const char *td = getenv("TMPDIR");
+  if (!td || !td[0]) td = getenv("TEMP");
+  if (!td || !td[0]) td = getenv("TMP");
+  if (!td || !td[0]) td = "/tmp";
+
+  /* 1. Candidate-scoped tmt:ignore[rule@col], tmt:ignore[rule:repl], and invalid directive warnings */
+  const char *src =
+    "module M\n"
+    "let f (a b: int) : bool = a < 10 && b < 20 // tmt:ignore[infix-cmp-boundary@29]\n"
+    "let g (x: int) : bool = x >= 18 // tmt:ignore[int-literal-threshold:17]\n"
+    "let h (x: int) : bool = x >= 18 // tmt:ignore[no-such-rule]\n"
+    "let k (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary\n";
+  tmt_file_index fidx;
+  assert(tmt_file_index_build(&fidx, src, strlen(src)));
+  /* Line 2: @29 matches col 29, does not match col 39 */
+  assert(tmt_ignore_matches_candidate(&fidx, 2, 29, 2, "<="));
+  assert(!tmt_ignore_matches_candidate(&fidx, 2, 39, 2, "<="));
+  assert(!tmt_ignore_matches_candidate(&fidx, 2, 29, 4, "||"));
+  /* Line 3: :17 matches replacement "17", does not match "19" */
+  assert(tmt_ignore_matches_candidate(&fidx, 3, 30, 7, "17"));
+  assert(!tmt_ignore_matches_candidate(&fidx, 3, 30, 7, "19"));
+  /* Warnings: line 4 unknown rule + line 5 unclosed bracket */
+  char wpath[256];
+  snprintf(wpath, sizeof(wpath), "%s/tmt-pulse-warn-%lu.txt", td, test_pid());
+  FILE *wfp = fopen(wpath, "w");
+  assert(wfp != NULL);
+  size_t warns = tmt_warn_invalid_ignore_directives(&fidx, "test.fst", wfp);
+  fclose(wfp);
+  assert(warns == 2);
+  size_t wlen = 0;
+  char *wtxt = tmt_read_file(wpath, &wlen);
+  assert(wtxt && strstr(wtxt, "unknown rule 'no-such-rule'") != NULL);
+  assert(strstr(wtxt, "missing closing ']'") != NULL);
+  free(wtxt);
+  remove(wpath);
+  tmt_file_index_free(&fidx);
+
+  /* 2. --baseline-timeout and --report-only CLI parsing */
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  char err[256];
+  char *good_args[] = {"tmfstar", "--baseline-timeout", "120", "--report-only", "--checkpoint", "cp.jsonl"};
+  tmt_config_init(cfg);
+  assert(tmt_config_parse_args(cfg, 6, good_args, err, sizeof(err)));
+  assert(cfg->baseline_timeout_sec == 120);
+  assert(cfg->report_only == true);
+
+  char *bad_bt0[] = {"tmfstar", "--baseline-timeout", "0"};
+  tmt_config_init(cfg);
+  assert(!tmt_config_parse_args(cfg, 3, bad_bt0, err, sizeof(err)));
+
+  char *bad_bt_str[] = {"tmfstar", "--baseline-timeout", "abc"};
+  tmt_config_init(cfg);
+  assert(!tmt_config_parse_args(cfg, 3, bad_bt_str, err, sizeof(err)));
+  free(cfg);
+
+#ifndef _WIN32
+  /* 3. kill-grace escalation tracking: SIGTERM clean exit vs SIGKILL forced escalation */
+  bool to1 = false, esc1 = false;
+  int rc1 = tmt_run_shell_timeout_capture_ex("trap 'exit 0' TERM; sleep 10", NULL, NULL, NULL,
+                                             1, 2, &to1, &esc1, NULL, 0);
+  assert(to1 == true && rc1 == 124 && esc1 == false);
+
+  bool to2 = false, esc2 = false;
+  int rc2 = tmt_run_shell_timeout_capture_ex("trap '' TERM; sleep 10", NULL, NULL, NULL,
+                                             1, 0, &to2, &esc2, NULL, 0);
+  assert(to2 == true && rc2 == 124 && esc2 == true);
+#endif
+
+  /* 4. PICT v050-dogfood matrix (28 rows) */
+  if (tsv_path && tmt_file_exists(tsv_path)) {
+    FILE *fp = fopen(tsv_path, "r");
+    assert(fp != NULL);
+    char line[256];
+    assert(fgets(line, sizeof(line), fp) != NULL);
+    int rows = 0;
+    while (fgets(line, sizeof(line), fp)) {
+      char iq[32], kg[32], bt[32], rm[32], ck[32];
+      if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s", iq, kg, bt, rm, ck) != 5) continue;
+      const char *snip =
+        (strcmp(iq, "RuleOnly") == 0)          ? "let f x = x >= 18 // tmt:ignore[infix-cmp-boundary]\n" :
+        (strcmp(iq, "RuleAtColMatch") == 0)    ? "let f x = x >= 18 // tmt:ignore[infix-cmp-boundary@13]\n" :
+        (strcmp(iq, "RuleAtColMismatch") == 0) ? "let f x = x >= 18 // tmt:ignore[infix-cmp-boundary@99]\n" :
+        (strcmp(iq, "RuleReplMatch") == 0)     ? "let f x = x >= 18 // tmt:ignore[infix-cmp-boundary:>]\n" :
+        (strcmp(iq, "RuleReplMismatch") == 0)  ? "let f x = x >= 18 // tmt:ignore[infix-cmp-boundary:<=]\n" :
+        (strcmp(iq, "UnknownRule") == 0)       ? "let f x = x >= 18 // tmt:ignore[bogus-rule]\n" :
+                                                 "let f x = x >= 18 // tmt:ignore[infix-cmp-boundary\n";
+      tmt_file_index idx;
+      assert(tmt_file_index_build(&idx, snip, strlen(snip)));
+      bool m = tmt_ignore_matches_candidate(&idx, 1, 13, 2, ">");
+      if (strcmp(iq, "RuleOnly") == 0 || strcmp(iq, "RuleAtColMatch") == 0 || strcmp(iq, "RuleReplMatch") == 0) {
+        assert(m == true);
+      } else {
+        assert(m == false);
+      }
+      size_t nw = tmt_warn_invalid_ignore_directives(&idx, "p.fst", NULL);
+      if (strcmp(iq, "UnknownRule") == 0 || strcmp(iq, "MalformedBracket") == 0) {
+        assert(nw == 1);
+      } else {
+        assert(nw == 0);
+      }
+      tmt_file_index_free(&idx);
+      rows++;
+    }
+    fclose(fp);
+    assert(rows >= 25);
+    printf("PASS: PICT v050-dogfood (%d rows + @col/:repl ignore + warnings + graceEscalated)\n", rows);
+  } else {
+    puts("PASS: v0.5.0 dogfood fixes");
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -791,6 +904,7 @@ int main(int argc, char **argv) {
   test_pict_interval_verdict(argv[2]);
   test_v030_dogfood_features(argc >= 4 ? argv[3] : "verification/pict/dogfood-features.tsv");
   test_v040_dogfood_fixes(argc >= 5 ? argv[4] : "verification/pict/v040-dogfood.tsv");
+  test_v050_dogfood_fixes(argc >= 6 ? argv[5] : "verification/pict/v050-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }
