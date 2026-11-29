@@ -2,6 +2,20 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.6.0] - 2026-11-29
+
+### Added
+
+- **Unconditional `graceExited` / `graceEscalated` visibility in JSON `summary`**: Tracks both clean `SIGTERM` exits within `--kill-grace` (`graceExited`) and forced `SIGKILL` escalations (`graceEscalated`), persists `graceExited` in JSONL checkpoints, and always emits `"graceExited"` and `"graceEscalated"` in JSON `summary` (even when `0`) so consumers can distinguish zero escalations from older tool versions.
+- **Abnormal-exit cleanup hook (`--after-abnormal-exit CMD`, config `afterAbnormalExit`)**: Runs a user-configured cleanup command whenever a Layer 1/Layer 2 trial or baseline times out or terminates via signal/crash, passing `TMT_MUTANT_ID` and `TMT_ABNORMAL_REASON` (`timeout` or `signal`) in the child environment (including isolated child environment blocks on Windows).
+- **Structured `baseline-failed` JSON & per-module baseline timings**: Always emits `"evaluation"` (`"complete"`, `"incomplete"`, or `"baseline-failed"`) in JSON reports. When F\* baseline cache building, dependency graph construction, or Layer 2 `--test-cmd` baseline fails or times out, prints per-module baseline timings on `stderr` and emits a valid non-empty JSON report (`"evaluation": "baseline-failed"`, `"baselineStage"`, `"baselineError"`, `"baselineTimings"`) under `--format json` while still exiting `1`.
+- **Unused `tmt:ignore` directive warnings**: Warns on `stderr` when a syntactically valid `tmt:ignore` or `tmt:ignore[...]` directive matches zero extracted mutation candidates (evaluated before `--lines`/`--fn`/`--only-rule`/`--shard` scope filters to prevent false positives).
+
+### Fixed
+
+- **UTF-8-safe JSON escaping and stderr excerpts**: `tmt_json_escape` now validates UTF-8 sequences per RFC 3629 (replacing invalid/truncated bytes with `\ufffd`), and baseline/trial stderr excerpts truncate on UTF-8 codepoint boundaries while capturing `--test-cmd` baseline stderr.
+- **Inline `tmt:ignore` scoping**: Prevents inline trailing `// tmt:ignore` comments on code lines without candidates from bleeding into the following line.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

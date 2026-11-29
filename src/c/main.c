@@ -75,27 +75,36 @@ static void run_single_trial(const tmt_config *cfg,
     return;
   }
 
-  bool proof_passed = false, timed_out = false, grace_esc = false;
+  bool proof_passed = false, timed_out = false, grace_exited = false, grace_esc = false, fstar_abn_sig = false;
   if (reuse_proof_passed) {
     proof_passed = true;
     snprintf(out->detail, sizeof(out->detail), "reused Layer 1 proof verdict from checkpoint (--retest)");
   } else {
     if (!tmt_fstar_check_mutant(cfg, m, src_bytes, src_len, baseline_cache, worker_dir,
-                                dep_graph, &proof_passed, &timed_out, &grace_esc,
+                                dep_graph, &proof_passed, &timed_out,
+                                &grace_exited, &grace_esc, &fstar_abn_sig,
                                 out->detail, sizeof(out->detail))) {
       out->infra_error = true;
       out->verdict = 7;
       out->duration_ms = tmt_now_ms() - t0;
+      if (fstar_abn_sig) {
+        tmt_run_after_abnormal_exit(cfg, m->finding_id, "signal");
+      }
       return;
     }
+    if (grace_exited) out->grace_exited = true;
     if (grace_esc) out->grace_escalated = true;
+    if (timed_out) {
+      tmt_run_after_abnormal_exit(cfg, m->finding_id, "timeout");
+    }
   }
   out->proof_passed = proof_passed;
 
   if (!timed_out && proof_passed && !cfg->proof_only && cfg->test_cmd[0]) {
-    bool test_failed = false, test_to = false, test_grace_esc = false;
+    bool test_failed = false, test_to = false, test_grace_ex = false, test_grace_esc = false, test_abn_sig = false;
     if (!tmt_c_run_test_cmd_on_mutant(cfg, m, src_bytes, src_len, worker_dir,
-                                      &test_failed, &test_to, &test_grace_esc)) {
+                                      &test_failed, &test_to,
+                                      &test_grace_ex, &test_grace_esc, &test_abn_sig)) {
       out->infra_error = true;
       snprintf(out->detail, sizeof(out->detail), "failed to prepare isolated Layer 2 workspace");
       out->verdict = 7;
@@ -104,7 +113,13 @@ static void run_single_trial(const tmt_config *cfg,
     }
     out->test_ran = true;
     out->test_failed = test_failed;
-    if (test_to) timed_out = true;
+    if (test_to) {
+      timed_out = true;
+      tmt_run_after_abnormal_exit(cfg, m->finding_id, "timeout");
+    } else if (test_abn_sig) {
+      tmt_run_after_abnormal_exit(cfg, m->finding_id, "signal");
+    }
+    if (test_grace_ex) out->grace_exited = true;
     if (test_grace_esc) out->grace_escalated = true;
   }
 
@@ -237,6 +252,40 @@ static bool make_scratch_dir(char *out, size_t cap) {
   snprintf(out, cap, "%s", d);
   return true;
 #endif
+}
+
+static void emit_baseline_failure_report(const tmt_config *cfg,
+                                         const char *stage,
+                                         const char *err_msg,
+                                         const tmt_baseline_timing *timings,
+                                         size_t timing_count,
+                                         size_t mutant_count) {
+  fprintf(stderr, "error: %s\n", err_msg ? err_msg : "baseline failed");
+  if (timings && timing_count > 0) {
+    fprintf(stderr, "Baseline timings:\n");
+    for (size_t i = 0; i < timing_count; i++) {
+      if (strcmp(timings[i].status, "timeout") == 0) {
+        fprintf(stderr, "  %s: >%.1fs (timed out)\n", timings[i].file, timings[i].duration_ms / 1000.0);
+      } else {
+        fprintf(stderr, "  %s: %.1fs (%s)\n", timings[i].file, timings[i].duration_ms / 1000.0, timings[i].status);
+      }
+    }
+  }
+  if (cfg && cfg->format == TMT_FMT_JSON) {
+    tmt_result_list empty_res = {0};
+    tmt_report_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.check_dependents = cfg->check_dependents;
+    meta.incomplete = true;
+    meta.unevaluated_count = mutant_count;
+    meta.baseline_failed = true;
+    snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "%s", stage ? stage : "unknown");
+    snprintf(meta.baseline_error, sizeof(meta.baseline_error), "%s", err_msg ? err_msg : "baseline failed");
+    meta.baseline_timings = timings;
+    meta.baseline_timing_count = timing_count;
+    tmt_report_emit_ex(cfg, &empty_res, &meta, stdout);
+    fflush(stdout);
+  }
 }
 
 int main(int argc, char **argv) {
@@ -410,6 +459,8 @@ int main(int argc, char **argv) {
       return 1;
     }
     tmt_warn_invalid_ignore_directives(&fidx, files[fi], stderr);
+    tmt_warn_unused_ignore_directives(&fidx, files[fi], cand_buf, n,
+                                      loaded[fi].bytes, loaded[fi].len, stderr);
 
     /* Track which explicit --fn and --lines selectors matched target files */
     for (uint32_t k = 0; k < cfg.fn_filter_count; k++) {
@@ -727,18 +778,23 @@ int main(int argc, char **argv) {
   }
 
   tmt_dep_graph dep_graph = {0};
+  tmt_baseline_timing *base_timings = (tmt_baseline_timing *)calloc(TMT_MAX_FILES + 2, sizeof(tmt_baseline_timing));
+  size_t base_timing_count = 0;
   char baseline_cache[TMT_MAX_PATH] = "";
   double max_base_sec = 0.0;
   if (remaining_proof_trials > 0) {
     if (!tmt_check_executable_available(cfg.fstar_exe, err, sizeof(err))) {
-      fprintf(stderr, "error: %s\n", err);
+      emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count);
+      free(base_timings);
       tmt_rm_rf(scratch_dir);
       return 1;
     }
 
     if (cfg.cache_dir[0]) {
       if (!tmt_dir_exists(cfg.cache_dir)) {
-        fprintf(stderr, "error: --cache-dir '%s' does not exist or is not a directory\n", cfg.cache_dir);
+        snprintf(err, sizeof(err), "--cache-dir '%s' does not exist or is not a directory", cfg.cache_dir);
+        emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count);
+        free(base_timings);
         tmt_rm_rf(scratch_dir);
         return 1;
       }
@@ -757,8 +813,11 @@ int main(int argc, char **argv) {
     } else {
       snprintf(baseline_cache, sizeof(baseline_cache), "%s/baseline-cache", scratch_dir);
       if (!cfg.quiet) fprintf(stderr, "Building baseline F* cache for %u file(s)...\n", file_count);
+      int base_abnormal_kind = 0;
       if (!tmt_fstar_build_baseline_cache(&cfg, files, file_count, baseline_cache,
                                           &max_base_sec, NULL,
+                                          base_timings, TMT_MAX_FILES, &base_timing_count,
+                                          &base_abnormal_kind,
                                           err, sizeof(err))) {
 #ifndef _WIN32
         if (g_tmt_interrupted != 0) {
@@ -766,7 +825,12 @@ int main(int argc, char **argv) {
         } else
 #endif
         {
-          fprintf(stderr, "error: %s\n", err);
+          if (base_abnormal_kind != 0) {
+            tmt_run_after_abnormal_exit(&cfg, "baseline",
+                                        base_abnormal_kind == 1 ? "timeout" : "signal");
+          }
+          emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count);
+          free(base_timings);
           tmt_dep_graph_free(&dep_graph);
           tmt_rm_rf(scratch_dir);
           return 1;
@@ -787,7 +851,8 @@ int main(int argc, char **argv) {
 
     if (cfg.check_dependents) {
       if (!tmt_fstar_build_dep_graph(&cfg, files, file_count, &dep_graph, err, sizeof(err))) {
-        fprintf(stderr, "error: %s\n", err);
+        emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count);
+        free(base_timings);
         tmt_dep_graph_free(&dep_graph);
         tmt_rm_rf(scratch_dir);
         return 1;
@@ -813,21 +878,36 @@ int main(int argc, char **argv) {
   if (g_tmt_interrupted != 0) baseline_interrupted = true;
 #endif
   if (!baseline_interrupted && remaining_layer2_trials > 0 && !cfg.proof_only && cfg.test_cmd[0]) {
+    tmt_baseline_timing l2_timing;
+    int l2_abnormal_kind = 0;
     if (!tmt_c_check_baseline_test_cmd(&cfg, loaded[0].path, loaded[0].bytes, loaded[0].len,
-                                       scratch_dir, err, sizeof(err))) {
+                                       scratch_dir, &l2_timing, &l2_abnormal_kind, err, sizeof(err))) {
 #ifndef _WIN32
       if (g_tmt_interrupted != 0) {
         baseline_interrupted = true;
       } else
 #endif
       {
-        fprintf(stderr, "error: %s\n", err);
+        if (base_timings && base_timing_count < TMT_MAX_FILES + 2 && l2_timing.file[0]) {
+          base_timings[base_timing_count++] = l2_timing;
+        }
+        if (l2_abnormal_kind != 0) {
+          tmt_run_after_abnormal_exit(&cfg, "baseline-test-cmd",
+                                      l2_abnormal_kind == 1 ? "timeout" : "signal");
+        }
+        emit_baseline_failure_report(&cfg, "test-cmd", err, base_timings, base_timing_count, mutant_count);
+        free(base_timings);
         tmt_dep_graph_free(&dep_graph);
         tmt_rm_rf(scratch_dir);
         return 1;
       }
     }
+    if (base_timings && base_timing_count < TMT_MAX_FILES + 2 && l2_timing.file[0]) {
+      base_timings[base_timing_count++] = l2_timing;
+    }
   }
+  free(base_timings);
+  base_timings = NULL;
 
   tmt_report_meta report_meta;
   memset(&report_meta, 0, sizeof(report_meta));

@@ -399,9 +399,14 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     const char *cache_dir,
                                     double *max_file_sec,
                                     tmt_dep_graph *out_graph,
+                                    tmt_baseline_timing *timings_out, size_t max_timings,
+                                    size_t *timing_count_out,
+                                    int *abnormal_kind_out,
                                     char *err, size_t err_cap) {
   if (max_file_sec) *max_file_sec = 0.0;
   if (out_graph) { out_graph->nodes = NULL; out_graph->count = 0; }
+  if (timing_count_out) *timing_count_out = 0;
+  if (abnormal_kind_out) *abnormal_kind_out = 0;
   if (!tmt_mkdir_p(cache_dir)) {
     snprintf(err, err_cap, "failed to create baseline cache dir '%s'", cache_dir);
     return false;
@@ -458,17 +463,41 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 6);
     int rc = tmt_run_cmd_timeout(argv, NULL, base_to, cfg->kill_grace_sec,
                                  &timed_out, fstar_err, sizeof(fstar_err));
-    double elapsed_sec = (tmt_now_ms() - t0) / 1000.0;
+    double elapsed_ms = tmt_now_ms() - t0;
+    double elapsed_sec = elapsed_ms / 1000.0;
     if (max_file_sec && elapsed_sec > *max_file_sec) *max_file_sec = elapsed_sec;
 
+    if (timings_out && timing_count_out && *timing_count_out < max_timings) {
+      tmt_baseline_timing *bt = &timings_out[(*timing_count_out)++];
+      memset(bt, 0, sizeof(*bt));
+      tmt_normalize_display_path(cfg->work_root, build_order[i], bt->file, sizeof(bt->file));
+      bt->duration_ms = elapsed_ms;
+      snprintf(bt->status, sizeof(bt->status), "%s",
+               timed_out ? "timeout" : (rc == 0 ? "ok" : "failed"));
+    }
+
     if (timed_out) {
+      if (abnormal_kind_out) *abnormal_kind_out = 1;
       snprintf(err, err_cap, "baseline verification timed out after %us on %s (increase with --baseline-timeout SEC)",
                base_to, build_order[i]);
+      if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
       return false;
     }
     if (rc != 0) {
-      snprintf(err, err_cap, "baseline verification failed on %s (exit %d): %.200s",
-               build_order[i], rc, fstar_err);
+      if (abnormal_kind_out && tmt_rc_is_signal_or_crash(rc)) *abnormal_kind_out = 2;
+      char *nl = strchr(fstar_err, '\n');
+      if (nl) *nl = '\0';
+      size_t el = strlen(fstar_err);
+      while (el > 0 && (fstar_err[el - 1] == '\r' || fstar_err[el - 1] == ' ')) fstar_err[--el] = '\0';
+      tmt_utf8_truncate_inplace(fstar_err, 200);
+      if (fstar_err[0]) {
+        snprintf(err, err_cap, "baseline verification failed on %s (exit %d): %s",
+                 build_order[i], rc, fstar_err);
+      } else {
+        snprintf(err, err_cap, "baseline verification failed on %s (exit %d)",
+                 build_order[i], rc);
+      }
+      if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
       return false;
     }
   }
@@ -674,11 +703,14 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const char *worker_dir,
                             const tmt_dep_graph *dep_graph,
                             bool *proof_passed, bool *timed_out,
-                            bool *grace_escalated,
+                            bool *grace_exited, bool *grace_escalated,
+                            bool *abnormal_signal,
                             char *detail, size_t detail_cap) {
   *proof_passed = false;
   *timed_out = false;
+  if (grace_exited) *grace_exited = false;
   if (grace_escalated) *grace_escalated = false;
+  if (abnormal_signal) *abnormal_signal = false;
   if (detail && detail_cap > 0) detail[0] = '\0';
 
   char overlay_dir[TMT_MAX_PATH], wcache_dir[TMT_MAX_PATH], marker_path[TMT_MAX_PATH];
@@ -768,18 +800,23 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             extra_argv, extra_argc, admit_target, false,
                             timed_out, grace_escalated, err_buf, sizeof(err_buf));
     if (*timed_out) {
+#ifndef _WIN32
+      if (grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
+#endif
       snprintf(detail, detail_cap, "F* verification timed out after %us%s", cfg->timeout_sec,
                (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
       return true;
     }
     if (format_fstar_infra_rc(rc, NULL, detail, detail_cap)) {
+      if (abnormal_signal && tmt_rc_is_signal_or_crash(rc)) *abnormal_signal = true;
       return false;
     }
     if (rc != 0) {
       *proof_passed = false;
       char *nl = strchr(err_buf, '\n');
       if (nl) *nl = '\0';
-      snprintf(detail, detail_cap, "%.200s", err_buf[0] ? err_buf : "F* verification rejected mutant");
+      tmt_utf8_truncate_inplace(err_buf, 200);
+      snprintf(detail, detail_cap, "%s", err_buf[0] ? err_buf : "F* verification rejected mutant");
       return true;
     }
     if (cfg->fast_fn && dep_count == 0) {
@@ -794,18 +831,23 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                           extra_argv, extra_argc, NULL, dep_count > 0,
                           timed_out, grace_escalated, err_buf, sizeof(err_buf));
   if (*timed_out) {
+#ifndef _WIN32
+    if (grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
+#endif
     snprintf(detail, detail_cap, "F* verification timed out after %us%s", cfg->timeout_sec,
              (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
     return true;
   }
   if (format_fstar_infra_rc(rc, NULL, detail, detail_cap)) {
+    if (abnormal_signal && tmt_rc_is_signal_or_crash(rc)) *abnormal_signal = true;
     return false;
   }
   if (rc != 0) {
     *proof_passed = false;
     char *nl = strchr(err_buf, '\n');
     if (nl) *nl = '\0';
-    snprintf(detail, detail_cap, "%.200s", err_buf[0] ? err_buf : "F* verification rejected mutant");
+    tmt_utf8_truncate_inplace(err_buf, 200);
+    snprintf(detail, detail_cap, "%s", err_buf[0] ? err_buf : "F* verification rejected mutant");
     return true;
   }
 
@@ -860,18 +902,23 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                               extra_argv, extra_argc, NULL, (di + 1 < dep_count),
                               timed_out, grace_escalated, err_buf, sizeof(err_buf));
       if (*timed_out) {
+#ifndef _WIN32
+        if (grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
+#endif
         snprintf(detail, detail_cap, "dependent module %s timed out after %us%s", dep_base, cfg->timeout_sec,
                  (grace_escalated && *grace_escalated) ? " (SIGKILL after --kill-grace)" : "");
         return true;
       }
       if (format_fstar_infra_rc(rc, dep_base, detail, detail_cap)) {
+        if (abnormal_signal && tmt_rc_is_signal_or_crash(rc)) *abnormal_signal = true;
         return false;
       }
       if (rc != 0) {
         *proof_passed = false;
         char *nl = strchr(err_buf, '\n');
         if (nl) *nl = '\0';
-        snprintf(detail, detail_cap, "killed by dependent %s: %.160s",
+        tmt_utf8_truncate_inplace(err_buf, 160);
+        snprintf(detail, detail_cap, "killed by dependent %s: %s",
                  dep_base, err_buf[0] ? err_buf : "verification failed");
         return true;
       }

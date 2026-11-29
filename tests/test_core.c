@@ -889,6 +889,242 @@ static void test_v050_dogfood_fixes(const char *tsv_path) {
   }
 }
 
+static void test_v060_dogfood_fixes(const char *tsv_path) {
+  /* 1. Unused tmt:ignore directive detection (without double-warning invalid directives) */
+  const char *src_unused =
+    "module UnusedIgn\n"
+    "let f (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary:>]\n"
+    "let g (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary:<=]\n"
+    "let h (x: int) : int = x // tmt:ignore\n"
+    "let k (x: int) : bool = x >= 18 // tmt:ignore[bogus-rule]\n"
+    "let m (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary\n";
+  TmtPulseTypes_candidate cands[64];
+  uint32_t nc = TmtPulseExtractor_extract_fst((uint8_t *)src_unused, (uint32_t)strlen(src_unused),
+                                              cands, 64, false, false);
+  tmt_file_index fidx;
+  assert(tmt_file_index_build(&fidx, src_unused, strlen(src_unused)));
+  /* Lines 3 (wrong repl :<=) and 4 (no candidate) are unused; lines 5 and 6 are invalid (not double-warned) */
+  size_t unused_w = tmt_warn_unused_ignore_directives(&fidx, "unused.fst", cands, nc,
+                                                      src_unused, strlen(src_unused), NULL);
+  assert(unused_w == 2);
+  size_t invalid_w = tmt_warn_invalid_ignore_directives(&fidx, "unused.fst", NULL);
+  assert(invalid_w == 2);
+  tmt_file_index_free(&fidx);
+
+  /* 2. --after-abnormal-exit CLI parsing + UTF-8 safe truncation + signal/crash rc classification */
+  char jp[256];
+  memset(jp, 0, sizeof(jp));
+  for (int k = 0; k < 70; k++) memcpy(jp + k * 3, "\xe3\x81\x82", 3); /* 70 x 'あ' = 210 bytes */
+  tmt_utf8_truncate_inplace(jp, 200);
+  assert(strlen(jp) == 198); /* 66 * 3 = 198, never splits 3-byte UTF-8 char */
+  assert((unsigned char)jp[197] == 0x82);
+
+#ifndef _WIN32
+  /* Direct execvp (F*): only negative signal codes (-1000-sig), NOT normal exit 134 */
+  assert(tmt_rc_is_signal_or_crash(-1009) == true);
+  assert(tmt_rc_is_signal_or_crash(134) == false);
+  assert(tmt_rc_is_signal_or_crash(1) == false);
+  assert(tmt_rc_is_signal_or_crash(127) == false);
+  assert(tmt_rc_is_signal_or_crash(-1) == false);
+  /* Shell-wrapped (--test-cmd): both direct signals and 128+sig child signal exits */
+  assert(tmt_shell_rc_is_signal_or_crash(-1009) == true);
+  assert(tmt_shell_rc_is_signal_or_crash(134) == true);
+  assert(tmt_shell_rc_is_signal_or_crash(139) == true);
+  assert(tmt_shell_rc_is_signal_or_crash(1) == false);
+  assert(tmt_shell_rc_is_signal_or_crash(127) == false);
+  assert(tmt_shell_rc_is_signal_or_crash(-1) == false);
+#endif
+
+  /* Inline trailing ignore on line 1 must not bleed into line 2 */
+  const char *src_bleed =
+    "let h (x: int) : int = x // tmt:ignore\n"
+    "let k (x: int) : bool = x >= 18\n";
+  tmt_file_index bidx;
+  assert(tmt_file_index_build(&bidx, src_bleed, strlen(src_bleed)));
+  assert(tmt_ignore_matches_candidate(&bidx, 2, 27, 2, ">") == false);
+  tmt_file_index_free(&bidx);
+
+  /* Preceding-line tmt:ignore shadowed by same-line non-matching directive must warn as unused */
+  const char *src_shadow =
+    "// tmt:ignore\n"
+    "let k (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary@99]\n";
+  TmtPulseTypes_candidate scands[16];
+  uint32_t snc = TmtPulseExtractor_extract_fst((uint8_t *)src_shadow, (uint32_t)strlen(src_shadow),
+                                               scands, 16, false, false);
+  tmt_file_index sidx;
+  assert(tmt_file_index_build(&sidx, src_shadow, strlen(src_shadow)));
+  assert(tmt_warn_unused_ignore_directives(&sidx, "shadow.fst", scands, snc,
+                                           src_shadow, strlen(src_shadow), NULL) == 2);
+  tmt_file_index_free(&sidx);
+
+  /* Invalid mid-string UTF-8 bytes are replaced with \ufffd by tmt_json_escape */
+  {
+    FILE *jf = tmpfile();
+    assert(jf != NULL);
+    const char bad_utf8[] = {'a', (char)0xFF, (char)0xE3, (char)0x81, 'b', '\0'};
+    tmt_json_escape(jf, bad_utf8);
+    rewind(jf);
+    char jbuf[128] = "";
+    size_t jn = fread(jbuf, 1, sizeof(jbuf) - 1, jf);
+    jbuf[jn] = '\0';
+    fclose(jf);
+    assert(strcmp(jbuf, "\"a\\ufffd\\ufffd\\ufffdb\"") == 0);
+  }
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  tmt_config_init(cfg);
+  char err[256] = "";
+  char *argv_hook[] = {"tmfstar", "--after-abnormal-exit", "echo cleanup"};
+  assert(tmt_config_parse_args(cfg, 3, argv_hook, err, sizeof(err)));
+  assert(strcmp(cfg->after_abnormal_exit, "echo cleanup") == 0);
+
+  /* 3. Unconditional graceExited & graceEscalated + evaluation state + baseline-failed JSON */
+  cfg->format = TMT_FMT_JSON;
+  tmt_trial_result item;
+  memset(&item, 0, sizeof(item));
+  snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-0000000000000001");
+  snprintf(item.mutant.file, sizeof(item.mutant.file), "A.fst");
+  snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), ">=");
+  snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), ">");
+  item.mutant.cand.rule_id = 2;
+  item.mutant.cand.edit.line = 1;
+  item.mutant.cand.edit.col = 5;
+  item.verdict = 1;
+
+  tmt_result_list rl = { .items = &item, .count = 1, .capacity = 1 };
+  tmt_report_meta meta;
+  memset(&meta, 0, sizeof(meta));
+
+  FILE *tmp = tmpfile();
+  assert(tmp != NULL);
+  tmt_report_emit_ex(cfg, &rl, &meta, tmp);
+  rewind(tmp);
+  char buf[4096];
+  size_t nread = fread(buf, 1, sizeof(buf) - 1, tmp);
+  buf[nread] = '\0';
+  fclose(tmp);
+  assert(strstr(buf, "\"evaluation\": \"complete\"") != NULL);
+  assert(strstr(buf, "\"graceExited\": 0, \"graceEscalated\": 0") != NULL);
+
+  /* Baseline-failed JSON report with timings */
+  tmt_baseline_timing bts[2];
+  memset(bts, 0, sizeof(bts));
+  snprintf(bts[0].file, sizeof(bts[0].file), "A.fst");
+  bts[0].duration_ms = 1200.0;
+  snprintf(bts[0].status, sizeof(bts[0].status), "ok");
+  snprintf(bts[1].file, sizeof(bts[1].file), "B.fst");
+  bts[1].duration_ms = 5000.0;
+  snprintf(bts[1].status, sizeof(bts[1].status), "timeout");
+
+  tmt_result_list empty_rl = {0};
+  memset(&meta, 0, sizeof(meta));
+  meta.baseline_failed = true;
+  meta.incomplete = true;
+  meta.unevaluated_count = 3;
+  snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "fstar");
+  snprintf(meta.baseline_error, sizeof(meta.baseline_error), "baseline verification timed out");
+  meta.baseline_timings = bts;
+  meta.baseline_timing_count = 2;
+
+  tmp = tmpfile();
+  assert(tmp != NULL);
+  tmt_report_emit_ex(cfg, &empty_rl, &meta, tmp);
+  rewind(tmp);
+  nread = fread(buf, 1, sizeof(buf) - 1, tmp);
+  buf[nread] = '\0';
+  fclose(tmp);
+  assert(strstr(buf, "\"evaluation\": \"baseline-failed\"") != NULL);
+  assert(strstr(buf, "\"baselineStage\": \"fstar\"") != NULL);
+  assert(strstr(buf, "\"baselineTimings\"") != NULL);
+  assert(strstr(buf, "\"status\": \"timeout\"") != NULL);
+  assert(strstr(buf, "\"graceExited\": 0, \"graceEscalated\": 0") != NULL);
+
+  /* 4. PICT v060-dogfood matrix (23 rows) */
+  if (tsv_path && tmt_file_exists(tsv_path)) {
+    FILE *fp = fopen(tsv_path, "r");
+    assert(fp != NULL);
+    char line[256];
+    assert(fgets(line, sizeof(line), fp) != NULL);
+    int rows = 0;
+    while (fgets(line, sizeof(line), fp)) {
+      char gr[32], bo[32], of[32], ah[32], ui[32];
+      if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s", gr, bo, of, ah, ui) != 5) continue;
+
+      /* Check unused ignore axis */
+      const char *snip =
+        (strcmp(ui, "UnusedUnscoped") == 0)  ? "let f (x:int) : int = x // tmt:ignore\n" :
+        (strcmp(ui, "UnusedQualified") == 0) ? "let f (x:int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary@99]\n" :
+                                               "let f (x:int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary:>]\n";
+      TmtPulseTypes_candidate pc[16];
+      uint32_t pnc = TmtPulseExtractor_extract_fst((uint8_t *)snip, (uint32_t)strlen(snip), pc, 16, false, false);
+      tmt_file_index pidx;
+      assert(tmt_file_index_build(&pidx, snip, strlen(snip)));
+      size_t uw = tmt_warn_unused_ignore_directives(&pidx, "p.fst", pc, pnc, snip, strlen(snip), NULL);
+      if (strcmp(ui, "UnusedUnscoped") == 0 || strcmp(ui, "UnusedQualified") == 0) {
+        assert(uw == 1);
+      } else {
+        assert(uw == 0);
+      }
+      tmt_file_index_free(&pidx);
+
+      /* Check JSON summary grace counters and evaluation state */
+      item.grace_exited = (strcmp(gr, "GraceExited") == 0);
+      item.grace_escalated = (strcmp(gr, "GraceEscalated") == 0);
+      item.verdict = (item.grace_exited || item.grace_escalated) ? 7 : 1;
+      memset(&meta, 0, sizeof(meta));
+      if (strcmp(bo, "Ok") != 0) {
+        meta.baseline_failed = true;
+        meta.incomplete = true;
+        snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "%s",
+                 (strncmp(bo, "FStar", 5) == 0) ? "fstar" : "test-cmd");
+        snprintf(meta.baseline_error, sizeof(meta.baseline_error), "failed");
+      }
+      /* Check report emission across requested OutputFormat */
+      cfg->format =
+        (strcmp(of, "Text") == 0)  ? TMT_FMT_TEXT :
+        (strcmp(of, "Jsonl") == 0) ? TMT_FMT_JSONL :
+        (strcmp(of, "Sarif") == 0) ? TMT_FMT_SARIF : TMT_FMT_JSON;
+      FILE *tf = tmpfile();
+      assert(tf != NULL);
+      tmt_report_emit_ex(cfg, meta.baseline_failed ? &empty_rl : &rl, &meta, tf);
+      rewind(tf);
+      size_t nr = fread(buf, 1, sizeof(buf) - 1, tf);
+      buf[nr] = '\0';
+      fclose(tf);
+      if (cfg->format == TMT_FMT_JSON) {
+        if (meta.baseline_failed) {
+          assert(strstr(buf, "\"evaluation\": \"baseline-failed\"") != NULL);
+        } else {
+          assert(strstr(buf, "\"evaluation\": \"complete\"") != NULL);
+          if (strcmp(gr, "GraceExited") == 0) {
+            assert(strstr(buf, "\"graceExited\": 1, \"graceEscalated\": 0") != NULL);
+          } else if (strcmp(gr, "GraceEscalated") == 0) {
+            assert(strstr(buf, "\"graceExited\": 0, \"graceEscalated\": 1") != NULL);
+          } else {
+            assert(strstr(buf, "\"graceExited\": 0, \"graceEscalated\": 0") != NULL);
+          }
+        }
+      } else if (cfg->format == TMT_FMT_TEXT) {
+        if (meta.baseline_failed) {
+          assert(strstr(buf, "BASELINE FAILED") != NULL);
+        } else {
+          assert(strstr(buf, "Summary:") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_SARIF) {
+        assert(strstr(buf, "\"version\": \"2.1.0\"") != NULL);
+      }
+      rows++;
+    }
+    fclose(fp);
+    assert(rows >= 23);
+    printf("PASS: PICT v060-dogfood (%d rows + graceExited/graceEscalated + baseline-failed JSON + unused ignore)\n", rows);
+  } else {
+    puts("PASS: v0.6.0 dogfood fixes");
+  }
+  free(cfg);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -905,6 +1141,7 @@ int main(int argc, char **argv) {
   test_v030_dogfood_features(argc >= 4 ? argv[3] : "verification/pict/dogfood-features.tsv");
   test_v040_dogfood_fixes(argc >= 5 ? argv[4] : "verification/pict/v040-dogfood.tsv");
   test_v050_dogfood_fixes(argc >= 6 ? argv[5] : "verification/pict/v050-dogfood.tsv");
+  test_v060_dogfood_fixes(argc >= 7 ? argv[6] : "verification/pict/v060-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

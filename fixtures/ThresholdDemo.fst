@@ -13,6 +13,6 @@ let is_adult_weak (age: U32.t) : bool =
 let is_adult_strong (age: U32.t) : b:bool{b <==> U32.v age >= 18} =
   U32.gte age 18ul
 
-// Suppressed mutation via tmt:ignore
+// Suppressed mutation via inline ignore directive
 let clamped_step (x: U32.t) : U32.t =
   if U32.lt x 10ul then U32.add x 1ul else x // tmt:ignore intentional step

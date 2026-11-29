@@ -1,0 +1,6 @@
+# PICT model for v0.6.0 dogfooding fixes (Go v0.7.0 / npm 0.10.3 cross-language parity)
+GraceOutcome: None, GraceExited, GraceEscalated
+BaselineOutcome: Ok, FStarTimeout, FStarFail, TestCmdTimeout, TestCmdFail
+OutputFormat: Text, Json, Jsonl, Sarif
+AbnormalExitHook: Unset, ConfiguredOk, ConfiguredFail
+UnusedIgnore: AllMatched, UnusedUnscoped, UnusedQualified, ScopedFilterNoFalsePos

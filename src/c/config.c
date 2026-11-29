@@ -132,7 +132,7 @@ static void find_json_string_list(const char *json, const char *key,
 
 static bool is_known_config_key(const char *key) {
   static const char *const known[] = {
-    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "cFile", "cTestCmd",
+    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "afterAbnormalExit", "cFile", "cTestCmd",
     "baseline", "include", "exclude", "checkpointInputs",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
     "proofOnly", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
@@ -192,6 +192,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   if (find_json_string(json, "krml", tmp, sizeof(tmp))) snprintf(cfg->krml_exe, sizeof(cfg->krml_exe), "%s", tmp);
   if (find_json_string(json, "fstarArgs", tmp, sizeof(tmp))) snprintf(cfg->fstar_args, sizeof(cfg->fstar_args), "%s", tmp);
   if (find_json_string(json, "testCmd", tmp, sizeof(tmp))) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", tmp);
+  if (find_json_string(json, "afterAbnormalExit", tmp, sizeof(tmp))) snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", tmp);
   if (find_json_string(json, "cFile", tmp, sizeof(tmp))) snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", tmp);
   if (find_json_string(json, "cTestCmd", tmp, sizeof(tmp))) snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "%s", tmp);
   if (find_json_string(json, "baseline", tmp, sizeof(tmp))) snprintf(cfg->baseline_in, sizeof(cfg->baseline_in), "%s", tmp);
@@ -345,6 +346,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       snprintf(cfg->fstar_args, sizeof(cfg->fstar_args), "%s", argv[++i]);
     } else if (strcmp(a, "--test-cmd") == 0 && i + 1 < argc) {
       snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", argv[++i]);
+    } else if (strcmp(a, "--after-abnormal-exit") == 0 && i + 1 < argc) {
+      snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", argv[++i]);
     } else if (strcmp(a, "--c-file") == 0 && i + 1 < argc) {
       snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", argv[++i]);
     } else if (strcmp(a, "--c-test-cmd") == 0 && i + 1 < argc) {
@@ -548,6 +551,7 @@ void tmt_print_help(FILE *out) {
     "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
     "  --check-dependents      Re-verify dependent local modules when a mutant survives its own module\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
+    "  --after-abnormal-exit CMD Cleanup hook run when a trial times out or exits by signal\n"
     "  --c-file PATH           Layer 2 KaRaMeL-extracted C file for operand tracing\n"
     "  --c-test-cmd CMD        Command running C test binary for operand tracing\n"
     "  --include-specs         Also mutate specification/proof regions\n"

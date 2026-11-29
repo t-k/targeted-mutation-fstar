@@ -6,19 +6,39 @@
 
 void tmt_json_escape(FILE *out, const char *s) {
   fputc('"', out);
-  for (; s && *s; s++) {
-    unsigned char c = (unsigned char)*s;
-    switch (c) {
-      case '"':  fputs("\\\"", out); break;
-      case '\\': fputs("\\\\", out); break;
-      case '\b': fputs("\\b", out); break;
-      case '\f': fputs("\\f", out); break;
-      case '\n': fputs("\\n", out); break;
-      case '\r': fputs("\\r", out); break;
-      case '\t': fputs("\\t", out); break;
-      default:
-        if (c < 0x20) fprintf(out, "\\u%04x", c);
-        else fputc(c, out);
+  const unsigned char *p = (const unsigned char *)s;
+  while (p && *p) {
+    unsigned char c = *p;
+    if (c < 0x80) {
+      switch (c) {
+        case '"':  fputs("\\\"", out); break;
+        case '\\': fputs("\\\\", out); break;
+        case '\b': fputs("\\b", out); break;
+        case '\f': fputs("\\f", out); break;
+        case '\n': fputs("\\n", out); break;
+        case '\r': fputs("\\r", out); break;
+        case '\t': fputs("\\t", out); break;
+        default:
+          if (c < 0x20) fprintf(out, "\\u%04x", c);
+          else fputc(c, out);
+      }
+      p++;
+    } else if (c >= 0xC2 && c <= 0xDF && (p[1] & 0xC0) == 0x80) {
+      fputc(p[0], out); fputc(p[1], out);
+      p += 2;
+    } else if (c >= 0xE0 && c <= 0xEF &&
+               (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 &&
+               !(c == 0xE0 && p[1] < 0xA0) && !(c == 0xED && p[1] >= 0xA0)) {
+      fputc(p[0], out); fputc(p[1], out); fputc(p[2], out);
+      p += 3;
+    } else if (c >= 0xF0 && c <= 0xF4 &&
+               (p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80 &&
+               !(c == 0xF0 && p[1] < 0x90) && !(c == 0xF4 && p[1] >= 0x90)) {
+      fputc(p[0], out); fputc(p[1], out); fputc(p[2], out); fputc(p[3], out);
+      p += 4;
+    } else {
+      fputs("\\ufffd", out);
+      p++;
     }
   }
   fputc('"', out);
@@ -521,6 +541,7 @@ bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
     r->reached = (strstr(line, "\"reached\":true") != NULL);
     r->diverged = (strstr(line, "\"diverged\":true") != NULL);
     r->has_witness = (strstr(line, "\"hasWitness\":true") != NULL);
+    r->grace_exited = (strstr(line, "\"graceExited\":true") != NULL);
     r->grace_escalated = (strstr(line, "\"graceEscalated\":true") != NULL);
     const char *wk = strstr(line, "\"witness\":");
     if (wk) r->witness_val = (int64_t)strtoll(wk + 10, NULL, 10);
@@ -553,7 +574,7 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
   fprintf(fp, ",\"verdictCode\":%u,\"verdict\":", (unsigned)res->verdict);
   json_escape(fp, tmt_verdict_name(res->verdict));
   fprintf(fp, ",\"proofPassed\":%s,\"testRan\":%s,\"testFailed\":%s,\"hasTrace\":%s,"
-              "\"reached\":%s,\"diverged\":%s,\"hasWitness\":%s,\"graceEscalated\":%s,"
+              "\"reached\":%s,\"diverged\":%s,\"hasWitness\":%s,\"graceExited\":%s,\"graceEscalated\":%s,"
               "\"witness\":%lld,\"synthesizedThreshold\":%lld,\"durationMs\":%.2f}\n",
           res->proof_passed ? "true" : "false",
           res->test_ran ? "true" : "false",
@@ -562,6 +583,7 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
           res->reached ? "true" : "false",
           res->diverged ? "true" : "false",
           res->has_witness ? "true" : "false",
+          res->grace_exited ? "true" : "false",
           res->grace_escalated ? "true" : "false",
           (long long)res->witness_val,
           (long long)res->synthesized_threshold,
@@ -576,7 +598,21 @@ bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_re
 static void emit_text(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
-  size_t grace_escalated = 0, unevaluated = 0;
+  size_t grace_exited = 0, grace_escalated = 0, unevaluated = 0;
+
+  if (meta && meta->baseline_failed) {
+    fprintf(out, "BASELINE FAILED (%s): %s\n",
+            meta->baseline_stage[0] ? meta->baseline_stage : "unknown",
+            meta->baseline_error[0] ? meta->baseline_error : "baseline failed");
+    if (meta->baseline_timings && meta->baseline_timing_count > 0) {
+      fprintf(out, "Baseline timings:\n");
+      for (size_t i = 0; i < meta->baseline_timing_count; i++) {
+        const tmt_baseline_timing *bt = &meta->baseline_timings[i];
+        fprintf(out, "  %s: %.1fs (%s)\n", bt->file, bt->duration_ms / 1000.0, bt->status);
+      }
+    }
+    return;
+  }
 
   if (meta && meta->trace_baseline_failed && meta->trace_warning[0]) {
     fprintf(out, "WARNING: %s\n", meta->trace_warning);
@@ -586,6 +622,7 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
     const tmt_trial_result *r = &results->items[i];
     if (r->unevaluated) { unevaluated++; continue; }
     evaluated++;
+    if (r->grace_exited) grace_exited++;
     if (r->grace_escalated) grace_escalated++;
     if (r->suppressed_by_baseline) { suppressed++; continue; }
     switch (r->verdict) {
@@ -637,6 +674,7 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
           "%zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
           evaluated, proof_killed, spec_gaps, input_gaps,
           assertion_gaps, survived, unreached, timeouts, ignored);
+  if (grace_exited > 0) fprintf(out, " | %zu grace_exited", grace_exited);
   if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
   if ((meta && meta->incomplete) || total_uneval > 0) {
@@ -672,6 +710,9 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
           r->test_failed ? "true" : "false",
           r->suppressed_by_baseline ? "true" : "false",
           r->duration_ms);
+  if (r->grace_exited) {
+    fprintf(out, ",\"graceExited\":true");
+  }
   if (r->grace_escalated) {
     fprintf(out, ",\"graceEscalated\":true");
   }
@@ -692,10 +733,11 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
 static void emit_json(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0;
-  size_t grace_escalated = 0, unevaluated = 0;
+  size_t grace_exited = 0, grace_escalated = 0, unevaluated = 0;
   for (size_t i = 0; i < results->count; i++) {
     if (results->items[i].unevaluated) { unevaluated++; continue; }
     evaluated++;
+    if (results->items[i].grace_exited) grace_exited++;
     if (results->items[i].grace_escalated) grace_escalated++;
     switch (results->items[i].verdict) {
       case 1: proof_killed++; break;
@@ -710,12 +752,34 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
     }
   }
   size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
-  bool is_incomplete = (meta && meta->incomplete) || total_uneval > 0;
+  bool baseline_failed = (meta && meta->baseline_failed);
+  bool is_incomplete = baseline_failed || (meta && meta->incomplete) || total_uneval > 0;
+  const char *eval_state = baseline_failed ? "baseline-failed" : (is_incomplete ? "incomplete" : "complete");
   fprintf(out,
     "{\n  \"schemaVersion\": %d,\n  \"tool\": \"targeted-mutation-fstar\",\n  \"version\": \"%s\",\n"
+    "  \"evaluation\": \"%s\",\n"
     "  \"verificationScope\": \"%s\",\n",
-    TMT_SCHEMA_VERSION, TMT_VERSION,
+    TMT_SCHEMA_VERSION, TMT_VERSION, eval_state,
     (meta && meta->check_dependents) ? "module+dependents" : "module");
+  if (baseline_failed) {
+    fprintf(out, "  \"baselineStage\": ");
+    json_escape(out, meta->baseline_stage[0] ? meta->baseline_stage : "unknown");
+    fprintf(out, ",\n  \"baselineError\": ");
+    json_escape(out, meta->baseline_error);
+    fprintf(out, ",\n");
+    if (meta->baseline_timings && meta->baseline_timing_count > 0) {
+      fprintf(out, "  \"baselineTimings\": [\n");
+      for (size_t i = 0; i < meta->baseline_timing_count; i++) {
+        const tmt_baseline_timing *bt = &meta->baseline_timings[i];
+        fprintf(out, "    {\"file\": ");
+        json_escape(out, bt->file);
+        fprintf(out, ", \"durationMs\": %.2f, \"status\": ", bt->duration_ms);
+        json_escape(out, bt->status);
+        fprintf(out, "}%s\n", (i + 1 < meta->baseline_timing_count) ? "," : "");
+      }
+      fprintf(out, "  ],\n");
+    }
+  }
   if (is_incomplete) {
     fprintf(out, "  \"incomplete\": true,\n  \"unevaluated\": %zu,\n", total_uneval);
   }
@@ -726,12 +790,11 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
   }
   fprintf(out,
     "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"inputGap\": %zu, "
-    "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu",
+    "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu, "
+    "\"graceExited\": %zu, \"graceEscalated\": %zu",
     evaluated, proof_killed, spec_gaps, input_gaps,
-    assertion_gaps, survived, unreached, timeouts, ignored);
-  if (grace_escalated > 0) {
-    fprintf(out, ", \"graceEscalated\": %zu", grace_escalated);
-  }
+    assertion_gaps, survived, unreached, timeouts, ignored,
+    grace_exited, grace_escalated);
   if (is_incomplete) {
     fprintf(out, ", \"unevaluated\": %zu", total_uneval);
   }

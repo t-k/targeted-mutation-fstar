@@ -116,13 +116,14 @@ let both (a b: int) : bool =
   a < 10 && b < 20 // tmt:ignore[infix-cmp-boundary@3] only the first `<` is equivalent
 ```
 
-Unknown rule names or malformed brackets inside `tmt:ignore[...]` emit a warning on `stderr` rather than silently leaving mutants unsuppressed.
+Unknown rule names, malformed brackets, or unused `tmt:ignore` directives (matching 0 candidates) emit a warning on `stderr` rather than silently leaving mutants unsuppressed.
 
 ### Timeouts, Graceful Shutdown, and Checkpoints
 
-- **`--baseline-timeout SEC`** (config `baselineTimeout`): Controls the timeout for baseline `.checked` builds (default `6x --timeout`) and baseline `--test-cmd` pre-checks (default `2x --timeout`).
-- **`--kill-grace SEC`** (config `killGrace`, POSIX): Sends `SIGTERM` to the child process group on timeout and waits up to `SEC` seconds before escalating to `SIGKILL`. Trials that required `SIGKILL` are counted in JSON `summary.graceEscalated` (`graceEscalated: true` per item) and text `forced_kill` so you can tune `--kill-grace` when heavy test harnesses need extra cleanup time.
-- **Interrupted runs (`SIGINT` / `SIGTERM`)**: On POSIX, interrupting `analyze` stops active workers, cleans up temporary scratch directories, and emits a valid partial report (`"incomplete": true`, `"unevaluated": N` in JSON). Re-run with the same `--checkpoint` file to evaluate only the remaining mutants, or pass `--checkpoint FILE --report-only` to regenerate a report from completed entries without invoking F\*.
+- **`--baseline-timeout SEC`** (config `baselineTimeout`): Controls the timeout for baseline `.checked` builds (default `6x --timeout`) and baseline `--test-cmd` pre-checks (default `2x --timeout`). When baseline verification fails or times out, per-module timings are printed on `stderr` and `--format json` emits a valid JSON report with `"evaluation": "baseline-failed"`, `"baselineStage"`, `"baselineError"`, and `"baselineTimings"` instead of 0-byte output (still exiting `1`).
+- **`--kill-grace SEC`** (config `killGrace`, POSIX): Sends `SIGTERM` to the child process group on timeout and waits up to `SEC` seconds before escalating to `SIGKILL`. JSON `summary` always includes `"graceExited"` (exited cleanly during `--kill-grace`) and `"graceEscalated"` (required `SIGKILL`), even when `0`, alongside `grace_exited` / `forced_kill` in text summaries.
+- **`--after-abnormal-exit CMD`** (config `afterAbnormalExit`): Optional cleanup hook invoked whenever a trial or baseline times out or terminates by signal/crash, with `TMT_MUTANT_ID` and `TMT_ABNORMAL_REASON` (`timeout` or `signal`) set in the environment.
+- **Interrupted runs (`SIGINT` / `SIGTERM`)**: On POSIX, interrupting `analyze` stops active workers, cleans up temporary scratch directories, and emits a valid partial report (`"evaluation": "incomplete"`, `"incomplete": true`, `"unevaluated": N` in JSON). Re-run with the same `--checkpoint` file to evaluate only the remaining mutants, or pass `--checkpoint FILE --report-only` to regenerate a report from completed entries without invoking F\*.
 
 ### Layer 2 Quick Start (Extracted C + Operand Trace + CI Gate)
 
@@ -168,7 +169,7 @@ targeted-mutation-fstar analyze --fn is_adult_weak \
 
 > **Note on `list` formats:** `analyze` supports `text`, `json`, `jsonl`, and `sarif`. `list` supports `text`, `json`, and `jsonl` (passing `--format sarif` to `list` exits with code `1`).
 
-Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointResetOnMismatch`). Unknown keys emit a warning including the active `targeted-mutation-fstar` version.
+Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `afterAbnormalExit`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointResetOnMismatch`). Unknown keys emit a warning including the active `targeted-mutation-fstar` version.
 
 > **Note on Layer 2 `--test-cmd` / `--c-test-cmd`:** Standard `--test-cmd` runs in an isolated workspace copy, whereas `--c-test-cmd` and commands referencing `$TMT_MUTANT_FILE` run in your working directory (`work_root`). Because mutations can alter control flow or external endpoints, run Layer 2 tests only against isolated/local test environments.
 

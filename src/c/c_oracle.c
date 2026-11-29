@@ -184,10 +184,16 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                    const char *sample_file,
                                    const char *sample_bytes, size_t sample_len,
                                    const char *scratch_dir,
+                                   tmt_baseline_timing *timing_out,
+                                   int *abnormal_kind_out,
                                    char *err, size_t err_cap) {
+  if (abnormal_kind_out) *abnormal_kind_out = 0;
+  if (timing_out) memset(timing_out, 0, sizeof(*timing_out));
   if (!cfg->test_cmd[0]) return true;
   bool timed_out = false;
   int rc = 0;
+  char cmd_err[512] = "";
+  double t0 = tmt_now_ms();
   uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 2);
   if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
     char base_path[TMT_MAX_PATH];
@@ -196,9 +202,10 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
       snprintf(err, err_cap, "failed to write baseline file for --test-cmd pre-check");
       return false;
     }
-    rc = tmt_run_shell_timeout(cfg->test_cmd, cfg->work_root,
-                               "TMT_MUTANT_FILE", base_path,
-                               base_to, cfg->kill_grace_sec, &timed_out);
+    rc = tmt_run_shell_timeout_capture(cfg->test_cmd, cfg->work_root,
+                                       "TMT_MUTANT_FILE", base_path,
+                                       base_to, cfg->kill_grace_sec, &timed_out,
+                                       cmd_err, sizeof(cmd_err));
   } else {
     char rel[TMT_MAX_PATH];
     if (!normalize_rel_path(cfg->work_root, sample_file, rel, sizeof(rel))) {
@@ -213,17 +220,37 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
       snprintf(err, err_cap, "failed to prepare isolated baseline workspace for --test-cmd");
       return false;
     }
-    rc = tmt_run_shell_timeout(cfg->test_cmd, iso_dir, NULL, NULL,
-                               base_to, cfg->kill_grace_sec, &timed_out);
+    rc = tmt_run_shell_timeout_capture(cfg->test_cmd, iso_dir, NULL, NULL,
+                                       base_to, cfg->kill_grace_sec, &timed_out,
+                                       cmd_err, sizeof(cmd_err));
     tmt_rm_rf(iso_dir);
   }
+  double elapsed_ms = tmt_now_ms() - t0;
+  if (timing_out) {
+    snprintf(timing_out->file, sizeof(timing_out->file), "--test-cmd");
+    timing_out->duration_ms = elapsed_ms;
+    snprintf(timing_out->status, sizeof(timing_out->status), "%s",
+             timed_out ? "timeout" : (rc == 0 ? "ok" : "failed"));
+  }
   if (timed_out) {
+    if (abnormal_kind_out) *abnormal_kind_out = 1;
     snprintf(err, err_cap, "baseline --test-cmd timed out after %us before mutation analysis (increase with --baseline-timeout SEC)",
              base_to);
     return false;
   }
   if (rc != 0) {
-    snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source", rc);
+    if (abnormal_kind_out && tmt_shell_rc_is_signal_or_crash(rc)) *abnormal_kind_out = 2;
+    char *nl = strchr(cmd_err, '\n');
+    if (nl) *nl = '\0';
+    size_t el = strlen(cmd_err);
+    while (el > 0 && (cmd_err[el - 1] == '\r' || cmd_err[el - 1] == ' ')) cmd_err[--el] = '\0';
+    tmt_utf8_truncate_inplace(cmd_err, 200);
+    if (cmd_err[0]) {
+      snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source: %s", rc, cmd_err);
+    } else {
+      snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source", rc);
+    }
+    if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
     return false;
   }
   return true;
@@ -234,10 +261,13 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const char *src_bytes, size_t src_len,
                                   const char *worker_dir,
                                   bool *test_failed, bool *timed_out,
-                                  bool *grace_escalated) {
+                                  bool *grace_exited, bool *grace_escalated,
+                                  bool *abnormal_signal) {
   *test_failed = false;
   *timed_out = false;
+  if (grace_exited) *grace_exited = false;
   if (grace_escalated) *grace_escalated = false;
+  if (abnormal_signal) *abnormal_signal = false;
   if (!cfg->test_cmd[0]) return false;
 
   size_t rlen = strlen(m->replacement_text);
@@ -264,6 +294,10 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                               "TMT_MUTANT_FILE", mut_path,
                                               cfg->timeout_sec * 2, cfg->kill_grace_sec,
                                               timed_out, grace_escalated, NULL, 0);
+#ifndef _WIN32
+    if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
+#endif
+    if (!*timed_out && tmt_shell_rc_is_signal_or_crash(rc) && abnormal_signal) *abnormal_signal = true;
     *test_failed = (!*timed_out && rc != 0);
     return true;
   }
@@ -290,6 +324,10 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                             cfg->timeout_sec * 2, cfg->kill_grace_sec,
                                             timed_out, grace_escalated, NULL, 0);
   tmt_rm_rf(iso_dir);
+#ifndef _WIN32
+  if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
+#endif
+  if (!*timed_out && tmt_shell_rc_is_signal_or_crash(rc) && abnormal_signal) *abnormal_signal = true;
   *test_failed = (!*timed_out && rc != 0);
   return true;
 }

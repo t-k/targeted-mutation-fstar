@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.5.0"
+#define TMT_VERSION "0.6.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -76,6 +76,7 @@ typedef struct {
   char cache_dir[TMT_MAX_PATH];
   char fstar_args[1024];
   char test_cmd[1024];
+  char after_abnormal_exit[1024];
   char c_file[TMT_MAX_PATH];
   char c_test_cmd[1024];
   char since_rev[128];
@@ -151,6 +152,7 @@ typedef struct {
   bool diverged;
   bool has_witness;
   bool infra_error;
+  bool grace_exited;
   bool grace_escalated;
   bool unevaluated;
   int64_t witness_val;
@@ -181,11 +183,22 @@ typedef struct {
 } tmt_dep_graph;
 
 typedef struct {
+  char file[TMT_MAX_PATH];
+  double duration_ms;
+  char status[16];
+} tmt_baseline_timing;
+
+typedef struct {
   bool check_dependents;
   bool trace_baseline_failed;
   char trace_warning[512];
   bool incomplete;
   size_t unevaluated_count;
+  bool baseline_failed;
+  char baseline_stage[32];
+  char baseline_error[512];
+  const tmt_baseline_timing *baseline_timings;
+  size_t baseline_timing_count;
 } tmt_report_meta;
 
 typedef struct {
@@ -235,6 +248,30 @@ bool tmt_ignore_matches_rule(const tmt_file_index *idx, uint32_t line_no, uint32
 bool tmt_ignore_matches_candidate(const tmt_file_index *idx, uint32_t line_no, uint32_t col,
                                   uint32_t rule_id, const char *replacement);
 size_t tmt_warn_invalid_ignore_directives(const tmt_file_index *idx, const char *file_path, FILE *err_out);
+size_t tmt_warn_unused_ignore_directives(const tmt_file_index *idx,
+                                         const char *file_path,
+                                         const TmtPulseTypes_candidate *cands,
+                                         uint32_t cand_count,
+                                         const char *src_bytes, size_t src_len,
+                                         FILE *err_out);
+void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, const char *reason);
+void tmt_utf8_truncate_inplace(char *s, size_t max_bytes);
+
+static inline bool tmt_rc_is_signal_or_crash(int rc) {
+#ifdef _WIN32
+  return rc < 0 && rc != -1;
+#else
+  return rc <= -1000;
+#endif
+}
+
+static inline bool tmt_shell_rc_is_signal_or_crash(int rc) {
+#ifdef _WIN32
+  return rc < 0 && rc != -1;
+#else
+  return rc <= -1000 || (rc > 128 && rc < 255);
+#endif
+}
 
 void tmt_extract_module_name(const char *src, size_t len, char *out, size_t cap);
 void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out, size_t cap);
@@ -300,6 +337,9 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     const char *cache_dir,
                                     double *max_file_sec,
                                     tmt_dep_graph *out_graph,
+                                    tmt_baseline_timing *timings_out, size_t max_timings,
+                                    size_t *timing_count_out,
+                                    int *abnormal_kind_out,
                                     char *err, size_t err_cap);
 uint32_t tmt_fstar_count_reverse_dependents(const tmt_dep_graph *g, const char *mut_file);
 bool tmt_fstar_check_mutant(const tmt_config *cfg,
@@ -309,7 +349,8 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             const char *worker_dir,
                             const tmt_dep_graph *dep_graph,
                             bool *proof_passed, bool *timed_out,
-                            bool *grace_escalated,
+                            bool *grace_exited, bool *grace_escalated,
+                            bool *abnormal_signal,
                             char *detail, size_t detail_cap);
 
 /* c_oracle.c */
@@ -317,13 +358,16 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                    const char *sample_file,
                                    const char *sample_bytes, size_t sample_len,
                                    const char *scratch_dir,
+                                   tmt_baseline_timing *timing_out,
+                                   int *abnormal_kind_out,
                                    char *err, size_t err_cap);
 bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
                                   const tmt_mutant *m,
                                   const char *src_bytes, size_t src_len,
                                   const char *worker_dir,
                                   bool *test_failed, bool *timed_out,
-                                  bool *grace_escalated);
+                                  bool *grace_exited, bool *grace_escalated,
+                                  bool *abnormal_signal);
 size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
                                 const char *scratch_dir,
                                 tmt_trace_entry *entries, size_t max_entries,

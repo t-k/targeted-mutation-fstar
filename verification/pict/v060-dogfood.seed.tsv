@@ -1,0 +1,8 @@
+GraceOutcome	BaselineOutcome	OutputFormat	AbnormalExitHook	UnusedIgnore
+None	Ok	Json	Unset	AllMatched
+GraceExited	Ok	Json	ConfiguredOk	UnusedUnscoped
+GraceEscalated	Ok	Text	ConfiguredFail	UnusedQualified
+None	FStarTimeout	Json	Unset	AllMatched
+None	FStarFail	Json	Unset	ScopedFilterNoFalsePos
+None	TestCmdTimeout	Json	ConfiguredOk	AllMatched
+None	TestCmdFail	Text	Unset	AllMatched

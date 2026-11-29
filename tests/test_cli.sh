@@ -495,4 +495,171 @@ assert "killed by signal 9" in d_cr["results"][0].get("detail", ""), d_cr["resul
 print("PASS: v0.5.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 7: v0.6.0 dogfood fixes (unconditional graceExited/graceEscalated, --after-abnormal-exit, baseline-failed JSON + timings, unused tmt:ignore) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+# 1. Clean SIGTERM timeout reports graceExited:1, graceEscalated:0 and invokes --after-abnormal-exit hook
+hook_log = os.path.join(scratch, "hook_v060.log")
+fake_grace_exit = os.path.join(scratch, "fake_grace_exit.sh")
+with open(fake_grace_exit, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "done\n"
+        "trap \"exit 0\" TERM\n"
+        "sleep 10\n"
+    )
+os.chmod(fake_grace_exit, 0o755)
+res_ge = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_grace_exit,
+    "--timeout", "1", "--kill-grace", "2", "-j", "1",
+    "--after-abnormal-exit", f"echo \"$TMT_MUTANT_ID:$TMT_ABNORMAL_REASON\" >> \"{hook_log}\"",
+    "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_ge.returncode == 0, res_ge.stderr
+d_ge = json.loads(res_ge.stdout)
+assert d_ge.get("evaluation") == "complete", d_ge
+assert d_ge["summary"].get("graceExited") == 1, d_ge["summary"]
+assert d_ge["summary"].get("graceEscalated") == 0, d_ge["summary"]
+assert d_ge["results"][0].get("graceExited") is True, d_ge["results"][0]
+hook_lines = open(hook_log).read().strip().splitlines()
+assert len(hook_lines) == 1 and hook_lines[0].startswith("tmt-") and hook_lines[0].endswith(":timeout"), hook_lines
+
+# 2. --after-abnormal-exit hook via project config key "afterAbnormalExit" + failing hook warns without crashing
+cfg_dir = os.path.join(scratch, "cfg_v060")
+os.makedirs(cfg_dir, exist_ok=True)
+with open(os.path.join(cfg_dir, "targeted-mutation-fstar.json"), "w") as f:
+    json.dump({"afterAbnormalExit": "echo hook-fail >&2; exit 3"}, f)
+res_hf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_grace_exit,
+    "--timeout", "1", "--kill-grace", "2", "-j", "1",
+    "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    os.path.abspath("fixtures/ThresholdDemo.fst")
+], cwd=cfg_dir, capture_output=True, text=True)
+assert res_hf.returncode == 0, res_hf.stderr
+assert "unknown config key" not in res_hf.stderr, res_hf.stderr
+assert "--after-abnormal-exit hook exited 3" in res_hf.stderr, res_hf.stderr
+
+# 3. Baseline F* timeout across 2 files emits valid JSON evaluation=baseline-failed + per-module baselineTimings
+multi_dir = os.path.join(scratch, "multi_base")
+os.makedirs(multi_dir, exist_ok=True)
+with open(os.path.join(multi_dir, "A_fast.fst"), "w") as f:
+    f.write("module A_fast\nlet f (x:int) : bool = x < 10\n")
+with open(os.path.join(multi_dir, "B_slow.fst"), "w") as f:
+    f.write("module B_slow\nlet g (x:int) : bool = x > 10\n")
+fake_multi_base = os.path.join(scratch, "fake_multi_base.sh")
+with open(fake_multi_base, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  case \"$a\" in\n"
+        "    *B_slow.fst) sleep 5 ;;\n"
+        "  esac\n"
+        "done\n"
+        "exit 0\n"
+    )
+os.chmod(fake_multi_base, 0o755)
+res_mb = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_multi_base,
+    "--baseline-timeout", "1", "--kill-grace", "0", multi_dir
+], capture_output=True, text=True)
+assert res_mb.returncode == 1, (res_mb.returncode, res_mb.stderr)
+assert "Baseline timings:" in res_mb.stderr and "B_slow.fst" in res_mb.stderr, res_mb.stderr
+d_mb = json.loads(res_mb.stdout)
+assert d_mb.get("evaluation") == "baseline-failed", d_mb
+assert d_mb.get("baselineStage") == "fstar", d_mb
+assert d_mb.get("incomplete") is True, d_mb
+timings = d_mb.get("baselineTimings", [])
+assert len(timings) == 2, timings
+assert timings[0]["status"] == "ok" and "A_fast.fst" in timings[0]["file"], timings
+assert timings[1]["status"] == "timeout" and "B_slow.fst" in timings[1]["file"], timings
+
+# 4. Baseline --test-cmd failure emits baseline-failed JSON with UTF-8-safe stderr excerpt
+fake_ok_fstar = os.path.join(scratch, "fake_ok_fstar.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+jp_msg = "あ" * 80 + "test-suite-boom-42"
+res_tcf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--test-cmd", f"printf \"%s\\n\" \"{jp_msg}\" >&2; exit 1",
+    "--fn", "is_adult_weak", "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_tcf.returncode == 1, (res_tcf.returncode, res_tcf.stderr)
+d_tcf = json.loads(res_tcf.stdout)
+assert d_tcf.get("evaluation") == "baseline-failed", d_tcf
+assert d_tcf.get("baselineStage") == "test-cmd", d_tcf
+assert "あああ" in d_tcf.get("baselineError", ""), d_tcf
+assert len(d_tcf.get("baselineTimings", [])) >= 1, d_tcf
+
+# 4b. Layer 2 --test-cmd child dying by signal (inner sh killed by SIGABRT -> outer sh exits 134) triggers --after-abnormal-exit with signal
+sig_hook_log = os.path.join(scratch, "sig_hook_v060.log")
+res_sig_l2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--test-cmd", "if grep -q \"U32.gt \" \"$TMT_MUTANT_FILE\"; then sh -c \x27kill -ABRT $$\x27; exit $?; fi; exit 0",
+    "--after-abnormal-exit", f"echo \"$TMT_MUTANT_ID:$TMT_ABNORMAL_REASON\" >> \"{sig_hook_log}\"",
+    "-j", "1", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_sig_l2.returncode == 0, res_sig_l2.stderr
+sig_lines = open(sig_hook_log).read().strip().splitlines()
+assert len(sig_lines) == 1 and sig_lines[0].endswith(":signal"), sig_lines
+
+# 4c. Direct execvp F* returning normal exit 134 must NOT trigger --after-abnormal-exit (not a signal)
+no_hook_log = os.path.join(scratch, "no_hook_v060.log")
+fake_exit134 = os.path.join(scratch, "fake_exit134.sh")
+with open(fake_exit134, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--cache_checked_modules\" ]; then exit 0; fi\n"
+        "done\n"
+        "exit 134\n"
+    )
+os.chmod(fake_exit134, 0o755)
+res_e134 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_exit134,
+    "--after-abnormal-exit", f"echo triggered >> \"{no_hook_log}\"",
+    "-j", "1", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_e134.returncode == 1, res_e134.stderr
+assert not os.path.exists(no_hook_log), "direct exit 134 must not trigger signal hook"
+
+# 5. Unused tmt:ignore warning without false positives on scoped --lines runs
+unused_fst = os.path.join(scratch, "UnusedTest.fst")
+with open(unused_fst, "w") as f:
+    f.write(
+        "module UnusedTest\n"
+        "let ok_fn (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary:>]\n"
+        "let unused_qual (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary@99]\n"
+        "let unused_plain (x: int) : int = x // tmt:ignore\n"
+    )
+res_un = subprocess.run([bin_path, "list", "--format", "json", unused_fst], capture_output=True, text=True)
+assert res_un.returncode == 0, res_un.stderr
+assert f"{unused_fst}:2:" not in res_un.stderr, res_un.stderr
+assert f"{unused_fst}:3: unused tmt:ignore directive" in res_un.stderr, res_un.stderr
+assert f"{unused_fst}:4: unused tmt:ignore directive" in res_un.stderr, res_un.stderr
+
+# Scoped --lines on line 2 must NOT false-positive on valid directive at line 2
+valid_only_fst = os.path.join(scratch, "ValidOnly.fst")
+with open(valid_only_fst, "w") as f:
+    f.write(
+        "module ValidOnly\n"
+        "let a (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary:>]\n"
+        "let b (x: int) : bool = x < 5\n"
+    )
+res_sc = subprocess.run([bin_path, "list", "--lines", f"{valid_only_fst}:3", valid_only_fst], capture_output=True, text=True)
+assert res_sc.returncode == 0, res_sc.stderr
+assert "unused tmt:ignore" not in res_sc.stderr, res_sc.stderr
+
+print("PASS: v0.6.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

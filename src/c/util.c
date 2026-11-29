@@ -700,6 +700,19 @@ static void scan_line_for_ignore(const char *src, size_t src_len, size_t line_st
   }
 }
 
+static bool line_has_code_before_comment(const char *src, size_t ls, size_t le) {
+  size_t i = ls;
+  while (i < le) {
+    char c = src[i];
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') { i++; continue; }
+    if (c == '/' && i + 1 < le && src[i + 1] == '/') return false;
+    if (c == '(' && i + 1 < le && src[i + 1] == '*') return false;
+    if (c == '*' && i + 1 < le && src[i + 1] == ')') return false;
+    return true;
+  }
+  return false;
+}
+
 bool tmt_ignore_matches_candidate(const tmt_file_index *idx, uint32_t line_no, uint32_t col,
                                   uint32_t rule_id, const char *replacement) {
   if (!idx || !idx->src || line_no == 0 || line_no > idx->line_count) return true;
@@ -714,6 +727,9 @@ bool tmt_ignore_matches_candidate(const tmt_file_index *idx, uint32_t line_no, u
   if (line_no > 1) {
     size_t s1 = idx->line_starts[line_no - 2];
     size_t e1 = idx->line_starts[line_no - 1];
+    if (line_has_code_before_comment(idx->src, s1, e1)) {
+      return false;
+    }
     scan_line_for_ignore(idx->src, idx->len, s1, e1, rule_name, col, replacement, &found, &matched);
     if (found) return matched;
   }
@@ -842,6 +858,142 @@ size_t tmt_warn_invalid_ignore_directives(const tmt_file_index *idx, const char 
     }
   }
   return total;
+}
+
+static bool comment_has_valid_ignore_directive(const char *s, size_t len) {
+  const char *needle = "tmt:ignore";
+  const size_t nlen = 10;
+  size_t i = 0;
+  while (i + nlen <= len) {
+    if (memcmp(s + i, needle, nlen) == 0) {
+      size_t j = i + nlen;
+      if (j < len && s[j] == '[') {
+        j++;
+        size_t close = j;
+        while (close < len && s[close] != ']') close++;
+        if (close >= len || s[close] != ']') return false;
+        size_t p = j;
+        while (p < close) {
+          while (p < close && (s[p] == ' ' || s[p] == '\t' || s[p] == ',')) p++;
+          size_t ts = p;
+          while (p < close && s[p] != ',') p++;
+          size_t te = p;
+          while (te > ts && (s[te - 1] == ' ' || s[te - 1] == '\t')) te--;
+          if (te == ts) continue;
+          const char *rtok = NULL, *repl_tok = NULL;
+          size_t rtok_len = 0, repl_tok_len = 0;
+          bool has_col = false, has_repl = false;
+          uint32_t col_val = 0;
+          if (parse_ignore_token(s + ts, te - ts, &rtok, &rtok_len,
+                                 &has_col, &col_val, &has_repl, &repl_tok, &repl_tok_len) &&
+              is_valid_rule_token(rtok, rtok_len)) {
+            return true;
+          }
+        }
+        i = close + 1;
+        continue;
+      }
+      return true;
+    }
+    i++;
+  }
+  return false;
+}
+
+size_t tmt_warn_unused_ignore_directives(const tmt_file_index *idx,
+                                         const char *file_path,
+                                         const TmtPulseTypes_candidate *cands,
+                                         uint32_t cand_count,
+                                         const char *src_bytes, size_t src_len,
+                                         FILE *err_out) {
+  if (!idx || !idx->src || idx->line_count == 0) return 0;
+  size_t warnings = 0;
+  for (size_t li = 0; li < idx->line_count; li++) {
+    size_t ls = idx->line_starts[li];
+    size_t le = (li + 1 < idx->line_count) ? (size_t)idx->line_starts[li + 1] : idx->len;
+    size_t i = ls;
+    bool in_str = false;
+    bool has_code_before_comment = false;
+    bool has_valid_dir = false;
+    uint32_t line_no = (uint32_t)(li + 1);
+    uint32_t end_line_no = line_no;
+    while (i < le) {
+      if (in_str) {
+        if (idx->src[i] == '\\' && i + 1 < le) { i += 2; continue; }
+        if (idx->src[i] == '"') in_str = false;
+        i++;
+        continue;
+      }
+      if (idx->src[i] == '"') { has_code_before_comment = true; in_str = true; i++; continue; }
+      if (idx->src[i] == '/' && i + 1 < le && idx->src[i + 1] == '/') {
+        if (comment_has_valid_ignore_directive(idx->src + i + 2, le - (i + 2))) {
+          has_valid_dir = true;
+        }
+        break;
+      }
+      if (idx->src[i] == '(' && i + 1 < le && idx->src[i + 1] == '*') {
+        size_t cs = i + 2;
+        int depth = 1;
+        size_t j = cs;
+        uint32_t extra_lines = 0;
+        while (j < idx->len && depth > 0) {
+          if (idx->src[j] == '\n') extra_lines++;
+          if (idx->src[j] == '(' && j + 1 < idx->len && idx->src[j + 1] == '*') { depth++; j += 2; }
+          else if (idx->src[j] == '*' && j + 1 < idx->len && idx->src[j + 1] == ')') { depth--; j += 2; }
+          else j++;
+        }
+        size_t ce = (depth == 0 && j >= 2) ? (j - 2) : idx->len;
+        if (comment_has_valid_ignore_directive(idx->src + cs, ce - cs)) {
+          has_valid_dir = true;
+          if (line_no + extra_lines > end_line_no) end_line_no = line_no + extra_lines;
+        }
+        i = j;
+        continue;
+      }
+      if (idx->src[i] != ' ' && idx->src[i] != '\t' && idx->src[i] != '\r' && idx->src[i] != '\n') {
+        has_code_before_comment = true;
+      }
+      i++;
+    }
+    if (!has_valid_dir) continue;
+
+    uint32_t max_target_line = has_code_before_comment ? line_no : (end_line_no + 1);
+    bool any_matched = false;
+    for (uint32_t ci = 0; ci < cand_count; ci++) {
+      const TmtPulseTypes_candidate *c = &cands[ci];
+      if (c->edit.line < line_no || c->edit.line > max_target_line) continue;
+      char orig[64], repl[64];
+      if (!tmt_compute_replacement(c, src_bytes, src_len, orig, sizeof(orig), repl, sizeof(repl))) {
+        continue;
+      }
+      if (c->edit.line > line_no && c->edit.line <= idx->line_count) {
+        /* If the candidate's own line has a tmt:ignore directive, it takes precedence over this preceding line */
+        size_t cs0 = idx->line_starts[c->edit.line - 1];
+        size_t ce0 = (c->edit.line < idx->line_count) ? (size_t)idx->line_starts[c->edit.line] : idx->len;
+        bool found_same = false, matched_same = false;
+        scan_line_for_ignore(idx->src, idx->len, cs0, ce0,
+                             tmt_rule_name(c->rule_id), c->edit.col, repl,
+                             &found_same, &matched_same);
+        if (found_same) continue;
+      }
+      bool found = false, matched = false;
+      scan_line_for_ignore(idx->src, idx->len, ls, le,
+                           tmt_rule_name(c->rule_id), c->edit.col, repl,
+                           &found, &matched);
+      if (matched) {
+        any_matched = true;
+        break;
+      }
+    }
+    if (!any_matched) {
+      if (err_out) {
+        fprintf(err_out, "warning: %s:%u: unused tmt:ignore directive (matched 0 mutation candidates)\n",
+                file_path ? file_path : "<input>", line_no);
+      }
+      warnings++;
+    }
+  }
+  return warnings;
 }
 
 void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap) {
@@ -1415,6 +1567,154 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
                           bool *timed_out) {
   return tmt_run_shell_timeout_capture_ex(cmd, cwd, extra_env_key, extra_env_val,
                                           timeout_sec, kill_grace_sec, timed_out, NULL, NULL, 0);
+}
+
+void tmt_utf8_truncate_inplace(char *s, size_t max_bytes) {
+  if (!s) return;
+  size_t len = strlen(s);
+  if (len > max_bytes) {
+    len = max_bytes;
+    s[len] = '\0';
+  }
+  if (len == 0) return;
+  /* Walk back over any incomplete trailing UTF-8 sequence */
+  size_t pos = len;
+  while (pos > 0 && ((unsigned char)s[pos - 1] & 0xC0) == 0x80) {
+    pos--;
+  }
+  if (pos == 0) {
+    s[0] = '\0';
+    return;
+  }
+  unsigned char lead = (unsigned char)s[pos - 1];
+  size_t expected = 1;
+  if (lead < 0x80) expected = 1;
+  else if (lead >= 0xC2 && lead <= 0xDF) expected = 2;
+  else if (lead >= 0xE0 && lead <= 0xEF) expected = 3;
+  else if (lead >= 0xF0 && lead <= 0xF4) expected = 4;
+  else {
+    /* Invalid lead byte */
+    s[pos - 1] = '\0';
+    return;
+  }
+  size_t actual = len - (pos - 1);
+  if (actual < expected) {
+    s[pos - 1] = '\0';
+  }
+}
+
+#ifdef _WIN32
+static char *build_win_env_block(const char *k1, const char *v1, const char *k2, const char *v2) {
+  LPCH cur = GetEnvironmentStringsA();
+  if (!cur) return NULL;
+  size_t k1l = strlen(k1), k2l = strlen(k2);
+  size_t cap = 4096;
+  char *out = (char *)malloc(cap);
+  if (!out) { FreeEnvironmentStringsA(cur); return NULL; }
+  size_t used = 0;
+  for (const char *p = cur; *p; ) {
+    size_t n = strlen(p);
+    bool skip = (_strnicmp(p, k1, k1l) == 0 && p[k1l] == '=') ||
+                (_strnicmp(p, k2, k2l) == 0 && p[k2l] == '=');
+    if (!skip) {
+      if (used + n + 2 > cap) {
+        size_t ncap = (used + n + 2) * 2;
+        char *nb = (char *)realloc(out, ncap);
+        if (!nb) { free(out); FreeEnvironmentStringsA(cur); return NULL; }
+        out = nb; cap = ncap;
+      }
+      memcpy(out + used, p, n + 1);
+      used += n + 1;
+    }
+    p += n + 1;
+  }
+  FreeEnvironmentStringsA(cur);
+  size_t e1l = k1l + 1 + strlen(v1) + 1;
+  size_t e2l = k2l + 1 + strlen(v2) + 1;
+  if (used + e1l + e2l + 2 > cap) {
+    char *nb = (char *)realloc(out, used + e1l + e2l + 2);
+    if (!nb) { free(out); return NULL; }
+    out = nb;
+  }
+  used += (size_t)snprintf(out + used, e1l, "%s=%s", k1, v1) + 1;
+  used += (size_t)snprintf(out + used, e2l, "%s=%s", k2, v2) + 1;
+  out[used] = '\0';
+  return out;
+}
+
+static int run_win_hook_with_env(const char *cmd, const char *cwd,
+                                 const char *mid, const char *rsn,
+                                 uint32_t timeout_sec, bool *timed_out) {
+  if (timed_out) *timed_out = false;
+  char cmdline[1600];
+  snprintf(cmdline, sizeof(cmdline), "cmd.exe /c %s", cmd);
+  char *env_block = build_win_env_block("TMT_MUTANT_ID", mid, "TMT_ABNORMAL_REASON", rsn);
+  STARTUPINFOA si;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi;
+  memset(&pi, 0, sizeof(pi));
+  HANDLE job = CreateJobObjectA(NULL, NULL);
+  if (!CreateProcessA(NULL, cmdline, NULL, NULL, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
+                      env_block, (cwd && cwd[0]) ? cwd : NULL, &si, &pi)) {
+    free(env_block);
+    if (job) CloseHandle(job);
+    return -1;
+  }
+  free(env_block);
+  if (job) AssignProcessToJobObject(job, pi.hProcess);
+  ResumeThread(pi.hThread);
+  DWORD wr = WaitForSingleObject(pi.hProcess, timeout_sec * 1000UL);
+  if (wr == WAIT_TIMEOUT) {
+    if (timed_out) *timed_out = true;
+    if (job) TerminateJobObject(job, 124);
+    TerminateProcess(pi.hProcess, 124);
+    WaitForSingleObject(pi.hProcess, 5000);
+  }
+  DWORD ec = 1;
+  GetExitCodeProcess(pi.hProcess, &ec);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if (job) CloseHandle(job);
+  return (timed_out && *timed_out) ? 124 : (int)ec;
+}
+#endif
+
+void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, const char *reason) {
+  if (!cfg || !cfg->after_abnormal_exit[0]) return;
+  const char *mid = (mutant_id && mutant_id[0]) ? mutant_id : "unknown";
+  const char *rsn = (reason && reason[0]) ? reason : "abnormal";
+  uint32_t hook_to = cfg->kill_grace_sec + 10;
+  if (hook_to < 10) hook_to = 10;
+  if (hook_to > 60) hook_to = 60;
+  bool hook_to_flag = false;
+  char hook_err[256] = "";
+  int rc = 0;
+#ifdef _WIN32
+  rc = run_win_hook_with_env(cfg->after_abnormal_exit, cfg->work_root, mid, rsn, hook_to, &hook_to_flag);
+#else
+  char wrapped[1536];
+  snprintf(wrapped, sizeof(wrapped), "export TMT_ABNORMAL_REASON='%s'; %s", rsn, cfg->after_abnormal_exit);
+  rc = tmt_run_shell_timeout_capture(wrapped, cfg->work_root,
+                                     "TMT_MUTANT_ID", mid,
+                                     hook_to, cfg->kill_grace_sec, &hook_to_flag,
+                                     hook_err, sizeof(hook_err));
+#endif
+  if (hook_to_flag) {
+    fprintf(stderr, "warning: --after-abnormal-exit hook timed out after %us (mutant=%s, reason=%s)\n",
+            hook_to, mid, rsn);
+  } else if (rc != 0) {
+    size_t el = strlen(hook_err);
+    while (el > 0 && (hook_err[el - 1] == '\n' || hook_err[el - 1] == '\r')) hook_err[--el] = '\0';
+    tmt_utf8_truncate_inplace(hook_err, 160);
+    if (hook_err[0]) {
+      fprintf(stderr, "warning: --after-abnormal-exit hook exited %d (mutant=%s, reason=%s): %s\n",
+              rc, mid, rsn, hook_err);
+    } else {
+      fprintf(stderr, "warning: --after-abnormal-exit hook exited %d (mutant=%s, reason=%s)\n",
+              rc, mid, rsn);
+    }
+  }
 }
 
 static bool ends_with(const char *s, const char *suffix) {
