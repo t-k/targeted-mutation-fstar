@@ -1223,6 +1223,17 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
     json_escape(out, meta->trace_warning);
     fprintf(out, ",\n");
   }
+  if (meta && meta->wt_cleaned_count > 0) {
+    fprintf(out, "  \"workingTreeCleaned\": %zu,\n", meta->wt_cleaned_count);
+  }
+  if (meta && meta->wt_changed_count > 0) {
+    fprintf(out, "  \"workingTreeChanged\": %zu,\n  \"workingTreeFiles\": [", meta->wt_changed_count);
+    for (size_t i = 0; i < meta->wt_changed_file_count; i++) {
+      if (i > 0) fprintf(out, ", ");
+      json_escape(out, meta->wt_changed_files[i]);
+    }
+    fprintf(out, "],\n");
+  }
   fprintf(out,
     "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"inputGap\": %zu, "
     "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu, "

@@ -1938,3 +1938,707 @@ bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
   }
   return false;
 }
+
+/* ---------- Working-tree drift detection & optional --clean-created ---------- */
+
+#define TMT_WT_MAX_ENTRIES 65536
+#define TMT_WT_MAX_DEPTH 32
+
+static bool wt_path_eq(const char *a, const char *b) {
+#ifdef _WIN32
+  return _stricmp(a, b) == 0;
+#else
+  return strcmp(a, b) == 0;
+#endif
+}
+
+static bool wt_skip_dir(const char *name) {
+  return wt_path_eq(name, ".git") || wt_path_eq(name, ".worktree") ||
+         wt_path_eq(name, ".claude") || wt_path_eq(name, "build") ||
+         wt_path_eq(name, "docs.local") || wt_path_eq(name, "node_modules") ||
+         wt_path_eq(name, "target");
+}
+
+static void wt_lexical_normalize_rel(const char *in, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  if (!in || !in[0]) return;
+  char buf[TMT_MAX_PATH];
+  snprintf(buf, sizeof(buf), "%s", in);
+  for (char *p = buf; *p; p++) { if (*p == '\\') *p = '/'; }
+  const char *segs[128];
+  size_t nseg = 0;
+  char *p = buf;
+  while (*p) {
+    while (*p == '/') p++;
+    if (!*p) break;
+    char *s = p;
+    while (*p && *p != '/') p++;
+    if (*p == '/') *p++ = '\0';
+    if (strcmp(s, ".") == 0) continue;
+    if (strcmp(s, "..") == 0) {
+      if (nseg == 0) { out[0] = '\0'; return; } /* escapes work_root */
+      nseg--;
+      continue;
+    }
+    if (nseg < 128) segs[nseg++] = s;
+  }
+  size_t used = 0;
+  for (size_t i = 0; i < nseg; i++) {
+    int n = snprintf(out + used, cap - used, "%s%s", i > 0 ? "/" : "", segs[i]);
+    if (n < 0 || used + (size_t)n >= cap) { out[0] = '\0'; return; }
+    used += (size_t)n;
+  }
+}
+
+static bool wt_get_file_id_path(const char *abs_path, uint64_t *dev_out, uint64_t *ino_out) {
+  if (!abs_path || !abs_path[0]) return false;
+#ifdef _WIN32
+  HANDLE h = CreateFileA(abs_path, 0,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         NULL, OPEN_EXISTING,
+                         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) return false;
+  BY_HANDLE_FILE_INFORMATION info;
+  BOOL ok = GetFileInformationByHandle(h, &info);
+  CloseHandle(h);
+  if (!ok) return false;
+  if (dev_out) *dev_out = (uint64_t)info.dwVolumeSerialNumber;
+  if (ino_out) *ino_out = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+  return true;
+#else
+  struct stat st;
+  if (lstat(abs_path, &st) != 0) return false;
+  if (dev_out) *dev_out = (uint64_t)st.st_dev;
+  if (ino_out) *ino_out = (uint64_t)st.st_ino;
+  return true;
+#endif
+}
+
+static void wt_normalize_rel_path(const char *work_root, const char *path, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  out[0] = '\0';
+  if (!path || !path[0]) return;
+#ifdef _WIN32
+  char real_root[TMT_MAX_PATH], real_path[TMT_MAX_PATH];
+  if (work_root && work_root[0] &&
+      _fullpath(real_root, work_root, sizeof(real_root)) &&
+      _fullpath(real_path, path, sizeof(real_path))) {
+    size_t rlen = strlen(real_root);
+    while (rlen > 0 && (real_root[rlen - 1] == '\\' || real_root[rlen - 1] == '/')) rlen--;
+    if (_strnicmp(real_path, real_root, rlen) == 0 &&
+        (real_path[rlen] == '\\' || real_path[rlen] == '/')) {
+      wt_lexical_normalize_rel(real_path + rlen + 1, out, cap);
+      return;
+    }
+    return;
+  }
+#else
+  char real_root[PATH_MAX], real_path[PATH_MAX];
+  const char *root_abs = (work_root && work_root[0] && realpath(work_root, real_root)) ? real_root : work_root;
+  if (root_abs && root_abs[0]) {
+    size_t rlen = strlen(root_abs);
+    while (rlen > 1 && root_abs[rlen - 1] == '/') rlen--;
+    if (realpath(path, real_path)) {
+      if (strncmp(real_path, root_abs, rlen) == 0 && real_path[rlen] == '/') {
+        wt_lexical_normalize_rel(real_path + rlen + 1, out, cap);
+        return;
+      }
+      return;
+    }
+    /* File may not exist yet: resolve parent directory via realpath */
+    const char *slash = strrchr(path, '/');
+    char parent[TMT_MAX_PATH];
+    const char *base = path;
+    if (slash) {
+      size_t plen = (size_t)(slash - path);
+      if (plen == 0) snprintf(parent, sizeof(parent), "/");
+      else {
+        if (plen >= sizeof(parent)) plen = sizeof(parent) - 1;
+        memcpy(parent, path, plen);
+        parent[plen] = '\0';
+      }
+      base = slash + 1;
+    } else {
+      snprintf(parent, sizeof(parent), ".");
+    }
+    char real_parent[PATH_MAX];
+    if (base[0] && realpath(parent, real_parent)) {
+      size_t rplen = strlen(real_parent);
+      while (rplen > 1 && real_parent[rplen - 1] == '/') rplen--;
+      if (strcmp(real_parent, root_abs) == 0) {
+        wt_lexical_normalize_rel(base, out, cap);
+        return;
+      }
+      if (strncmp(real_parent, root_abs, rlen) == 0 && real_parent[rlen] == '/') {
+        char joined[TMT_MAX_PATH];
+        snprintf(joined, sizeof(joined), "%s/%s", real_parent + rlen + 1, base);
+        wt_lexical_normalize_rel(joined, out, cap);
+        return;
+      }
+    }
+    if (work_root && work_root[0]) {
+      size_t wlen = strlen(work_root);
+      while (wlen > 1 && work_root[wlen - 1] == '/') wlen--;
+      if (strncmp(path, work_root, wlen) == 0 && path[wlen] == '/') {
+        wt_lexical_normalize_rel(path + wlen + 1, out, cap);
+        return;
+      }
+    }
+    if (path[0] == '/') {
+      if (strncmp(path, root_abs, rlen) == 0 && path[rlen] == '/') {
+        wt_lexical_normalize_rel(path + rlen + 1, out, cap);
+      }
+      return;
+    }
+  }
+#endif
+  wt_lexical_normalize_rel(path, out, cap);
+}
+
+static void wt_add_skip_id(tmt_wt_snapshot *snap, uint64_t dev, uint64_t ino) {
+  if (!snap || snap->skip_id_count >= 8) return;
+  for (size_t i = 0; i < snap->skip_id_count; i++) {
+    if (snap->skip_ids[i].dev == dev && snap->skip_ids[i].ino == ino) return;
+  }
+  snap->skip_ids[snap->skip_id_count].dev = dev;
+  snap->skip_ids[snap->skip_id_count].ino = ino;
+  snap->skip_id_count++;
+}
+
+static void wt_add_skip_path(tmt_wt_snapshot *snap, const char *work_root, const char *path) {
+  if (!snap || !path || !path[0]) return;
+  uint64_t dev = 0, ino = 0;
+  if (wt_get_file_id_path(path, &dev, &ino)) {
+    wt_add_skip_id(snap, dev, ino);
+  }
+  if (snap->skip_path_count >= 10) return;
+  char norm[TMT_MAX_PATH];
+  wt_normalize_rel_path(work_root, path, norm, sizeof(norm));
+  if (!norm[0] || norm[0] == '/') return;
+  for (size_t i = 0; i < snap->skip_path_count; i++) {
+    if (wt_path_eq(snap->skip_paths[i], norm)) return;
+  }
+  snprintf(snap->skip_paths[snap->skip_path_count++], TMT_MAX_PATH, "%s", norm);
+}
+
+static void wt_record_raw_skip(tmt_wt_snapshot *snap, const char *path) {
+  if (!snap || !path || !path[0] || snap->raw_skip_count >= 4) return;
+  snprintf(snap->raw_skip_paths[snap->raw_skip_count++], TMT_MAX_PATH, "%s", path);
+}
+
+static bool wt_is_skipped_rel(const tmt_wt_snapshot *snap, const char *rel) {
+  if (!snap || !rel || !rel[0]) return false;
+  for (size_t i = 0; i < snap->skip_path_count; i++) {
+    if (wt_path_eq(snap->skip_paths[i], rel)) return true;
+  }
+  return false;
+}
+
+static bool wt_is_skipped_id(const tmt_wt_snapshot *snap, bool has_id, uint64_t dev, uint64_t ino) {
+  if (!snap || !has_id) return false;
+  for (size_t i = 0; i < snap->skip_id_count; i++) {
+    if (snap->skip_ids[i].dev == dev && snap->skip_ids[i].ino == ino) return true;
+  }
+  return false;
+}
+
+static int cmp_wt_file_id(const void *a, const void *b) {
+  const tmt_wt_file_id *fa = (const tmt_wt_file_id *)a;
+  const tmt_wt_file_id *fb = (const tmt_wt_file_id *)b;
+  if (fa->dev < fb->dev) return -1;
+  if (fa->dev > fb->dev) return 1;
+  if (fa->ino < fb->ino) return -1;
+  if (fa->ino > fb->ino) return 1;
+  return 0;
+}
+
+static bool wt_id_existed_before(const tmt_wt_snapshot *before, bool has_id, uint64_t dev, uint64_t ino) {
+  if (!before || !has_id || !before->file_ids || before->file_id_count == 0) return false;
+  tmt_wt_file_id key;
+  key.dev = dev;
+  key.ino = ino;
+  return bsearch(&key, before->file_ids, before->file_id_count,
+                 sizeof(tmt_wt_file_id), cmp_wt_file_id) != NULL;
+}
+
+static bool wt_entry_push(tmt_wt_snapshot *snap, const char *rel, bool is_dir,
+                          uint64_t size, int64_t mtime_sec, int64_t mtime_nsec,
+                          bool has_id, uint64_t dev, uint64_t ino) {
+  if (snap->count >= TMT_WT_MAX_ENTRIES) {
+    snap->truncated = true;
+    return false;
+  }
+  if (snap->count >= snap->cap) {
+    size_t ncap = snap->cap ? snap->cap * 2 : 256;
+    if (ncap > TMT_WT_MAX_ENTRIES) ncap = TMT_WT_MAX_ENTRIES;
+    tmt_wt_entry *ne = (tmt_wt_entry *)realloc(snap->entries, ncap * sizeof(tmt_wt_entry));
+    if (!ne) {
+      snap->truncated = true;
+      return false;
+    }
+    snap->entries = ne;
+    snap->cap = ncap;
+  }
+  size_t rlen = strlen(rel);
+  char *dup = (char *)malloc(rlen + 1);
+  if (!dup) {
+    snap->truncated = true;
+    return false;
+  }
+  memcpy(dup, rel, rlen + 1);
+  tmt_wt_entry *e = &snap->entries[snap->count++];
+  e->rel_path = dup;
+  e->is_dir = is_dir;
+  e->size = size;
+  e->mtime_sec = mtime_sec;
+  e->mtime_nsec = mtime_nsec;
+  e->has_id = has_id;
+  e->dev = dev;
+  e->ino = ino;
+  return true;
+}
+
+static void wt_scan_dir(tmt_wt_snapshot *snap, const tmt_wt_snapshot *filter_cfg,
+                        const char *abs_dir, const char *rel_prefix, int depth) {
+  if (snap->truncated) return;
+  if (depth > TMT_WT_MAX_DEPTH) {
+    snap->truncated = true;
+    return;
+  }
+#ifdef _WIN32
+  char pat[TMT_MAX_PATH];
+  int pn = snprintf(pat, sizeof(pat), "%s\\*", abs_dir);
+  if (pn < 0 || (size_t)pn >= sizeof(pat)) { snap->truncated = true; return; }
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  if (h == INVALID_HANDLE_VALUE) { snap->truncated = true; return; }
+  do {
+    if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+    bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    bool is_dir = !is_reparse && ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    if (is_dir && wt_skip_dir(fd.cFileName)) continue;
+    char child_abs[TMT_MAX_PATH], child_rel[TMT_MAX_PATH];
+    int ca = snprintf(child_abs, sizeof(child_abs), "%s\\%s", abs_dir, fd.cFileName);
+    int cr = rel_prefix[0]
+      ? snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_prefix, fd.cFileName)
+      : snprintf(child_rel, sizeof(child_rel), "%s", fd.cFileName);
+    if (ca < 0 || (size_t)ca >= sizeof(child_abs) || cr < 0 || (size_t)cr >= sizeof(child_rel)) {
+      snap->truncated = true;
+      continue;
+    }
+    if (is_dir && filter_cfg && filter_cfg->skip_dir_rel[0] &&
+        wt_path_eq(filter_cfg->skip_dir_rel, child_rel)) continue;
+    uint64_t dev = 0, ino = 0;
+    bool has_id = false;
+    if (!is_dir) {
+      if (wt_is_skipped_rel(filter_cfg, child_rel)) continue;
+      has_id = wt_get_file_id_path(child_abs, &dev, &ino);
+      if (!has_id) { snap->truncated = true; continue; }
+      if (wt_is_skipped_id(filter_cfg, has_id, dev, ino)) continue;
+    }
+    uint64_t sz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+    uint64_t ft = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) | (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+    if (!wt_entry_push(snap, child_rel, is_dir, sz, (int64_t)ft, 0, has_id, dev, ino)) break;
+    if (is_dir) {
+      wt_scan_dir(snap, filter_cfg, child_abs, child_rel, depth + 1);
+    }
+  } while (!snap->truncated && FindNextFileA(h, &fd));
+  if (!snap->truncated && GetLastError() != ERROR_NO_MORE_FILES) {
+    snap->truncated = true;
+  }
+  FindClose(h);
+#else
+  DIR *d = opendir(abs_dir);
+  if (!d) { snap->truncated = true; return; }
+  for (;;) {
+    if (snap->truncated) break;
+    errno = 0;
+    struct dirent *ent = readdir(d);
+    if (!ent) {
+      if (errno != 0) snap->truncated = true;
+      break;
+    }
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+    char child_abs[TMT_MAX_PATH], child_rel[TMT_MAX_PATH];
+    int ca = snprintf(child_abs, sizeof(child_abs), "%s/%s", abs_dir, ent->d_name);
+    int cr = rel_prefix[0]
+      ? snprintf(child_rel, sizeof(child_rel), "%s/%s", rel_prefix, ent->d_name)
+      : snprintf(child_rel, sizeof(child_rel), "%s", ent->d_name);
+    if (ca < 0 || (size_t)ca >= sizeof(child_abs) || cr < 0 || (size_t)cr >= sizeof(child_rel)) {
+      snap->truncated = true;
+      continue;
+    }
+    struct stat st;
+    if (lstat(child_abs, &st) != 0) {
+      snap->truncated = true;
+      continue;
+    }
+    bool is_dir = S_ISDIR(st.st_mode);
+    if (is_dir && wt_skip_dir(ent->d_name)) continue;
+    if (is_dir && filter_cfg && filter_cfg->skip_dir_rel[0] &&
+        wt_path_eq(filter_cfg->skip_dir_rel, child_rel)) continue;
+    uint64_t dev = (uint64_t)st.st_dev;
+    uint64_t ino = (uint64_t)st.st_ino;
+    if (!is_dir) {
+      if (wt_is_skipped_rel(filter_cfg, child_rel)) continue;
+      if (wt_is_skipped_id(filter_cfg, true, dev, ino)) continue;
+    }
+    int64_t msec = (int64_t)st.st_mtime;
+    int64_t mnsec = 0;
+#if defined(__APPLE__)
+    msec = (int64_t)st.st_mtimespec.tv_sec;
+    mnsec = (int64_t)st.st_mtimespec.tv_nsec;
+#elif defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200809L
+    msec = (int64_t)st.st_mtim.tv_sec;
+    mnsec = (int64_t)st.st_mtim.tv_nsec;
+#endif
+    if (!wt_entry_push(snap, child_rel, is_dir, (uint64_t)st.st_size, msec, mnsec, true, dev, ino)) break;
+    if (is_dir) {
+      wt_scan_dir(snap, filter_cfg, child_abs, child_rel, depth + 1);
+    }
+  }
+  closedir(d);
+#endif
+}
+
+static int cmp_wt_entry(const void *a, const void *b) {
+  const tmt_wt_entry *ea = (const tmt_wt_entry *)a;
+  const tmt_wt_entry *eb = (const tmt_wt_entry *)b;
+  return strcmp(ea->rel_path, eb->rel_path);
+}
+
+static int cmp_str_len_desc(const void *a, const void *b) {
+  const char *sa = *(const char *const *)a;
+  const char *sb = *(const char *const *)b;
+  size_t la = strlen(sa), lb = strlen(sb);
+  if (la > lb) return -1;
+  if (la < lb) return 1;
+  return strcmp(sb, sa);
+}
+
+static bool wt_safe_remove_rel(const char *root, const char *rel_path, bool is_dir,
+                               bool expect_id, uint64_t exp_dev, uint64_t exp_ino) {
+  if (!root || !root[0] || !rel_path || !rel_path[0]) return false;
+#ifdef _WIN32
+  (void)expect_id; (void)exp_dev; (void)exp_ino;
+  /* Walk components to reject any reparse point (symlink/junction) ancestor */
+  char cur[TMT_MAX_PATH];
+  int rn = snprintf(cur, sizeof(cur), "%s", root);
+  if (rn < 0 || (size_t)rn >= sizeof(cur)) return false;
+  char rel_copy[TMT_MAX_PATH];
+  snprintf(rel_copy, sizeof(rel_copy), "%s", rel_path);
+  char *p = rel_copy;
+  while (*p) {
+    char *slash = strchr(p, '/');
+    bool last = (slash == NULL);
+    if (slash) *slash = '\0';
+    if (!p[0] || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) return false;
+    size_t cl = strlen(cur);
+    int n = snprintf(cur + cl, sizeof(cur) - cl, "\\%s", p);
+    if (n < 0 || cl + (size_t)n >= sizeof(cur)) return false;
+    DWORD attr = GetFileAttributesA(cur);
+    if (attr == INVALID_FILE_ATTRIBUTES) return false;
+    if (!last) {
+      if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
+    } else {
+      if (is_dir) {
+        if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return false;
+        return RemoveDirectoryA(cur) != 0;
+      } else {
+        if ((attr & FILE_ATTRIBUTE_DIRECTORY) != 0 && (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return false;
+        return DeleteFileA(cur) != 0;
+      }
+    }
+    p = slash + 1;
+  }
+  return false;
+#else
+  int cur_fd = open(root, O_RDONLY | O_DIRECTORY);
+  if (cur_fd < 0) return false;
+  char rel_copy[TMT_MAX_PATH];
+  snprintf(rel_copy, sizeof(rel_copy), "%s", rel_path);
+  char *p = rel_copy;
+  bool ok = false;
+  while (*p) {
+    char *slash = strchr(p, '/');
+    if (slash) {
+      *slash = '\0';
+      if (!p[0] || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) break;
+      int next_fd = openat(cur_fd, p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+      close(cur_fd);
+      cur_fd = next_fd;
+      if (cur_fd < 0) return false;
+      p = slash + 1;
+    } else {
+      if (!p[0] || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) break;
+      struct stat st;
+      if (fstatat(cur_fd, p, &st, AT_SYMLINK_NOFOLLOW) != 0) break;
+      if (is_dir) {
+        if (!S_ISDIR(st.st_mode)) break;
+        ok = (unlinkat(cur_fd, p, AT_REMOVEDIR) == 0);
+      } else {
+        if (S_ISDIR(st.st_mode)) break;
+        if (expect_id && ((uint64_t)st.st_dev != exp_dev || (uint64_t)st.st_ino != exp_ino)) break;
+        ok = (unlinkat(cur_fd, p, 0) == 0);
+      }
+      break;
+    }
+  }
+  if (cur_fd >= 0) close(cur_fd);
+  return ok;
+#endif
+}
+
+void tmt_wt_snapshot_capture(tmt_wt_snapshot *snap, const tmt_config *cfg, const char *scratch_dir) {
+  if (!snap) return;
+  memset(snap, 0, sizeof(*snap));
+  if (!cfg || !cfg->work_root[0]) return;
+  snprintf(snap->root, sizeof(snap->root), "%s", cfg->work_root);
+  if (scratch_dir && scratch_dir[0]) {
+    wt_normalize_rel_path(cfg->work_root, scratch_dir, snap->skip_dir_rel, sizeof(snap->skip_dir_rel));
+  }
+  if (cfg->checkpoint_path[0]) {
+    wt_record_raw_skip(snap, cfg->checkpoint_path);
+    wt_add_skip_path(snap, cfg->work_root, cfg->checkpoint_path);
+    char tmp[TMT_MAX_PATH];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->checkpoint_path);
+    wt_record_raw_skip(snap, tmp);
+    wt_add_skip_path(snap, cfg->work_root, tmp);
+  }
+  if (cfg->baseline_out[0]) {
+    wt_record_raw_skip(snap, cfg->baseline_out);
+    wt_add_skip_path(snap, cfg->work_root, cfg->baseline_out);
+    char tmp[TMT_MAX_PATH];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->baseline_out);
+    wt_record_raw_skip(snap, tmp);
+    wt_add_skip_path(snap, cfg->work_root, tmp);
+  }
+#ifdef _WIN32
+  DWORD std_handles[2] = {STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
+  for (int i = 0; i < 2; i++) {
+    HANDLE h = GetStdHandle(std_handles[i]);
+    if (h && h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_DISK) {
+      BY_HANDLE_FILE_INFORMATION info;
+      if (GetFileInformationByHandle(h, &info)) {
+        uint64_t dev = (uint64_t)info.dwVolumeSerialNumber;
+        uint64_t ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+        wt_add_skip_id(snap, dev, ino);
+      }
+    }
+  }
+#else
+  struct stat st_out, st_err;
+  if (fstat(STDOUT_FILENO, &st_out) == 0 && S_ISREG(st_out.st_mode)) {
+    wt_add_skip_id(snap, (uint64_t)st_out.st_dev, (uint64_t)st_out.st_ino);
+  }
+  if (fstat(STDERR_FILENO, &st_err) == 0 && S_ISREG(st_err.st_mode)) {
+    wt_add_skip_id(snap, (uint64_t)st_err.st_dev, (uint64_t)st_err.st_ino);
+  }
+#endif
+  wt_scan_dir(snap, snap, snap->root, "", 0);
+  if (snap->count > 1) {
+    qsort(snap->entries, snap->count, sizeof(tmt_wt_entry), cmp_wt_entry);
+  }
+  /* Build sorted index of pre-existing file IDs to protect renamed/moved existing files */
+  size_t id_cnt = 0;
+  for (size_t i = 0; i < snap->count; i++) {
+    if (!snap->entries[i].is_dir && snap->entries[i].has_id) id_cnt++;
+  }
+  if (id_cnt > 0) {
+    snap->file_ids = (tmt_wt_file_id *)malloc(id_cnt * sizeof(tmt_wt_file_id));
+    if (snap->file_ids) {
+      size_t k = 0;
+      for (size_t i = 0; i < snap->count; i++) {
+        if (!snap->entries[i].is_dir && snap->entries[i].has_id) {
+          snap->file_ids[k].dev = snap->entries[i].dev;
+          snap->file_ids[k].ino = snap->entries[i].ino;
+          k++;
+        }
+      }
+      snap->file_id_count = k;
+      if (k > 1) qsort(snap->file_ids, k, sizeof(tmt_wt_file_id), cmp_wt_file_id);
+    } else {
+      snap->truncated = true;
+    }
+  }
+  snap->active = true;
+}
+
+void tmt_wt_snapshot_free(tmt_wt_snapshot *snap) {
+  if (!snap) return;
+  for (size_t i = 0; i < snap->count; i++) {
+    free(snap->entries[i].rel_path);
+  }
+  free(snap->entries);
+  free(snap->file_ids);
+  memset(snap, 0, sizeof(*snap));
+}
+
+static void wt_record_sample(tmt_wt_diff_report *out, const char *rel) {
+  if (!out || !rel || !rel[0] || out->sample_count >= 20) return;
+  snprintf(out->sample_paths[out->sample_count++], TMT_MAX_PATH, "%s", rel);
+}
+
+void tmt_wt_snapshot_reconcile(const tmt_wt_snapshot *before, bool clean_created,
+                               tmt_wt_diff_report *out) {
+  if (!out) return;
+  memset(out, 0, sizeof(*out));
+  if (!before || !before->active || !before->root[0]) return;
+  out->snapshot_truncated = before->truncated;
+
+  /* Refresh tool-output skip paths/IDs now that checkpoint/baseline files may exist on disk */
+  tmt_wt_snapshot eff_filter;
+  memset(&eff_filter, 0, sizeof(eff_filter));
+  snprintf(eff_filter.root, sizeof(eff_filter.root), "%s", before->root);
+  snprintf(eff_filter.skip_dir_rel, sizeof(eff_filter.skip_dir_rel), "%s", before->skip_dir_rel);
+  eff_filter.skip_path_count = before->skip_path_count;
+  memcpy(eff_filter.skip_paths, before->skip_paths, sizeof(eff_filter.skip_paths));
+  eff_filter.skip_id_count = before->skip_id_count;
+  memcpy(eff_filter.skip_ids, before->skip_ids, sizeof(eff_filter.skip_ids));
+  for (size_t i = 0; i < before->raw_skip_count; i++) {
+    wt_add_skip_path(&eff_filter, before->root, before->raw_skip_paths[i]);
+  }
+
+  tmt_wt_snapshot after;
+  memset(&after, 0, sizeof(after));
+  snprintf(after.root, sizeof(after.root), "%s", before->root);
+  wt_scan_dir(&after, &eff_filter, after.root, "", 0);
+  if (after.truncated) out->snapshot_truncated = true;
+
+  /* Only allow automatic deletion when BOTH snapshots are complete and error-free */
+  bool allow_clean = clean_created && !before->truncated && !after.truncated;
+  path_vec clean_parent_dirs = {0};
+
+  for (size_t i = 0; i < after.count; i++) {
+    const tmt_wt_entry *cur = &after.entries[i];
+    tmt_wt_entry key;
+    memset(&key, 0, sizeof(key));
+    key.rel_path = cur->rel_path;
+    const tmt_wt_entry *prev = (before->count > 0)
+      ? (const tmt_wt_entry *)bsearch(&key, before->entries, before->count,
+                                      sizeof(tmt_wt_entry), cmp_wt_entry)
+      : NULL;
+    if (!prev) {
+      if (before->truncated) {
+        /* Initial snapshot was incomplete; cannot safely claim unseen paths were created */
+        continue;
+      }
+      if (cur->is_dir) {
+        /* Never delete arbitrary empty directories; only remove newly created parents of cleaned files */
+        continue;
+      } else if (wt_id_existed_before(before, cur->has_id, cur->dev, cur->ino)) {
+        /* Pre-existing file renamed/moved during campaign: NEVER delete, report as modified */
+        out->modified_count++;
+        wt_record_sample(out, cur->rel_path);
+      } else {
+        out->created_count++;
+        bool removed = false;
+        if (allow_clean) {
+          removed = wt_safe_remove_rel(before->root, cur->rel_path, false,
+                                       cur->has_id, cur->dev, cur->ino);
+        }
+        if (removed) {
+          out->cleaned_files++;
+          /* Record newly created ancestor directories of this cleaned file */
+          char pbuf[TMT_MAX_PATH];
+          snprintf(pbuf, sizeof(pbuf), "%s", cur->rel_path);
+          for (;;) {
+            char *sl = strrchr(pbuf, '/');
+            if (!sl) break;
+            *sl = '\0';
+            if (!pbuf[0]) break;
+            tmt_wt_entry dkey;
+            memset(&dkey, 0, sizeof(dkey));
+            dkey.rel_path = pbuf;
+            bool existed = (before->count > 0) &&
+              (bsearch(&dkey, before->entries, before->count, sizeof(tmt_wt_entry), cmp_wt_entry) != NULL);
+            if (existed) break;
+            bool dup = false;
+            for (size_t di = 0; di < clean_parent_dirs.count; di++) {
+              if (strcmp(clean_parent_dirs.items[di], pbuf) == 0) { dup = true; break; }
+            }
+            if (!dup) path_vec_push(&clean_parent_dirs, pbuf);
+          }
+        } else {
+          out->remaining_created++;
+          wt_record_sample(out, cur->rel_path);
+        }
+      }
+    } else if (cur->is_dir != prev->is_dir) {
+      /* File <-> directory type replacement: report as modified, never delete */
+      out->modified_count++;
+      wt_record_sample(out, cur->rel_path);
+    } else if (!cur->is_dir && !prev->is_dir) {
+      if (cur->size != prev->size ||
+          cur->mtime_sec != prev->mtime_sec ||
+          cur->mtime_nsec != prev->mtime_nsec) {
+        out->modified_count++;
+        wt_record_sample(out, cur->rel_path);
+      }
+    }
+  }
+
+  if (allow_clean && clean_parent_dirs.count > 0) {
+    if (clean_parent_dirs.count > 1) {
+      qsort(clean_parent_dirs.items, clean_parent_dirs.count, sizeof(char *), cmp_str_len_desc);
+    }
+    for (size_t i = 0; i < clean_parent_dirs.count; i++) {
+      if (wt_safe_remove_rel(before->root, clean_parent_dirs.items[i], true, false, 0, 0)) {
+        out->cleaned_dirs++;
+      }
+      free(clean_parent_dirs.items[i]);
+    }
+  } else {
+    for (size_t i = 0; i < clean_parent_dirs.count; i++) free(clean_parent_dirs.items[i]);
+  }
+  free(clean_parent_dirs.items);
+  tmt_wt_snapshot_free(&after);
+}
+
+void tmt_wt_emit_diagnostics(const tmt_wt_diff_report *diff, bool clean_created,
+                             bool quiet, FILE *err_out) {
+  if (!diff || !err_out) return;
+  if (diff->snapshot_truncated) {
+    if (clean_created) {
+      fprintf(err_out,
+              "warning: working-tree snapshot was incomplete (limit %d entries or scan error); skipping --clean-created for safety\n",
+              TMT_WT_MAX_ENTRIES);
+    } else {
+      fprintf(err_out,
+              "warning: working-tree snapshot was incomplete (limit %d entries or scan error); created-file detection skipped\n",
+              TMT_WT_MAX_ENTRIES);
+    }
+  }
+  if (diff->cleaned_files > 0 && !quiet) {
+    if (diff->cleaned_dirs > 0) {
+      fprintf(err_out,
+              "note: cleaned %zu newly created working-tree file(s) and %zu empty directory(ies) (--clean-created)\n",
+              diff->cleaned_files, diff->cleaned_dirs);
+    } else {
+      fprintf(err_out,
+              "note: cleaned %zu newly created working-tree file(s) (--clean-created)\n",
+              diff->cleaned_files);
+    }
+  }
+  size_t remaining_total = diff->remaining_created + diff->modified_count;
+  if (remaining_total > 0) {
+    const char *verb = (diff->remaining_created > 0 && diff->modified_count > 0)
+      ? "created or modified"
+      : (diff->remaining_created > 0 ? "created" : "modified");
+    fprintf(err_out, "warning: tests (or another process) %s %zu working-tree file(s) during campaign: ",
+            verb, remaining_total);
+    size_t show = diff->sample_count < 5 ? diff->sample_count : 5;
+    for (size_t i = 0; i < show; i++) {
+      if (i > 0) fprintf(err_out, ", ");
+      fprintf(err_out, "%s", diff->sample_paths[i]);
+    }
+    if (remaining_total > show) {
+      fprintf(err_out, " (+%zu more)", remaining_total - show);
+    }
+    if (diff->remaining_created > 0 && !clean_created) {
+      fprintf(err_out, " (pass --clean-created to remove newly created files automatically)");
+    }
+    fprintf(err_out, "\n");
+  }
+}

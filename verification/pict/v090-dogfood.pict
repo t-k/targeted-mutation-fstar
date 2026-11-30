@@ -1,0 +1,7 @@
+# PICT model for v0.9.0 dogfooding fixes (Go v0.8.2 working-tree drift & --clean-created)
+MutationType: None, CreatedFile, CreatedNestedDir, ModifiedFile, CreatedAndModified, ToolOwnOutput
+CleanCreated: Off, CliFlag, ConfigKey
+ExitMode: Normal, SigtermInterrupt, BaselineFailed
+QuietMode: Off, On
+
+IF [MutationType] = "ToolOwnOutput" THEN [ExitMode] = "Normal";

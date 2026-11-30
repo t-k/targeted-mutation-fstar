@@ -2,6 +2,13 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.9.0] - 2026-11-30
+
+### Added
+
+- **Working-tree drift detection and `--clean-created` (config `cleanCreated`)**: Snapshots the working tree before running baselines/trials and reconciles it on exit (normal completion, baseline failures, and POSIX `SIGINT`/`SIGTERM` interrupts), automatically excluding standard build/VCS directories, the active scratch directory, `--checkpoint`, `--write-baseline`, and redirected `stdout`/`stderr` files. Emits a `stderr` warning and records `workingTreeChanged` (remaining count) and `workingTreeFiles` (up to 20 sample paths) in JSON reports whenever tests or external tools create, rename, type-replace, or modify working-tree files (such as property-based test `.fail` artifacts). When `--clean-created` is enabled and both snapshots complete without scan errors or truncation, safely removes newly created files and empty newly created parent directories (without following symlinks or deleting modified/renamed pre-existing files) and records `workingTreeCleaned` in JSON.
+- **Documentation**: Documented working-tree drift detection / `--clean-created`, wrapper/shim caveats under `timeout -s TERM`, and common baseline failure causes in `README.md`.
+
 ## [0.8.0] - 2026-11-30
 
 ### Added

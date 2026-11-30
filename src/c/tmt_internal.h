@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.8.0"
+#define TMT_VERSION "0.9.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -64,6 +64,7 @@ typedef struct {
   bool checkpoint_reset_on_mismatch;
   bool no_config;
   bool audit_ignores;
+  bool clean_created;
 
   tmt_format format;
   uint32_t z3rlimit;
@@ -211,6 +212,10 @@ typedef struct {
   char baseline_error[512];
   const tmt_baseline_timing *baseline_timings;
   size_t baseline_timing_count;
+  size_t wt_changed_count;
+  size_t wt_cleaned_count;
+  char wt_changed_files[20][TMT_MAX_PATH];
+  size_t wt_changed_file_count;
 } tmt_report_meta;
 
 typedef struct {
@@ -325,6 +330,58 @@ uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
                            uint32_t *count, uint32_t max_files, bool *overflowed);
 void tmt_json_escape(FILE *out, const char *s);
+
+typedef struct {
+  char *rel_path;
+  bool is_dir;
+  uint64_t size;
+  int64_t mtime_sec;
+  int64_t mtime_nsec;
+  bool has_id;
+  uint64_t dev;
+  uint64_t ino;
+} tmt_wt_entry;
+
+typedef struct {
+  uint64_t dev;
+  uint64_t ino;
+} tmt_wt_file_id;
+
+typedef struct {
+  char root[TMT_MAX_PATH];
+  tmt_wt_entry *entries;
+  size_t count;
+  size_t cap;
+  tmt_wt_file_id *file_ids;
+  size_t file_id_count;
+  bool truncated;
+  bool active;
+  char skip_paths[10][TMT_MAX_PATH];
+  size_t skip_path_count;
+  char skip_dir_rel[TMT_MAX_PATH];
+  char raw_skip_paths[4][TMT_MAX_PATH];
+  size_t raw_skip_count;
+  tmt_wt_file_id skip_ids[8];
+  size_t skip_id_count;
+} tmt_wt_snapshot;
+
+typedef struct {
+  size_t created_count;
+  size_t modified_count;
+  size_t cleaned_files;
+  size_t cleaned_dirs;
+  size_t remaining_created;
+  bool snapshot_truncated;
+  char sample_paths[20][TMT_MAX_PATH];
+  size_t sample_count;
+} tmt_wt_diff_report;
+
+void tmt_wt_snapshot_capture(tmt_wt_snapshot *snap, const tmt_config *cfg, const char *scratch_dir);
+void tmt_wt_snapshot_free(tmt_wt_snapshot *snap);
+void tmt_wt_snapshot_reconcile(const tmt_wt_snapshot *before, bool clean_created,
+                               tmt_wt_diff_report *out);
+void tmt_wt_emit_diagnostics(const tmt_wt_diff_report *diff, bool clean_created,
+                             bool quiet, FILE *err_out);
 
 /* config.c */
 void tmt_config_init(tmt_config *cfg);

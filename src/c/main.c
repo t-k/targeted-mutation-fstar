@@ -341,12 +341,30 @@ static bool make_scratch_dir(char *out, size_t cap) {
 #endif
 }
 
+static void apply_wt_diff_to_meta(const tmt_wt_diff_report *wt_diff, tmt_report_meta *meta) {
+  if (!wt_diff || !meta) return;
+  meta->wt_changed_count = wt_diff->remaining_created + wt_diff->modified_count;
+  meta->wt_cleaned_count = wt_diff->cleaned_files;
+  meta->wt_changed_file_count = wt_diff->sample_count < 20 ? wt_diff->sample_count : 20;
+  for (size_t i = 0; i < meta->wt_changed_file_count; i++) {
+    snprintf(meta->wt_changed_files[i], TMT_MAX_PATH, "%s", wt_diff->sample_paths[i]);
+  }
+}
+
 static void emit_baseline_failure_report(const tmt_config *cfg,
                                          const char *stage,
                                          const char *err_msg,
                                          const tmt_baseline_timing *timings,
                                          size_t timing_count,
-                                         size_t mutant_count) {
+                                         size_t mutant_count,
+                                         const tmt_wt_snapshot *wt_snap) {
+  tmt_wt_diff_report wt_diff;
+  memset(&wt_diff, 0, sizeof(wt_diff));
+  if (wt_snap && wt_snap->active) {
+    tmt_wt_snapshot_reconcile(wt_snap, cfg ? cfg->clean_created : false, &wt_diff);
+    tmt_wt_emit_diagnostics(&wt_diff, cfg ? cfg->clean_created : false,
+                            cfg ? cfg->quiet : false, stderr);
+  }
   fprintf(stderr, "error: %s\n", err_msg ? err_msg : "baseline failed");
   if (timings && timing_count > 0) {
     fprintf(stderr, "Baseline timings:\n");
@@ -370,6 +388,7 @@ static void emit_baseline_failure_report(const tmt_config *cfg,
     snprintf(meta.baseline_error, sizeof(meta.baseline_error), "%s", err_msg ? err_msg : "baseline failed");
     meta.baseline_timings = timings;
     meta.baseline_timing_count = timing_count;
+    apply_wt_diff_to_meta(&wt_diff, &meta);
     tmt_report_emit_ex(cfg, &empty_res, &meta, stdout);
     fflush(stdout);
   }
@@ -882,6 +901,8 @@ int main(int argc, char **argv) {
   }
 
   char scratch_dir[TMT_MAX_PATH] = "";
+  tmt_wt_snapshot wt_snap;
+  memset(&wt_snap, 0, sizeof(wt_snap));
   if (!cfg.report_only) {
     if (!make_scratch_dir(scratch_dir, sizeof(scratch_dir))) {
       fprintf(stderr, "error: failed to create temporary scratch directory\n");
@@ -890,6 +911,9 @@ int main(int argc, char **argv) {
 #ifndef _WIN32
     install_interrupt_handlers();
 #endif
+    if (remaining_proof_trials > 0 || remaining_layer2_trials > 0) {
+      tmt_wt_snapshot_capture(&wt_snap, &cfg, scratch_dir);
+    }
   }
 
   tmt_dep_graph dep_graph = {0};
@@ -900,7 +924,8 @@ int main(int argc, char **argv) {
   bool baseline_interrupted = false;
   if (remaining_proof_trials > 0) {
     if (!tmt_check_executable_available(cfg.fstar_exe, err, sizeof(err))) {
-      emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count);
+      emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
+      tmt_wt_snapshot_free(&wt_snap);
       free(base_timings);
       tmt_rm_rf(scratch_dir);
       return 1;
@@ -909,7 +934,8 @@ int main(int argc, char **argv) {
     if (cfg.cache_dir[0]) {
       if (!tmt_dir_exists(cfg.cache_dir)) {
         snprintf(err, sizeof(err), "--cache-dir '%s' does not exist or is not a directory", cfg.cache_dir);
-        emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count);
+        emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
+        tmt_wt_snapshot_free(&wt_snap);
         free(base_timings);
         tmt_rm_rf(scratch_dir);
         return 1;
@@ -945,8 +971,9 @@ int main(int argc, char **argv) {
             tmt_run_after_abnormal_exit(&cfg, "baseline",
                                         base_abnormal_kind == 1 ? "timeout" : "signal");
           }
-          emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count);
+          emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
           free(base_timings);
+          tmt_wt_snapshot_free(&wt_snap);
           tmt_dep_graph_free(&dep_graph);
           tmt_rm_rf(scratch_dir);
           return 1;
@@ -980,8 +1007,9 @@ int main(int argc, char **argv) {
             tmt_run_after_abnormal_exit(&cfg, "baseline-dep-graph",
                                         dep_abnormal_kind == 1 ? "timeout" : "signal");
           }
-          emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count);
+          emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count, &wt_snap);
           free(base_timings);
+          tmt_wt_snapshot_free(&wt_snap);
           tmt_dep_graph_free(&dep_graph);
           tmt_rm_rf(scratch_dir);
           return 1;
@@ -1029,8 +1057,9 @@ int main(int argc, char **argv) {
                                      l2_abnormal_kind == 1 ? "timeout" :
                                      (l2_abnormal_kind == 2 ? "signal" : "failed"));
         }
-        emit_baseline_failure_report(&cfg, "test-cmd", err, base_timings, base_timing_count, mutant_count);
+        emit_baseline_failure_report(&cfg, "test-cmd", err, base_timings, base_timing_count, mutant_count, &wt_snap);
         free(base_timings);
+        tmt_wt_snapshot_free(&wt_snap);
         tmt_dep_graph_free(&dep_graph);
         tmt_rm_rf(scratch_dir);
         return 1;
@@ -1080,6 +1109,7 @@ int main(int argc, char **argv) {
   results.items = (tmt_trial_result *)calloc(mutant_count ? mutant_count : 1, sizeof(tmt_trial_result));
   if (!results.items) {
     fprintf(stderr, "error: out of memory allocating results\n");
+    tmt_wt_snapshot_free(&wt_snap);
     tmt_rm_rf(scratch_dir);
     return 1;
   }
@@ -1502,6 +1532,20 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (wt_snap.active) {
+    tmt_wt_diff_report wt_diff;
+    tmt_wt_snapshot_reconcile(&wt_snap, cfg.clean_created, &wt_diff);
+    tmt_wt_emit_diagnostics(&wt_diff, cfg.clean_created, cfg.quiet, stderr);
+    apply_wt_diff_to_meta(&wt_diff, &report_meta);
+  }
+#ifndef _WIN32
+  if (interrupted_sig == 0 && g_tmt_interrupted != 0) {
+    interrupted_sig = (int)g_tmt_interrupted;
+    report_meta.incomplete = true;
+    fprintf(stderr, "warning: interrupted by signal %d during shutdown\n", interrupted_sig);
+  }
+#endif
+
   tmt_report_emit_ex(&cfg, &results, &report_meta, stdout);
   fflush(stdout);
 
@@ -1544,8 +1588,14 @@ int main(int argc, char **argv) {
     }
   }
 
+  tmt_wt_snapshot_free(&wt_snap);
   tmt_dep_graph_free(&dep_graph);
   if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
+#ifndef _WIN32
+  if (interrupted_sig == 0 && g_tmt_interrupted != 0) {
+    exit_code = 128 + (int)g_tmt_interrupted;
+  }
+#endif
   for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
   free(files);
   free(loaded);

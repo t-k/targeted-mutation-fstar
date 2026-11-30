@@ -13,6 +13,7 @@
 #include <windows.h>
 static unsigned long test_pid(void) { return (unsigned long)GetCurrentProcessId(); }
 #else
+#include <sys/stat.h>
 #include <unistd.h>
 static unsigned long test_pid(void) { return (unsigned long)getpid(); }
 #endif
@@ -1521,6 +1522,271 @@ static void test_v080_dogfood_fixes(const char *pict_path) {
   free(cfg);
 }
 
+static void test_v090_dogfood_fixes(const char *pict_tsv) {
+  /* 1. CLI & config parsing for --clean-created / cleanCreated */
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  tmt_config_init(cfg);
+  assert(!cfg->clean_created);
+  char *argv_cc[] = {"targeted-mutation-fstar", "analyze", "--clean-created", "fixtures/ThresholdDemo.fst"};
+  char err[256] = "";
+  assert(tmt_config_parse_args(cfg, 4, argv_cc, err, sizeof(err)));
+  assert(cfg->clean_created);
+
+  const char *cfg_path = "build/test_v090_cfg.json";
+  assert(tmt_write_file(cfg_path, "{\"cleanCreated\": true}\n", 23));
+  tmt_config_init(cfg);
+  tmt_config_load_project_file(cfg, cfg_path);
+  assert(cfg->clean_created);
+  remove(cfg_path);
+
+  /* 2. PICT-driven working-tree drift detection & --clean-created matrix (22 rows) */
+  FILE *fp = fopen(pict_tsv, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    char mt[64] = "", cc[32] = "", em[32] = "", qm[16] = "";
+    if (sscanf(line, "%63s\t%31s\t%31s\t%15s", mt, cc, em, qm) != 4) continue;
+
+    char root[256];
+    snprintf(root, sizeof(root), "build/test_v090_wt_%d", rows);
+    tmt_rm_rf(root);
+    assert(tmt_mkdir_p(root));
+
+    char orig_file[320];
+    snprintf(orig_file, sizeof(orig_file), "%s/existing.txt", root);
+    assert(tmt_write_file(orig_file, "hello\n", 6));
+
+    tmt_config_init(cfg);
+    snprintf(cfg->work_root, sizeof(cfg->work_root), "%s", root);
+    snprintf(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), "%s/.tmt-cp.jsonl", root);
+    snprintf(cfg->baseline_out, sizeof(cfg->baseline_out), "%s/tmt-base.json", root);
+    bool clean = (strcmp(cc, "CliFlag") == 0 || strcmp(cc, "ConfigKey") == 0);
+    bool quiet = (strcmp(qm, "On") == 0);
+    cfg->clean_created = clean;
+    cfg->quiet = quiet;
+
+    tmt_wt_snapshot snap;
+    tmt_wt_snapshot_capture(&snap, cfg, NULL);
+    assert(snap.active && !snap.truncated);
+
+    char created_file[320] = "";
+    char nested_dir[320] = "";
+    char nested_file[320] = "";
+    if (strcmp(mt, "CreatedFile") == 0) {
+      snprintf(created_file, sizeof(created_file), "%s/artifact.fail", root);
+      assert(tmt_write_file(created_file, "fail\n", 5));
+    } else if (strcmp(mt, "CreatedNestedDir") == 0) {
+      snprintf(nested_dir, sizeof(nested_dir), "%s/testdata/rapid", root);
+      assert(tmt_mkdir_p(nested_dir));
+      snprintf(nested_file, sizeof(nested_file), "%s/case.fail", nested_dir);
+      assert(tmt_write_file(nested_file, "rapid\n", 6));
+    } else if (strcmp(mt, "ModifiedFile") == 0) {
+      assert(tmt_write_file(orig_file, "hello-modified-content\n", 23));
+    } else if (strcmp(mt, "CreatedAndModified") == 0) {
+      snprintf(created_file, sizeof(created_file), "%s/extra.fail", root);
+      assert(tmt_write_file(created_file, "extra\n", 6));
+      assert(tmt_write_file(orig_file, "hello-modified-content\n", 23));
+    } else if (strcmp(mt, "ToolOwnOutput") == 0) {
+      assert(tmt_write_file(cfg->checkpoint_path, "{\"id\":\"x\"}\n", 11));
+      assert(tmt_write_file(cfg->baseline_out, "{\"findings\":[]}\n", 16));
+    }
+
+    tmt_wt_diff_report diff;
+    tmt_wt_snapshot_reconcile(&snap, clean, &diff);
+
+    FILE *ef = tmpfile();
+    assert(ef != NULL);
+    tmt_wt_emit_diagnostics(&diff, clean, quiet, ef);
+    rewind(ef);
+    char ebuf[1024];
+    size_t en = fread(ebuf, 1, sizeof(ebuf) - 1, ef);
+    ebuf[en] = '\0';
+    fclose(ef);
+
+    if (strcmp(mt, "None") == 0 || strcmp(mt, "ToolOwnOutput") == 0) {
+      assert(diff.created_count == 0 && diff.modified_count == 0 && diff.cleaned_files == 0);
+      assert(ebuf[0] == '\0');
+      if (strcmp(mt, "ToolOwnOutput") == 0) {
+        assert(tmt_file_exists(cfg->checkpoint_path));
+        assert(tmt_file_exists(cfg->baseline_out));
+      }
+    } else if (strcmp(mt, "CreatedFile") == 0) {
+      assert(diff.created_count == 1 && diff.modified_count == 0);
+      if (clean) {
+        assert(diff.cleaned_files == 1 && diff.remaining_created == 0);
+        assert(!tmt_file_exists(created_file));
+        if (!quiet) assert(strstr(ebuf, "cleaned 1 newly created") != NULL);
+      } else {
+        assert(diff.cleaned_files == 0 && diff.remaining_created == 1);
+        assert(tmt_file_exists(created_file));
+        assert(strstr(ebuf, "warning: tests (or another process) created 1 working-tree file(s)") != NULL);
+        assert(strstr(ebuf, "--clean-created") != NULL);
+      }
+    } else if (strcmp(mt, "CreatedNestedDir") == 0) {
+      assert(diff.created_count == 1 && diff.modified_count == 0);
+      if (clean) {
+        assert(diff.cleaned_files == 1 && diff.cleaned_dirs == 2 && diff.remaining_created == 0);
+        assert(!tmt_file_exists(nested_file));
+        assert(!tmt_dir_exists(nested_dir));
+      } else {
+        assert(diff.remaining_created == 1);
+        assert(tmt_file_exists(nested_file));
+      }
+    } else if (strcmp(mt, "ModifiedFile") == 0) {
+      assert(diff.created_count == 0 && diff.modified_count == 1 && diff.cleaned_files == 0);
+      assert(tmt_file_exists(orig_file)); /* Never delete modified existing files */
+      assert(strstr(ebuf, "modified 1 working-tree file(s)") != NULL);
+    } else if (strcmp(mt, "CreatedAndModified") == 0) {
+      assert(diff.created_count == 1 && diff.modified_count == 1);
+      assert(tmt_file_exists(orig_file));
+      if (clean) {
+        assert(diff.cleaned_files == 1 && diff.remaining_created == 0);
+        assert(!tmt_file_exists(created_file));
+        assert(strstr(ebuf, "modified 1 working-tree file(s)") != NULL);
+      } else {
+        assert(diff.remaining_created == 1);
+        assert(tmt_file_exists(created_file));
+        assert(strstr(ebuf, "created or modified 2 working-tree file(s)") != NULL);
+      }
+    }
+
+    /* Verify JSON report meta emission for workingTreeChanged / workingTreeCleaned */
+    tmt_report_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.wt_changed_count = diff.remaining_created + diff.modified_count;
+    meta.wt_cleaned_count = diff.cleaned_files;
+    meta.wt_changed_file_count = diff.sample_count;
+    for (size_t si = 0; si < diff.sample_count; si++) {
+      snprintf(meta.wt_changed_files[si], TMT_MAX_PATH, "%s", diff.sample_paths[si]);
+    }
+    if (strcmp(em, "SigtermInterrupt") == 0) {
+      meta.incomplete = true;
+      meta.unevaluated_count = 1;
+    } else if (strcmp(em, "BaselineFailed") == 0) {
+      meta.baseline_failed = true;
+      snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "test-cmd");
+      snprintf(meta.baseline_error, sizeof(meta.baseline_error), "baseline failed");
+    }
+    cfg->format = TMT_FMT_JSON;
+    tmt_result_list empty_rl = {0};
+    FILE *jf = tmpfile();
+    assert(jf != NULL);
+    tmt_report_emit_ex(cfg, &empty_rl, &meta, jf);
+    rewind(jf);
+    char jbuf[4096];
+    size_t jn = fread(jbuf, 1, sizeof(jbuf) - 1, jf);
+    jbuf[jn] = '\0';
+    fclose(jf);
+
+    if (meta.wt_cleaned_count > 0) {
+      assert(strstr(jbuf, "\"workingTreeCleaned\": 1") != NULL);
+    } else {
+      assert(strstr(jbuf, "\"workingTreeCleaned\"") == NULL);
+    }
+    if (meta.wt_changed_count > 0) {
+      assert(strstr(jbuf, "\"workingTreeChanged\":") != NULL);
+      assert(strstr(jbuf, "\"workingTreeFiles\": [") != NULL);
+    } else {
+      assert(strstr(jbuf, "\"workingTreeChanged\"") == NULL);
+    }
+
+    tmt_wt_snapshot_free(&snap);
+    tmt_rm_rf(root);
+    rows++;
+  }
+  fclose(fp);
+  assert(rows >= 22);
+
+  /* 3. Security & edge-case regressions (rename protection, type replacement, unreadable dir, .. output path, scratch dir) */
+  {
+    const char *sec_root = "build/test_v090_sec";
+    tmt_rm_rf(sec_root);
+    assert(tmt_mkdir_p(sec_root));
+    char orig_a[256], moved_b[256], type_f[256], scratch_sub[256], scratch_f[256];
+    snprintf(orig_a, sizeof(orig_a), "%s/orig.txt", sec_root);
+    snprintf(moved_b, sizeof(moved_b), "%s/moved.txt", sec_root);
+    snprintf(type_f, sizeof(type_f), "%s/was_file", sec_root);
+    snprintf(scratch_sub, sizeof(scratch_sub), "%s/tmt-scratch", sec_root);
+    snprintf(scratch_f, sizeof(scratch_f), "%s/tmp.dat", scratch_sub);
+    assert(tmt_write_file(orig_a, "keep-me\n", 8));
+    assert(tmt_write_file(type_f, "file\n", 5));
+    assert(tmt_mkdir_p(scratch_sub));
+
+    tmt_config_init(cfg);
+    snprintf(cfg->work_root, sizeof(cfg->work_root), "%s", sec_root);
+    snprintf(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), "%s/newdir/../cp.jsonl", sec_root);
+    cfg->clean_created = true;
+
+    tmt_wt_snapshot sec_snap;
+    tmt_wt_snapshot_capture(&sec_snap, cfg, scratch_sub);
+    assert(sec_snap.active && !sec_snap.truncated);
+
+    /* Rename existing file -> must NOT be deleted by --clean-created */
+    assert(rename(orig_a, moved_b) == 0);
+    /* Create unrelated empty directory -> must NOT be deleted by --clean-created */
+    char empty_d[256];
+    snprintf(empty_d, sizeof(empty_d), "%s/unrelated_empty_dir", sec_root);
+    assert(tmt_mkdir_p(empty_d));
+    /* Replace file with directory -> must be reported as modified, NOT deleted */
+    assert(remove(type_f) == 0);
+    assert(tmt_mkdir_p(type_f));
+    /* Create file inside scratch_dir -> must be ignored */
+    assert(tmt_write_file(scratch_f, "scratch\n", 8));
+    /* Create checkpoint via non-existent parent + .. -> must NOT be deleted */
+    char cp_real[256];
+    snprintf(cp_real, sizeof(cp_real), "%s/cp.jsonl", sec_root);
+    assert(tmt_write_file(cp_real, "{\"id\":\"ok\"}\n", 12));
+
+    tmt_wt_diff_report sdiff;
+    tmt_wt_snapshot_reconcile(&sec_snap, true, &sdiff);
+    assert(sdiff.cleaned_files == 0 && sdiff.cleaned_dirs == 0);
+    assert(sdiff.modified_count == 2); /* moved.txt + was_file type change */
+    assert(tmt_file_exists(moved_b));
+    assert(tmt_dir_exists(empty_d));
+    assert(tmt_dir_exists(type_f));
+    assert(tmt_file_exists(cp_real));
+    assert(tmt_file_exists(scratch_f));
+    tmt_wt_snapshot_free(&sec_snap);
+    tmt_rm_rf(sec_root);
+
+#ifndef _WIN32
+    /* Unreadable directory at start -> marks snapshot incomplete and disables --clean-created */
+    const char *perm_root = "build/test_v090_perm";
+    tmt_rm_rf(perm_root);
+    char locked_dir[256], locked_file[256], extra_f[256];
+    snprintf(locked_dir, sizeof(locked_dir), "%s/locked", perm_root);
+    snprintf(locked_file, sizeof(locked_file), "%s/secret.txt", locked_dir);
+    snprintf(extra_f, sizeof(extra_f), "%s/new.fail", perm_root);
+    assert(tmt_mkdir_p(locked_dir));
+    assert(tmt_write_file(locked_file, "keep\n", 5));
+    assert(chmod(locked_dir, 0000) == 0);
+
+    tmt_config_init(cfg);
+    snprintf(cfg->work_root, sizeof(cfg->work_root), "%s", perm_root);
+    tmt_wt_snapshot psnap;
+    tmt_wt_snapshot_capture(&psnap, cfg, NULL);
+    assert(psnap.active && psnap.truncated);
+
+    assert(chmod(locked_dir, 0755) == 0);
+    assert(tmt_write_file(extra_f, "fail\n", 5));
+    tmt_wt_diff_report pdiff;
+    tmt_wt_snapshot_reconcile(&psnap, true, &pdiff);
+    assert(pdiff.snapshot_truncated);
+    assert(pdiff.cleaned_files == 0);
+    assert(tmt_file_exists(locked_file));
+    assert(tmt_file_exists(extra_f));
+    tmt_wt_snapshot_free(&psnap);
+    tmt_rm_rf(perm_root);
+#endif
+  }
+
+  free(cfg);
+  printf("PASS: PICT v090-dogfood (%d rows + working-tree drift detection + --clean-created + security regressions)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -1540,6 +1806,7 @@ int main(int argc, char **argv) {
   test_v060_dogfood_fixes(argc >= 7 ? argv[6] : "verification/pict/v060-dogfood.tsv");
   test_v070_dogfood_fixes(argc >= 8 ? argv[7] : "verification/pict/v070-dogfood.tsv");
   test_v080_dogfood_fixes(argc >= 9 ? argv[8] : "verification/pict/v080-dogfood.tsv");
+  test_v090_dogfood_fixes(argc >= 10 ? argv[9] : "verification/pict/v090-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

@@ -1151,4 +1151,131 @@ assert len(d_bs_pk.get("results", [])) == 2, d_bs_pk
 print("PASS: v0.8.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 10: v0.9.0 dogfood fixes (working-tree drift warning, --clean-created / cleanCreated, SIGTERM & baseline-fail cleanup, tool output exclusion) ==="
+python3 -c '
+import json, os, shutil, signal, subprocess, sys, time
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+fake_ok_fstar = os.path.join(scratch, "fake_ok_fstar_v090.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+
+def make_ws(name):
+    ws = os.path.join(scratch, name)
+    if os.path.exists(ws):
+        shutil.rmtree(ws)
+    os.makedirs(ws)
+    with open(os.path.join(ws, "Demo.fst"), "w") as f:
+        f.write("module Demo\nlet check (x: int) : bool = x >= 10\n")
+    with open(os.path.join(ws, "keep.txt"), "w") as f:
+        f.write("original\n")
+    return ws
+
+# 1. Default mode warns and records workingTreeChanged when --test-cmd ($TMT_MUTANT_FILE) leaves testdata/rapid/*.fail
+ws1 = make_ws("ws_v090_warn")
+res1 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar, "-j", "1",
+    "--test-cmd", "mkdir -p testdata/rapid && echo fail > testdata/rapid/case.fail && grep -q \">=\" \"$TMT_MUTANT_FILE\"",
+    "Demo.fst"
+], cwd=ws1, capture_output=True, text=True)
+assert res1.returncode == 0, res1.stderr
+assert "warning: tests (or another process) created 1 working-tree file(s) during campaign: testdata/rapid/case.fail" in res1.stderr, res1.stderr
+assert "--clean-created" in res1.stderr, res1.stderr
+d1 = json.loads(res1.stdout)
+assert d1.get("workingTreeChanged") == 1, d1
+assert d1.get("workingTreeFiles") == ["testdata/rapid/case.fail"], d1
+assert os.path.exists(os.path.join(ws1, "testdata/rapid/case.fail"))
+
+# 2. --clean-created removes newly created files & newly created empty parent dirs, while preserving tool own outputs
+ws2 = make_ws("ws_v090_clean")
+out_json_path = os.path.join(ws2, "report.json")
+with open(out_json_path, "w") as out_f:
+    res2 = subprocess.run([
+        bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar, "-j", "1",
+        "--clean-created", "--checkpoint", ".tmt-cp.jsonl", "--write-baseline", "base.json",
+        "--test-cmd", "mkdir -p testdata/rapid && echo fail > testdata/rapid/case.fail && grep -q \">=\" \"$TMT_MUTANT_FILE\"",
+        "Demo.fst"
+    ], cwd=ws2, stdout=out_f, stderr=subprocess.PIPE, text=True)
+assert res2.returncode == 0, res2.stderr
+assert "cleaned 1 newly created working-tree file(s) and 2 empty directory(ies) (--clean-created)" in res2.stderr, res2.stderr
+assert not os.path.exists(os.path.join(ws2, "testdata")), "testdata dir should have been removed"
+assert os.path.exists(os.path.join(ws2, ".tmt-cp.jsonl")), "checkpoint must not be deleted"
+assert os.path.exists(os.path.join(ws2, "base.json")), "baseline must not be deleted"
+assert os.path.exists(out_json_path), "redirected stdout report must not be deleted"
+d2 = json.loads(open(out_json_path).read())
+assert d2.get("workingTreeCleaned") == 1, d2
+assert "workingTreeChanged" not in d2, d2
+
+# 3. Config cleanCreated: true works, and modified existing files are NEVER deleted
+ws3 = make_ws("ws_v090_cfg_mod")
+with open(os.path.join(ws3, "targeted-mutation-fstar.json"), "w") as f:
+    json.dump({"cleanCreated": True}, f)
+res3 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar, "-j", "1",
+    "--test-cmd", "echo extra > extra.fail && echo modified-content > keep.txt && grep -q \">=\" \"$TMT_MUTANT_FILE\"",
+    "Demo.fst"
+], cwd=ws3, capture_output=True, text=True)
+assert res3.returncode == 0, res3.stderr
+assert not os.path.exists(os.path.join(ws3, "extra.fail"))
+assert os.path.exists(os.path.join(ws3, "keep.txt"))
+assert open(os.path.join(ws3, "keep.txt")).read().strip() == "modified-content"
+assert "warning: tests (or another process) modified 1 working-tree file(s) during campaign: keep.txt" in res3.stderr, res3.stderr
+d3 = json.loads(res3.stdout)
+assert d3.get("workingTreeCleaned") == 1, d3
+assert d3.get("workingTreeChanged") == 1, d3
+assert d3.get("workingTreeFiles") == ["keep.txt"], d3
+
+# 4. SIGTERM during trial with --clean-created cleans created files and emits partial JSON
+ws4 = make_ws("ws_v090_sig")
+sig_flag = os.path.join(scratch, "sig_flag_v090")
+if os.path.exists(sig_flag):
+    os.remove(sig_flag)
+sig_test = os.path.join(scratch, "sig_test_v090.sh")
+with open(sig_test, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "mkdir -p testdata/rapid\n"
+        "echo fail > testdata/rapid/interrupted.fail\n"
+        "if echo \"$1\" | grep -q baseline_unmutated; then exit 0; fi\n"
+        f"touch \"{sig_flag}\"\n"
+        "sleep 20\n"
+    )
+os.chmod(sig_test, 0o755)
+proc4 = subprocess.Popen([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar, "-j", "1",
+    "--clean-created", "--kill-grace", "1",
+    "--test-cmd", f"sh \"{sig_test}\" \"$TMT_MUTANT_FILE\"",
+    "Demo.fst"
+], cwd=ws4, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+for _ in range(100):
+    if os.path.exists(sig_flag):
+        break
+    time.sleep(0.05)
+assert os.path.exists(sig_flag), "trial did not start in time"
+proc4.send_signal(signal.SIGTERM)
+out4, err4 = proc4.communicate(timeout=10)
+assert proc4.returncode == 143, (proc4.returncode, err4)
+assert not os.path.exists(os.path.join(ws4, "testdata")), f"testdata should be cleaned on SIGTERM: {err4}"
+d4 = json.loads(out4)
+assert d4.get("evaluation") == "incomplete" and d4.get("workingTreeCleaned") == 1, d4
+
+# 5. Baseline --test-cmd failure also cleans newly created files under --clean-created
+ws5 = make_ws("ws_v090_basefail")
+res5 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar, "-j", "1",
+    "--clean-created",
+    "--test-cmd", "mkdir -p testdata/rapid && echo fail > testdata/rapid/base.fail && exit 1; : \"$TMT_MUTANT_FILE\"",
+    "Demo.fst"
+], cwd=ws5, capture_output=True, text=True)
+assert res5.returncode == 1, res5.stderr
+assert not os.path.exists(os.path.join(ws5, "testdata")), "testdata should be cleaned on baseline failure"
+d5 = json.loads(res5.stdout)
+assert d5.get("evaluation") == "baseline-failed" and d5.get("workingTreeCleaned") == 1, d5
+
+print("PASS: v0.9.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

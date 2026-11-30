@@ -136,7 +136,7 @@ static bool is_known_config_key(const char *key) {
     "cFile", "cTestCmd",
     "baseline", "include", "exclude", "checkpointInputs", "skipKilledFrom",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
-    "proofOnly", "auditIgnores", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
+    "proofOnly", "auditIgnores", "cleanCreated", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
     "minCompletionRate", "requireCandidates", "checkDependents",
     "retest", "replaceBaseline", "checkpointResetOnMismatch"
   };
@@ -217,6 +217,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_uint(json, "concurrency", &cfg->concurrency);
   find_json_bool(json, "proofOnly", &cfg->proof_only);
   find_json_bool(json, "auditIgnores", &cfg->audit_ignores);
+  find_json_bool(json, "cleanCreated", &cfg->clean_created);
   find_json_bool(json, "failOnGaps", &cfg->fail_on_gaps);
   find_json_bool(json, "failOnSpecGaps", &cfg->fail_on_spec_gaps);
   find_json_bool(json, "failOnTimeout", &cfg->fail_on_timeout);
@@ -329,6 +330,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->no_config = true;
     } else if (strcmp(a, "--audit-ignores") == 0) {
       cfg->audit_ignores = true;
+    } else if (strcmp(a, "--clean-created") == 0) {
+      cfg->clean_created = true;
     } else if (strcmp(a, "--fast-fn") == 0) {
       cfg->fast_fn = true;
     } else if (strcmp(a, "--no-fast-stage") == 0) {
@@ -603,6 +606,7 @@ void tmt_print_help(FILE *out) {
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
     "  --no-config             Ignore project targeted-mutation-fstar.json config file\n"
     "  --audit-ignores         Evaluate tmt:ignore candidates and warn if they hide killable mutations\n"
+    "  --clean-created         Remove newly created working-tree files left by tests/tools on exit\n"
     "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
     "  --check-dependents      Re-verify dependent local modules when a mutant survives its own module\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
