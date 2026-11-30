@@ -868,4 +868,287 @@ assert "baseline-dep-graph:timeout" in dep_hook_lines2, dep_hook_lines2
 print("PASS: v0.7.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 9: v0.8.0 dogfood fixes (--skip-killed-from, explicit Layer 2 timeout, Layer 2 & baseline SIGTERM + per-trial checkpoint) ==="
+python3 -c '
+import json, os, signal, subprocess, sys, time
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+fake_ok_fstar = os.path.join(scratch, "fake_ok_fstar_v080.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+
+# 1. --skip-killed-from two-stage workflow (unit -> e2e, -j 1 and -j 2)
+unit_json = os.path.join(scratch, "unit_v080.json")
+res_unit = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--test-cmd", "sed -n \"10p\" \"$TMT_MUTANT_FILE\" | grep -q \"18ul\"",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_unit.returncode == 0, res_unit.stderr
+with open(unit_json, "w") as f:
+    f.write(res_unit.stdout)
+d_unit = json.loads(res_unit.stdout)
+assert d_unit["summary"]["specGap"] == 2 and d_unit["summary"]["survived"] == 1, d_unit
+
+for jobs in ["1", "2"]:
+    e2e_log = os.path.join(scratch, f"e2e_v080_j{jobs}.log")
+    if os.path.exists(e2e_log):
+        os.remove(e2e_log)
+    res_e2e = subprocess.run([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+        "-j", jobs, "--lines", "fixtures/ThresholdDemo.fst:9-10",
+        "--skip-killed-from", unit_json,
+        "--test-cmd", f"echo run >> \"{e2e_log}\"; sed -n \"10p\" \"$TMT_MUTANT_FILE\" | grep -q \"U32.gte\"",
+        "fixtures/ThresholdDemo.fst"
+    ], capture_output=True, text=True)
+    assert res_e2e.returncode == 0, (jobs, res_e2e.stderr)
+    d_e2e = json.loads(res_e2e.stdout)
+    assert d_e2e["summary"].get("skippedFromPriorReport") == 2, (jobs, d_e2e)
+    assert d_e2e["summary"]["specGap"] == 3 and d_e2e["summary"]["survived"] == 0, (jobs, d_e2e)
+    prior_items = [r for r in d_e2e["results"] if r.get("evidence") == "prior-report"]
+    assert len(prior_items) == 2, (jobs, prior_items)
+    # 1 baseline run + 1 surviving mutant run = 2 invocations (the 2 killed in unit_json were skipped!)
+    log_lines = open(e2e_log).read().strip().splitlines()
+    assert len(log_lines) == 2, (jobs, log_lines)
+    if jobs == "1":
+        e2e_json = os.path.join(scratch, "e2e_v080.json")
+        with open(e2e_json, "w") as f:
+            f.write(res_e2e.stdout)
+
+# 1b. When all mutants are already killed in prior report, both F* and --test-cmd baselines are skipped!
+res_all_skip = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json",
+    "--fstar", "/nonexistent/fstar.exe", "--test-cmd", "exit 1",
+    "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--skip-killed-from", e2e_json,
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_all_skip.returncode == 0, res_all_skip.stderr
+d_all_skip = json.loads(res_all_skip.stdout)
+assert d_all_skip["summary"].get("skippedFromPriorReport") == 3, d_all_skip
+
+# 1c. Proof-only spec_gap (testRan: false) is NOT skipped when running Layer 2
+po_json = os.path.join(scratch, "po_v080.json")
+res_po = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--proof-only", "-j", "1", "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_po.returncode == 0, res_po.stderr
+with open(po_json, "w") as f:
+    f.write(res_po.stdout)
+res_po_next = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--skip-killed-from", po_json, "--test-cmd", "true",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_po_next.returncode == 0, res_po_next.stderr
+d_po_next = json.loads(res_po_next.stdout)
+assert d_po_next["summary"].get("skippedFromPriorReport") == 0, d_po_next
+assert d_po_next["summary"]["survived"] == 3, d_po_next
+
+# 1d. Missing or malformed --skip-killed-from file exits 1 WITHOUT resetting existing checkpoint
+keep_cp = os.path.join(scratch, "keep_cp_v080.jsonl")
+with open(keep_cp, "w") as f:
+    f.write("{\"ctx\":\"stale\",\"id\":\"tmt-old\",\"verdictCode\":1}\n")
+res_missing_pk = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--checkpoint", keep_cp, "--checkpoint-reset-on-mismatch",
+    "--skip-killed-from", os.path.join(scratch, "no_such_report.json"),
+    "--lines", "fixtures/ThresholdDemo.fst:9-10", "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_missing_pk.returncode == 1, res_missing_pk.stderr
+assert "cannot read --skip-killed-from" in res_missing_pk.stderr, res_missing_pk.stderr
+assert "tmt-old" in open(keep_cp).read(), "checkpoint must not be mutated when --skip-killed-from fails"
+
+# 1e. Current tmt:ignore takes precedence over prior report killed status (even with --fail-on-spec-gaps)
+ign_override_fst = os.path.join(scratch, "IgnOverride.fst")
+with open(ign_override_fst, "w") as f:
+    f.write("module IgnOverride\nlet f (x: int) : bool = x >= 18\n")
+res_pre_ign = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "grep -q \"x >= 18\" \"$TMT_MUTANT_FILE\"",
+    ign_override_fst
+], capture_output=True, text=True)
+assert res_pre_ign.returncode == 0, res_pre_ign.stderr
+pre_ign_json = os.path.join(scratch, "pre_ign_v080.json")
+with open(pre_ign_json, "w") as f:
+    f.write(res_pre_ign.stdout)
+with open(ign_override_fst, "w") as f:
+    f.write("module IgnOverride\nlet f (x: int) : bool = x >= 18 // tmt:ignore equivalent\n")
+for jobs in ["1", "2"]:
+    res_post_ign = subprocess.run([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+        "-j", jobs, "--only-rule", "infix-cmp-boundary/v1",
+        "--skip-killed-from", pre_ign_json, "--fail-on-spec-gaps",
+        ign_override_fst
+    ], capture_output=True, text=True)
+    assert res_post_ign.returncode == 0, (jobs, res_post_ign.returncode, res_post_ign.stderr)
+    d_post_ign = json.loads(res_post_ign.stdout)
+    assert d_post_ign["summary"]["ignored"] == 1 and d_post_ign["summary"]["specGap"] == 0, (jobs, d_post_ign)
+    assert d_post_ign["summary"].get("skippedFromPriorReport") == 0, (jobs, d_post_ign)
+
+# 1f. Modifying another line of the source file invalidates prior report reuse even when finding_id is unchanged
+stale_src_fst = os.path.join(scratch, "StaleSrc.fst")
+with open(stale_src_fst, "w") as f:
+    f.write("module StaleSrc\nlet f (x: int) : bool = x >= 18\nlet helper = 1\n")
+res_stale1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "grep -q \"x >= 18\" \"$TMT_MUTANT_FILE\"",
+    stale_src_fst
+], capture_output=True, text=True)
+assert res_stale1.returncode == 0, res_stale1.stderr
+stale1_json = os.path.join(scratch, "stale1_v080.json")
+with open(stale1_json, "w") as f:
+    f.write(res_stale1.stdout)
+# Change line 3 while keeping line 2 (and its finding_id) identical
+with open(stale_src_fst, "w") as f:
+    f.write("module StaleSrc\nlet f (x: int) : bool = x >= 18\nlet helper = 2\n")
+res_stale2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", stale1_json, "--test-cmd", "test -f \"$TMT_MUTANT_FILE\"",
+    stale_src_fst
+], capture_output=True, text=True)
+assert res_stale2.returncode == 0, res_stale2.stderr
+d_stale2 = json.loads(res_stale2.stdout)
+assert d_stale2["summary"].get("skippedFromPriorReport") == 0, d_stale2
+assert d_stale2["summary"]["survived"] == 1, d_stale2
+
+# 2. Explicit --timeout is honored directly by Layer 2 --test-cmd (not doubled to 2x)
+res_l2_to = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "mach-cmp-boundary/v1", "--fn", "is_adult_weak",
+    "--test-cmd", "if grep -q \"U32.gt \" \"$TMT_MUTANT_FILE\"; then sleep 5; fi; exit 0",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_l2_to.returncode == 0, res_l2_to.stderr
+d_l2_to = json.loads(res_l2_to.stdout)
+assert d_l2_to["summary"]["timeout"] == 1, d_l2_to
+assert "timed out after 1s" in d_l2_to["results"][0].get("detail", ""), d_l2_to["results"][0]
+
+# 3. Layer 2 SIGTERM after 1st trial completes: valid partial JSON + per-trial checkpoint + resume
+cp_l2_sig = os.path.join(scratch, "cp_l2_sig_v080.jsonl")
+l2_run_log = os.path.join(scratch, "l2_sig_runs_v080.log")
+l2_started_flag = os.path.join(scratch, "l2_trial2_started_v080.flag")
+l2_sig_script = os.path.join(scratch, "l2_sig_test_v080.sh")
+with open(l2_sig_script, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        f"echo trial >> \"{l2_run_log}\"\n"
+        # Mutants on line 10: 1st is gte->gt (fast), 2nd is 18ul->17ul (sleeps unless FAST_RESUME=1)
+        "if [ \"${FAST_RESUME:-0}\" != \"1\" ] && sed -n \"10p\" \"$1\" | grep -q \"17ul\"; then\n"
+        f"  touch \"{l2_started_flag}\"\n"
+        "  sleep 20\n"
+        "fi\n"
+        "exit 0\n"
+    )
+os.chmod(l2_sig_script, 0o755)
+
+proc_l2 = subprocess.Popen([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--timeout", "30", "--kill-grace", "1",
+    "--checkpoint", cp_l2_sig,
+    "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--test-cmd", f"sh \"{l2_sig_script}\" \"$TMT_MUTANT_FILE\"",
+    "fixtures/ThresholdDemo.fst"
+], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+for _ in range(100):
+    if os.path.exists(l2_started_flag) and os.path.exists(cp_l2_sig) and os.path.getsize(cp_l2_sig) > 0:
+        break
+    time.sleep(0.05)
+assert os.path.exists(l2_started_flag), "trial 2 did not start in time"
+# Verify per-trial checkpoint persistence BEFORE sending SIGTERM!
+cp_lines_mid = [l for l in open(cp_l2_sig).read().splitlines() if l.strip()]
+assert len(cp_lines_mid) == 1, f"expected 1 checkpoint entry mid-run, got {len(cp_lines_mid)}"
+
+proc_l2.send_signal(signal.SIGTERM)
+out_l2_sig, err_l2_sig = proc_l2.communicate(timeout=10)
+assert proc_l2.returncode == 143, (proc_l2.returncode, err_l2_sig)
+d_l2_sig = json.loads(out_l2_sig)
+assert d_l2_sig.get("evaluation") == "incomplete", d_l2_sig
+assert d_l2_sig.get("incomplete") is True, d_l2_sig
+assert d_l2_sig.get("unevaluated") == 2, d_l2_sig
+assert len(d_l2_sig.get("results", [])) == 1, d_l2_sig
+
+# Resume from checkpoint: skips the 1 completed trial and evaluates only the remaining 2 (plus 1 baseline)
+if os.path.exists(l2_run_log):
+    os.remove(l2_run_log)
+env_resume = dict(os.environ, FAST_RESUME="1")
+res_resume = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--timeout", "30",
+    "--checkpoint", cp_l2_sig,
+    "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--test-cmd", f"sh \"{l2_sig_script}\" \"$TMT_MUTANT_FILE\"",
+    "fixtures/ThresholdDemo.fst"
+], env=env_resume, capture_output=True, text=True, timeout=15)
+assert res_resume.returncode == 0, res_resume.stderr
+d_resume = json.loads(res_resume.stdout)
+assert d_resume.get("evaluation") == "complete" and d_resume["summary"]["total"] == 3, d_resume
+resume_runs = open(l2_run_log).read().strip().splitlines()
+assert len(resume_runs) == 3, f"expected 1 baseline + 2 remaining trials, got {len(resume_runs)}"
+
+# 4. SIGTERM during F* baseline with --check-dependents emits valid partial JSON without running dep-graph
+base_started = os.path.join(scratch, "base_started_v080.flag")
+fake_slow_base = os.path.join(scratch, "fake_slow_base_v080.sh")
+with open(fake_slow_base, "w") as f:
+    f.write(
+        "#!/bin/sh\n"
+        "for a in \"$@\"; do\n"
+        "  if [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
+        "done\n"
+        f"touch \"{base_started}\"\n"
+        "sleep 20\n"
+    )
+os.chmod(fake_slow_base, 0o755)
+proc_base = subprocess.Popen([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_slow_base,
+    "--check-dependents", "--kill-grace", "1",
+    "--lines", "fixtures/ThresholdDemo.fst:9-10", "fixtures/ThresholdDemo.fst"
+], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+for _ in range(100):
+    if os.path.exists(base_started):
+        break
+    time.sleep(0.05)
+proc_base.send_signal(signal.SIGTERM)
+out_bs, err_bs = proc_base.communicate(timeout=10)
+assert proc_base.returncode == 143, (proc_base.returncode, err_bs)
+assert "Dependents scope" not in err_bs, err_bs
+d_bs = json.loads(out_bs)
+assert d_bs.get("evaluation") == "incomplete" and d_bs.get("incomplete") is True, d_bs
+assert d_bs.get("unevaluated") == 3, d_bs
+
+# 5. SIGTERM during baseline preserves already-resolved prior-report results in partial JSON
+if os.path.exists(base_started):
+    os.remove(base_started)
+proc_base_pk = subprocess.Popen([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_slow_base,
+    "--kill-grace", "1", "--skip-killed-from", unit_json,
+    "--lines", "fixtures/ThresholdDemo.fst:9-10", "fixtures/ThresholdDemo.fst"
+], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+for _ in range(100):
+    if os.path.exists(base_started):
+        break
+    time.sleep(0.05)
+proc_base_pk.send_signal(signal.SIGTERM)
+out_bs_pk, err_bs_pk = proc_base_pk.communicate(timeout=10)
+assert proc_base_pk.returncode == 143, (proc_base_pk.returncode, err_bs_pk)
+d_bs_pk = json.loads(out_bs_pk)
+assert d_bs_pk.get("evaluation") == "incomplete" and d_bs_pk.get("incomplete") is True, d_bs_pk
+assert d_bs_pk.get("unevaluated") == 1, d_bs_pk
+assert d_bs_pk["summary"].get("skippedFromPriorReport") == 2, d_bs_pk
+assert len(d_bs_pk.get("results", [])) == 2, d_bs_pk
+
+print("PASS: v0.8.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

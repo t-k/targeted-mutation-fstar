@@ -287,7 +287,7 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   memcpy(mutated + first + rlen, src_bytes + last, src_len - last);
   mutated[new_len] = '\0';
 
-  uint32_t l2_to = cfg->timeout_sec * 2;
+  uint32_t l2_to = cfg->timeout_explicit ? cfg->timeout_sec : (cfg->timeout_sec * 2);
   if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
     char mut_path[TMT_MAX_PATH];
     snprintf(mut_path, sizeof(mut_path), "%s/mutant.fst", worker_dir);

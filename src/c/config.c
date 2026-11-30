@@ -134,7 +134,7 @@ static bool is_known_config_key(const char *key) {
   static const char *const known[] = {
     "$schema", "fstar", "krml", "fstarArgs", "testCmd", "afterAbnormalExit", "afterFailedTrial",
     "cFile", "cTestCmd",
-    "baseline", "include", "exclude", "checkpointInputs",
+    "baseline", "include", "exclude", "checkpointInputs", "skipKilledFrom",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
     "proofOnly", "auditIgnores", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
     "minCompletionRate", "requireCandidates", "checkDependents",
@@ -201,8 +201,11 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_string_list(json, "include", cfg->includes, &cfg->include_count, TMT_MAX_INCLUDES);
   find_json_string_list(json, "exclude", cfg->exclude_patterns, &cfg->exclude_pattern_count, TMT_MAX_EXCLUDES);
   find_json_string_list(json, "checkpointInputs", cfg->checkpoint_inputs, &cfg->checkpoint_input_count, TMT_MAX_CHECKPOINT_INPUTS);
+  find_json_string_list(json, "skipKilledFrom", cfg->skip_killed_from, &cfg->skip_killed_from_count, TMT_MAX_PRIOR_REPORTS);
   find_json_uint(json, "z3rlimit", &cfg->z3rlimit);
-  find_json_uint(json, "timeout", &cfg->timeout_sec);
+  if (find_json_uint(json, "timeout", &cfg->timeout_sec)) {
+    cfg->timeout_explicit = true;
+  }
   if (find_json_uint(json, "baselineTimeout", &cfg->baseline_timeout_sec)) {
     if (cfg->baseline_timeout_sec == 0 || cfg->baseline_timeout_sec > 86400U) {
       fprintf(stderr, "warning: invalid baselineTimeout %u in '%s' (expected 1..86400) — using default\n",
@@ -263,7 +266,7 @@ static bool option_takes_value(const char *a) {
     "--after-abnormal-exit", "--after-failed-trial", "--c-file", "--c-test-cmd",
     "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
     "--exclude", "--mutators", "--profile", "--fn", "-j", "--concurrency",
-    "--since", "--baseline", "--write-baseline", "--checkpoint",
+    "--since", "--baseline", "--write-baseline", "--checkpoint", "--skip-killed-from",
     "--exclude-rule", "--only-rule", "--lines", "--shard", "--format"
   };
   size_t n = sizeof(opts) / sizeof(opts[0]);
@@ -472,6 +475,13 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       snprintf(cfg->baseline_out, sizeof(cfg->baseline_out), "%s", argv[++i]);
     } else if (strcmp(a, "--checkpoint") == 0 && i + 1 < argc) {
       snprintf(cfg->checkpoint_path, sizeof(cfg->checkpoint_path), "%s", argv[++i]);
+    } else if (strcmp(a, "--skip-killed-from") == 0 && i + 1 < argc) {
+      if (cfg->skip_killed_from_count < TMT_MAX_PRIOR_REPORTS) {
+        snprintf(cfg->skip_killed_from[cfg->skip_killed_from_count++], TMT_MAX_PATH, "%s", argv[++i]);
+      } else {
+        snprintf(err, err_cap, "too many --skip-killed-from paths (max %d)", TMT_MAX_PRIOR_REPORTS);
+        return false;
+      }
     } else if (strcmp(a, "--exclude-rule") == 0 && i + 1 < argc) {
       const char *rname = argv[++i];
       if (!tmt_is_valid_rule_name(rname)) {
@@ -619,6 +629,7 @@ void tmt_print_help(FILE *out) {
     "  --checkpoint FILE       JSONL checkpoint for crash-safe resume\n"
     "  --checkpoint-input PATH Extra file to include in checkpoint fingerprint (repeatable)\n"
     "  --checkpoint-reset-on-mismatch  Reset stale checkpoint file when context fingerprint changes\n"
+    "  --skip-killed-from FILE Skip mutants already killed in a prior JSON report (repeatable)\n"
     "  --retest                Reuse Layer 1 proof verdicts from checkpoint and re-run Layer 2 tests\n"
     "  --report-only           Emit report directly from --checkpoint without running F* or Layer 2\n"
     "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains\n"

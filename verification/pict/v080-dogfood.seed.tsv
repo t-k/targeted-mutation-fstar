@@ -1,0 +1,9 @@
+PriorReport	TimeoutSource	InterruptPoint	CheckpointMode	OutputFormat
+None	Auto	None	Off	Json
+ProofKilled	CliExplicit	None	Off	Json
+TestKilledSpecGap	ConfigExplicit	None	PerTrialResume	Json
+ProofOnlySpecGap	CliExplicit	None	Off	Text
+Survived	Auto	DuringLayer2Trial	PerTrialResume	Json
+None	CliExplicit	DuringBaseline	Off	Json
+None	Auto	AfterFirstCompleted	PerTrialResume	Json
+InvalidFile	Auto	None	Off	Json

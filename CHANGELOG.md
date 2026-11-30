@@ -2,6 +2,17 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- **Prior-report kill reuse (`--skip-killed-from FILE`, repeatable, config `skipKilledFrom`)**: Loads previously killed mutants (`proof_killed`, or Layer 2 test-killed `spec_gap` with `testRan: true` and `testFailed: true`) from prior JSON reports and skips re-evaluating them in slower follow-up suites, annotating carried-forward items with `"evidence": "prior-report"` and reporting `"skippedFromPriorReport"` in JSON `summary` (and `prior_report` in text summaries). Skips F\* and Layer 2 baselines automatically when all selected mutants are already killed, validates prior reports strictly before mutating checkpoints, and always gives current `tmt:ignore` directives precedence.
+
+### Fixed
+
+- **Explicit `--timeout` / config `timeout` honored directly in Layer 2 `--test-cmd`**: Explicitly configured `--timeout SEC` (or project config `timeout`) is now applied directly to Layer 2 `--test-cmd` trials instead of silently doubling to `2x`, while auto-scaled timeouts retain their `2x` Layer 2 allowance. Bumped the full checkpoint fingerprint to `v5` so cached trials under the previous timeout rule are cleanly invalidated without breaking `--retest` Layer 1 proof reuse.
+- **Graceful `SIGINT`/`SIGTERM` partial reporting across all baseline & Layer 2 phases**: Interrupting during F\* baseline cache construction, `--check-dependents` dependency graph discovery, `--test-cmd` baseline, or `--c-test-cmd` operand-trace baseline now stops immediately without running subsequent baseline phases or emitting spurious warnings, and preserves already-resolved (`tmt:ignore`, prior-report, or checkpointed) verdicts in the emitted `"evaluation": "incomplete"` JSON report. Verified per-trial checkpoint persistence and resume on mid-run Layer 2 `SIGTERM`.
+
 ## [0.7.0] - 2026-11-30
 
 ### Added

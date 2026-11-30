@@ -607,10 +607,414 @@ bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_re
   return tmt_checkpoint_append_ex(path, ctx, NULL, res);
 }
 
+static uint8_t parse_verdict_name(const char *name) {
+  if (!name) return 0;
+  if (strcmp(name, "proof_killed") == 0) return 1;
+  if (strcmp(name, "spec_gap") == 0) return 2;
+  if (strcmp(name, "input_gap") == 0) return 3;
+  if (strcmp(name, "assertion_gap") == 0) return 4;
+  if (strcmp(name, "survived") == 0) return 5;
+  if (strcmp(name, "unreached") == 0) return 6;
+  if (strcmp(name, "timeout") == 0) return 7;
+  if (strcmp(name, "ignored") == 0) return 8;
+  return 0;
+}
+
+static void skip_json_ws(const char **pp) {
+  const char *p = *pp;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  *pp = p;
+}
+
+static bool append_utf8_buf(char *out, size_t cap, size_t *len, uint32_t cp, bool reject_truncation) {
+  char tmp[4];
+  size_t n = 0;
+  if (cp == 0) return false; /* Reject embedded NUL in JSON strings */
+  if (cp <= 0x7F) {
+    tmp[n++] = (char)cp;
+  } else if (cp <= 0x7FF) {
+    tmp[n++] = (char)(0xC0 | (cp >> 6));
+    tmp[n++] = (char)(0x80 | (cp & 0x3F));
+  } else if (cp <= 0xFFFF) {
+    if (cp >= 0xD800 && cp <= 0xDFFF) return false; /* Lone surrogate */
+    tmp[n++] = (char)(0xE0 | (cp >> 12));
+    tmp[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    tmp[n++] = (char)(0x80 | (cp & 0x3F));
+  } else if (cp <= 0x10FFFF) {
+    tmp[n++] = (char)(0xF0 | (cp >> 18));
+    tmp[n++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+    tmp[n++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+    tmp[n++] = (char)(0x80 | (cp & 0x3F));
+  } else {
+    return false;
+  }
+  if (!out || cap == 0) return true;
+  if (*len + n >= cap) {
+    return !reject_truncation;
+  }
+  memcpy(out + *len, tmp, n);
+  *len += n;
+  return true;
+}
+
+static bool read_json_quoted_strict(const char **pp, char *out, size_t cap, bool reject_truncation) {
+  const char *p = *pp;
+  if (*p != '"') return false;
+  p++;
+  size_t len = 0;
+  while (*p && *p != '"') {
+    unsigned char uc = (unsigned char)*p++;
+    if (uc < 0x20) return false; /* unescaped control char */
+    if (uc == '\\') {
+      if (!*p) return false;
+      char esc = *p++;
+      if (esc == 'u') {
+        uint32_t u1 = 0;
+        if (!p[0] || !p[1] || !p[2] || !p[3] || !parse_hex4(p, &u1)) return false;
+        p += 4;
+        if (u1 >= 0xD800 && u1 <= 0xDBFF) {
+          if (p[0] != '\\' || p[1] != 'u') return false;
+          uint32_t u2 = 0;
+          if (!p[2] || !p[3] || !p[4] || !p[5] || !parse_hex4(p + 2, &u2)) return false;
+          if (u2 < 0xDC00 || u2 > 0xDFFF) return false;
+          p += 6;
+          u1 = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00));
+        } else if (u1 >= 0xDC00 && u1 <= 0xDFFF) {
+          return false;
+        }
+        if (!append_utf8_buf(out, cap, &len, u1, reject_truncation)) return false;
+        continue;
+      }
+      char ch = 0;
+      switch (esc) {
+        case '"':  ch = '"'; break;
+        case '\\': ch = '\\'; break;
+        case '/':  ch = '/'; break;
+        case 'b':  ch = '\b'; break;
+        case 'f':  ch = '\f'; break;
+        case 'n':  ch = '\n'; break;
+        case 'r':  ch = '\r'; break;
+        case 't':  ch = '\t'; break;
+        default:   return false;
+      }
+      if (out && cap > 0) {
+        if (len + 1 >= cap) {
+          if (reject_truncation) return false;
+        } else {
+          out[len++] = ch;
+        }
+      }
+      continue;
+    }
+    if (out && cap > 0) {
+      if (len + 1 >= cap) {
+        if (reject_truncation) return false;
+      } else {
+        out[len++] = (char)uc;
+      }
+    }
+  }
+  if (*p != '"') return false;
+  p++;
+  if (out && cap > 0) out[len] = '\0';
+  *pp = p;
+  return true;
+}
+
+static bool skip_json_value_depth(const char **pp, int depth) {
+  if (depth > 64) return false;
+  skip_json_ws(pp);
+  const char *p = *pp;
+  if (!*p) return false;
+  if (*p == '"') {
+    return read_json_quoted_strict(pp, NULL, 0, false);
+  }
+  if (*p == '{') {
+    p++;
+    skip_json_ws(&p);
+    if (*p == '}') { *pp = p + 1; return true; }
+    for (;;) {
+      skip_json_ws(&p);
+      if (*p != '"') return false;
+      if (!read_json_quoted_strict(&p, NULL, 0, false)) return false;
+      skip_json_ws(&p);
+      if (*p != ':') return false;
+      p++;
+      if (!skip_json_value_depth(&p, depth + 1)) return false;
+      skip_json_ws(&p);
+      if (*p == '}') { *pp = p + 1; return true; }
+      if (*p != ',') return false;
+      p++;
+    }
+  }
+  if (*p == '[') {
+    p++;
+    skip_json_ws(&p);
+    if (*p == ']') { *pp = p + 1; return true; }
+    for (;;) {
+      if (!skip_json_value_depth(&p, depth + 1)) return false;
+      skip_json_ws(&p);
+      if (*p == ']') { *pp = p + 1; return true; }
+      if (*p != ',') return false;
+      p++;
+    }
+  }
+  if (strncmp(p, "true", 4) == 0) { *pp = p + 4; return true; }
+  if (strncmp(p, "false", 5) == 0) { *pp = p + 5; return true; }
+  if (strncmp(p, "null", 4) == 0) { *pp = p + 4; return true; }
+  /* JSON number */
+  if (*p == '-' || (*p >= '0' && *p <= '9')) {
+    if (*p == '-') p++;
+    if (*p == '0') {
+      p++;
+    } else if (*p >= '1' && *p <= '9') {
+      while (*p >= '0' && *p <= '9') p++;
+    } else {
+      return false;
+    }
+    if (*p == '.') {
+      p++;
+      if (*p < '0' || *p > '9') return false;
+      while (*p >= '0' && *p <= '9') p++;
+    }
+    if (*p == 'e' || *p == 'E') {
+      p++;
+      if (*p == '+' || *p == '-') p++;
+      if (*p < '0' || *p > '9') return false;
+      while (*p >= '0' && *p <= '9') p++;
+    }
+    *pp = p;
+    return true;
+  }
+  return false;
+}
+
+static bool skip_json_value(const char **pp) {
+  return skip_json_value_depth(pp, 0);
+}
+
+static bool add_prior_killed_entry(tmt_result_list *out_killed, const tmt_trial_result *entry) {
+  for (size_t i = 0; i < out_killed->count; i++) {
+    if (strcmp(out_killed->items[i].mutant.finding_id, entry->mutant.finding_id) == 0) {
+      /* Prefer proof_killed over Layer 2 test-killed spec_gap when merging multiple reports */
+      if (out_killed->items[i].verdict != 1 && entry->verdict == 1) {
+        out_killed->items[i] = *entry;
+      }
+      return true;
+    }
+  }
+  if (out_killed->count >= 65536) return false;
+  if (out_killed->count >= out_killed->capacity) {
+    size_t ncap = out_killed->capacity ? out_killed->capacity * 2 : 64;
+    if (ncap < out_killed->capacity || ncap > SIZE_MAX / sizeof(tmt_trial_result)) return false;
+    tmt_trial_result *ni = (tmt_trial_result *)realloc(out_killed->items, ncap * sizeof(*ni));
+    if (!ni) return false;
+    out_killed->items = ni;
+    out_killed->capacity = ncap;
+  }
+  out_killed->items[out_killed->count++] = *entry;
+  return true;
+}
+
+bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
+                                  char *err, size_t err_cap) {
+  if (!path || !path[0] || !out_killed) {
+    if (err && err_cap > 0) snprintf(err, err_cap, "invalid --skip-killed-from path");
+    return false;
+  }
+  size_t len = 0;
+  char *data = tmt_read_file(path, &len);
+  if (!data) {
+    if (err && err_cap > 0) snprintf(err, err_cap, "cannot read --skip-killed-from report '%s'", path);
+    return false;
+  }
+  if (memchr(data, '\0', len) != NULL) {
+    free(data);
+    if (err && err_cap > 0) {
+      snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (contains NUL byte)", path);
+    }
+    return false;
+  }
+
+  const char *p = data;
+  skip_json_ws(&p);
+  if (*p != '{') {
+    free(data);
+    if (err && err_cap > 0) {
+      snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (expected JSON object)", path);
+    }
+    return false;
+  }
+  p++;
+
+  tmt_result_list staged = {0};
+  bool found_results = false;
+  bool syntax_ok = false;
+
+  skip_json_ws(&p);
+  if (*p == '}') {
+    p++;
+    syntax_ok = true;
+  } else {
+    for (;;) {
+      skip_json_ws(&p);
+      if (*p != '"') break;
+      char key[64] = "";
+      if (!read_json_quoted_strict(&p, key, sizeof(key), false)) break;
+      skip_json_ws(&p);
+      if (*p != ':') break;
+      p++;
+      skip_json_ws(&p);
+
+      if (strcmp(key, "results") == 0) {
+        if (*p != '[') {
+          if (err && err_cap > 0) {
+            snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (\"results\" is not an array)", path);
+          }
+          free(staged.items);
+          free(data);
+          return false;
+        }
+        found_results = true;
+        p++;
+        skip_json_ws(&p);
+        bool arr_ok = false;
+        if (*p == ']') {
+          p++;
+          arr_ok = true;
+        } else {
+          for (;;) {
+            skip_json_ws(&p);
+            if (*p != '{') break;
+            p++;
+            tmt_trial_result r;
+            memset(&r, 0, sizeof(r));
+            char verdict_str[32] = "";
+            bool obj_ok = false;
+            skip_json_ws(&p);
+            if (*p == '}') {
+              p++;
+              obj_ok = true;
+            } else {
+              for (;;) {
+                skip_json_ws(&p);
+                if (*p != '"') break;
+                char ikey[64] = "";
+                if (!read_json_quoted_strict(&p, ikey, sizeof(ikey), false)) break;
+                skip_json_ws(&p);
+                if (*p != ':') break;
+                p++;
+                skip_json_ws(&p);
+                if (strcmp(ikey, "id") == 0) {
+                  if (!read_json_quoted_strict(&p, r.mutant.finding_id, sizeof(r.mutant.finding_id), true)) break;
+                } else if (strcmp(ikey, "verdict") == 0) {
+                  if (!read_json_quoted_strict(&p, verdict_str, sizeof(verdict_str), true)) break;
+                } else if (strcmp(ikey, "fileHash") == 0) {
+                  if (!read_json_quoted_strict(&p, r.mutant.file_hash, sizeof(r.mutant.file_hash), true)) break;
+                } else if (strcmp(ikey, "detail") == 0) {
+                  if (!read_json_quoted_strict(&p, r.detail, sizeof(r.detail), false)) break;
+                } else if (strcmp(ikey, "proofPassed") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { r.proof_passed = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { r.proof_passed = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "testRan") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { r.test_ran = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { r.test_ran = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "testFailed") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { r.test_failed = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { r.test_failed = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "infraError") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { r.infra_error = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { r.infra_error = false; p += 5; }
+                  else break;
+                } else {
+                  if (!skip_json_value(&p)) break;
+                }
+                skip_json_ws(&p);
+                if (*p == '}') { p++; obj_ok = true; break; }
+                if (*p != ',') break;
+                p++;
+              }
+            }
+            if (!obj_ok) break;
+
+            r.verdict = parse_verdict_name(verdict_str);
+            bool is_killed = !r.infra_error && r.mutant.finding_id[0] != '\0' &&
+                             (r.verdict == 1 || (r.verdict == 2 && r.test_ran && r.test_failed));
+            if (is_killed) {
+              r.skipped_from_prior = true;
+              r.duration_ms = 0.0;
+              if (!r.detail[0]) {
+                snprintf(r.detail, sizeof(r.detail), "killed in prior report");
+              }
+              if (!add_prior_killed_entry(&staged, &r)) {
+                free(staged.items);
+                free(data);
+                if (err && err_cap > 0) snprintf(err, err_cap, "out of memory loading --skip-killed-from report '%s'", path);
+                return false;
+              }
+            }
+
+            skip_json_ws(&p);
+            if (*p == ']') { p++; arr_ok = true; break; }
+            if (*p != ',') break;
+            p++;
+          }
+        }
+        if (!arr_ok) break;
+      } else {
+        if (!skip_json_value(&p)) break;
+      }
+
+      skip_json_ws(&p);
+      if (*p == '}') { p++; syntax_ok = true; break; }
+      if (*p != ',') break;
+      p++;
+    }
+  }
+
+  if (syntax_ok) {
+    skip_json_ws(&p);
+    if (*p != '\0') syntax_ok = false;
+  }
+
+  if (!syntax_ok) {
+    free(staged.items);
+    free(data);
+    if (err && err_cap > 0) {
+      snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (malformed JSON)", path);
+    }
+    return false;
+  }
+
+  if (!found_results) {
+    free(staged.items);
+    free(data);
+    if (err && err_cap > 0) {
+      snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (missing \"results\" array)", path);
+    }
+    return false;
+  }
+
+  for (size_t i = 0; i < staged.count; i++) {
+    if (!add_prior_killed_entry(out_killed, &staged.items[i])) {
+      free(staged.items);
+      free(data);
+      if (err && err_cap > 0) snprintf(err, err_cap, "out of memory merging --skip-killed-from report '%s'", path);
+      return false;
+    }
+  }
+  free(staged.items);
+  free(data);
+  return true;
+}
+
 static void emit_text(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
-  size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, unevaluated = 0;
+  size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
 
   if (meta && meta->baseline_failed) {
     fprintf(out, "BASELINE FAILED (%s): %s\n",
@@ -637,6 +1041,7 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
     if (r->grace_exited) grace_exited++;
     if (r->grace_escalated) grace_escalated++;
     if (r->ignored_killable) ignored_killable++;
+    if (r->skipped_from_prior) skipped_prior++;
     if (r->suppressed_by_baseline) { suppressed++; continue; }
     switch (r->verdict) {
       case 1: proof_killed++; break;
@@ -691,6 +1096,7 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
           evaluated, proof_killed, spec_gaps, input_gaps,
           assertion_gaps, survived, unreached, timeouts, ignored);
   if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
+  if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
   if (grace_exited > 0) fprintf(out, " | %zu grace_exited", grace_exited);
   if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
@@ -715,6 +1121,10 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
   json_escape(out, r->mutant.original_text);
   fprintf(out, ",\"replacement\":");
   json_escape(out, r->mutant.replacement_text);
+  if (r->mutant.file_hash[0]) {
+    fprintf(out, ",\"fileHash\":");
+    json_escape(out, r->mutant.file_hash);
+  }
   if (r->mutant.enclosing_fn[0]) {
     fprintf(out, ",\"enclosingFn\":");
     json_escape(out, r->mutant.enclosing_fn);
@@ -736,6 +1146,9 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
   if (r->ignored_killable) {
     fprintf(out, ",\"ignoredKillable\":true");
   }
+  if (r->skipped_from_prior) {
+    fprintf(out, ",\"evidence\":\"prior-report\"");
+  }
   if (r->infra_error) {
     fprintf(out, ",\"infraError\":true");
   }
@@ -753,13 +1166,14 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
 static void emit_json(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0;
-  size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, unevaluated = 0;
+  size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
   for (size_t i = 0; i < results->count; i++) {
     if (results->items[i].unevaluated) { unevaluated++; continue; }
     evaluated++;
     if (results->items[i].grace_exited) grace_exited++;
     if (results->items[i].grace_escalated) grace_escalated++;
     if (results->items[i].ignored_killable) ignored_killable++;
+    if (results->items[i].skipped_from_prior) skipped_prior++;
     switch (results->items[i].verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
@@ -818,6 +1232,9 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
     grace_exited, grace_escalated);
   if ((meta && meta->audit_ignores) || ignored_killable > 0) {
     fprintf(out, ", \"ignoredKillable\": %zu", ignored_killable);
+  }
+  if ((meta && meta->has_prior_reports) || skipped_prior > 0) {
+    fprintf(out, ", \"skippedFromPriorReport\": %zu", skipped_prior);
   }
   if (is_incomplete) {
     fprintf(out, ", \"unevaluated\": %zu", total_uneval);

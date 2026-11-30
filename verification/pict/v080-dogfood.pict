@@ -1,0 +1,8 @@
+# PICT model for v0.8.0 dogfooding fixes (Go v0.8.1 / npm 0.10.5 cross-language parity)
+PriorReport: None, ProofKilled, TestKilledSpecGap, ProofOnlySpecGap, Survived, InvalidFile
+TimeoutSource: Auto, CliExplicit, ConfigExplicit
+InterruptPoint: None, DuringBaseline, DuringLayer2Trial, AfterFirstCompleted
+CheckpointMode: Off, PerTrialResume
+OutputFormat: Text, Json, Jsonl, Sarif
+
+IF [PriorReport] = "InvalidFile" THEN [InterruptPoint] = "None" AND [CheckpointMode] = "Off";

@@ -1270,6 +1270,257 @@ static void test_v070_dogfood_fixes(const char *pict_path) {
   free(cfg);
 }
 
+static void test_v080_dogfood_fixes(const char *pict_path) {
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  char err[256] = "";
+
+  /* 1. CLI parsing for --skip-killed-from (repeatable) and --no-config value disambiguation */
+  tmt_config_init(cfg);
+  char *argv_sk[] = {
+    "targeted-mutation-fstar", "analyze",
+    "--skip-killed-from", "unit.json",
+    "--skip-killed-from", "int.json",
+    "fixtures/ThresholdDemo.fst"
+  };
+  assert(tmt_config_parse_args(cfg, 7, argv_sk, err, sizeof(err)));
+  assert(cfg->skip_killed_from_count == 2);
+  assert(strcmp(cfg->skip_killed_from[0], "unit.json") == 0);
+  assert(strcmp(cfg->skip_killed_from[1], "int.json") == 0);
+
+  char *argv_nc_val[] = {
+    "targeted-mutation-fstar", "analyze", "--skip-killed-from", "--no-config", "a.fst"
+  };
+  assert(!tmt_argv_has_no_config(5, argv_nc_val));
+
+  /* 2. Project config loading for skipKilledFrom and explicit timeout */
+  const char *tmp_cfg = "build/test_v080_cfg.json";
+  const char *cfg_json = "{\"skipKilledFrom\": [\"a.json\", \"b.json\"], \"timeout\": 12}\n";
+  assert(tmt_write_file(tmp_cfg, cfg_json, strlen(cfg_json)));
+  tmt_config_init(cfg);
+  assert(!cfg->timeout_explicit);
+  tmt_config_load_project_file(cfg, tmp_cfg);
+  assert(cfg->skip_killed_from_count == 2);
+  assert(strcmp(cfg->skip_killed_from[0], "a.json") == 0);
+  assert(strcmp(cfg->skip_killed_from[1], "b.json") == 0);
+  assert(cfg->timeout_sec == 12 && cfg->timeout_explicit);
+  remove(tmp_cfg);
+
+  /* 3. tmt_prior_report_load_killed filtering and error handling */
+  const char *tmp_rep1 = "build/test_v080_rep1.json";
+  const char *rep1_json =
+    "{\n"
+    "  \"schemaVersion\": 1,\n"
+    "  \"evaluation\": \"complete\",\n"
+    "  \"results\": [\n"
+    "    {\"id\":\"tmt-pk1\",\"verdict\":\"proof_killed\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false,\"detail\":\"rejected by Z3\"},\n"
+    "    {\"id\":\"tmt-tk1\",\"verdict\":\"spec_gap\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":true,\"detail\":\"caught by unit\"},\n"
+    "    {\"id\":\"tmt-sg-notest\",\"verdict\":\"spec_gap\",\"proofPassed\":true,\"testRan\":false,\"testFailed\":false},\n"
+    "    {\"id\":\"tmt-surv\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false},\n"
+    "    {\"id\":\"tmt-igap\",\"verdict\":\"input_gap\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false},\n"
+    "    {\"id\":\"tmt-to\",\"verdict\":\"timeout\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false},\n"
+    "    {\"id\":\"tmt-ign\",\"verdict\":\"ignored\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false},\n"
+    "    {\"id\":\"tmt-infra\",\"verdict\":\"proof_killed\",\"infraError\":true}\n"
+    "  ]\n"
+    "}\n";
+  assert(tmt_write_file(tmp_rep1, rep1_json, strlen(rep1_json)));
+
+  tmt_result_list pk_list = {0};
+  assert(tmt_prior_report_load_killed(tmp_rep1, &pk_list, err, sizeof(err)));
+  assert(pk_list.count == 2);
+  assert(strcmp(pk_list.items[0].mutant.finding_id, "tmt-pk1") == 0);
+  assert(pk_list.items[0].verdict == 1 && pk_list.items[0].skipped_from_prior);
+  assert(strcmp(pk_list.items[1].mutant.finding_id, "tmt-tk1") == 0);
+  assert(pk_list.items[1].verdict == 2 && pk_list.items[1].test_ran && pk_list.items[1].test_failed && pk_list.items[1].skipped_from_prior);
+
+  /* Loading a second report upgrading tmt-tk1 to proof_killed prefers proof_killed */
+  const char *tmp_rep2 = "build/test_v080_rep2.json";
+  const char *rep2_json = "{\"results\":[{\"id\":\"tmt-tk1\",\"verdict\":\"proof_killed\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false}]}\n";
+  assert(tmt_write_file(tmp_rep2, rep2_json, strlen(rep2_json)));
+  assert(tmt_prior_report_load_killed(tmp_rep2, &pk_list, err, sizeof(err)));
+  assert(pk_list.count == 2);
+  assert(pk_list.items[1].verdict == 1);
+  free(pk_list.items);
+  remove(tmp_rep1);
+  remove(tmp_rep2);
+
+  /* Missing or invalid prior report fails explicitly without mutating out_killed */
+  tmt_result_list bad_list = {0};
+  assert(!tmt_prior_report_load_killed("build/does_not_exist_v080.json", &bad_list, err, sizeof(err)));
+  assert(strstr(err, "cannot read") != NULL);
+  const char *tmp_bad = "build/test_v080_bad.json";
+  const char *bad_payloads[] = {
+    "{\"schemaVersion\":1}\n",
+    "{\"results\":[}",
+    "{\"results\":[{\"id\":\"tmt-x\",\"verdict\":\"proof_killed\"",
+    "{\"results\":[]} trailing",
+    "{\"results\":[{\"id\":123,\"verdict\":\"proof_killed\"}]}",
+    "{\"results\":[{\"id\":\"tmt-\\u0000x\",\"verdict\":\"proof_killed\"}]}",
+    "{\"results\":[{\"id\":\"tmt-\\ud800x\",\"verdict\":\"proof_killed\"}]}"
+  };
+  for (size_t bi = 0; bi < sizeof(bad_payloads) / sizeof(bad_payloads[0]); bi++) {
+    assert(tmt_write_file(tmp_bad, bad_payloads[bi], strlen(bad_payloads[bi])));
+    assert(!tmt_prior_report_load_killed(tmp_bad, &bad_list, err, sizeof(err)));
+    assert(bad_list.count == 0);
+  }
+  /* Non-ASCII \u00e9 in verdict must decode to UTF-8 and NOT match "proof_killed" */
+  const char *uni_payload = "{\"results\":[{\"id\":\"tmt-uni\",\"verdict\":\"proof_\\u00e9killed\",\"fileHash\":\"0123456789abcdef\"}]}\n";
+  assert(tmt_write_file(tmp_bad, uni_payload, strlen(uni_payload)));
+  assert(tmt_prior_report_load_killed(tmp_bad, &bad_list, err, sizeof(err)));
+  assert(bad_list.count == 0);
+  const char nul_payload[] = "{\"results\":[]}\0extra";
+  assert(tmt_write_file(tmp_bad, nul_payload, sizeof(nul_payload) - 1));
+  assert(!tmt_prior_report_load_killed(tmp_bad, &bad_list, err, sizeof(err)));
+  assert(bad_list.count == 0);
+  remove(tmp_bad);
+  free(bad_list.items);
+
+  /* 4. PICT v080-dogfood matrix */
+  FILE *fp = fopen(pict_path, "r");
+  assert(fp != NULL);
+  {
+    char line[512];
+    int rows = 0;
+    if (fgets(line, sizeof(line), fp) == NULL) { fclose(fp); free(cfg); assert(0); }
+    tmt_trial_result item;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-v080-prior");
+    snprintf(item.mutant.file, sizeof(item.mutant.file), "fixtures/ThresholdDemo.fst");
+    item.mutant.cand.rule_id = 1;
+    item.mutant.cand.edit.line = 10;
+    item.mutant.cand.edit.col = 5;
+    snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), "gte");
+    snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), "gt");
+    tmt_result_list rl = { &item, 1, 1 };
+    char buf[4096];
+
+    while (fgets(line, sizeof(line), fp)) {
+      char pr[32], ts[32], ip[32], cm[32], of[32];
+      if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s", pr, ts, ip, cm, of) != 5) continue;
+
+      /* Exercise TimeoutSource factor */
+      tmt_config_init(cfg);
+      if (strcmp(ts, "CliExplicit") == 0) {
+        char *av_to[] = { "targeted-mutation-fstar", "analyze", "--timeout", "7", "a.fst" };
+        assert(tmt_config_parse_args(cfg, 5, av_to, err, sizeof(err)));
+        assert(cfg->timeout_explicit && cfg->timeout_sec == 7);
+      } else if (strcmp(ts, "ConfigExplicit") == 0) {
+        const char *tc = "build/test_v080_pict_cfg.json";
+        assert(tmt_write_file(tc, "{\"timeout\": 9}\n", 15));
+        tmt_config_load_project_file(cfg, tc);
+        remove(tc);
+        assert(cfg->timeout_explicit && cfg->timeout_sec == 9);
+      } else {
+        assert(!cfg->timeout_explicit);
+      }
+
+      /* Exercise InvalidFile factor */
+      if (strcmp(pr, "InvalidFile") == 0) {
+        tmt_result_list inv = {0};
+        assert(!tmt_prior_report_load_killed("build/nonexistent_pict_v080.json", &inv, err, sizeof(err)));
+        free(inv.items);
+        rows++;
+        continue;
+      }
+
+      tmt_report_meta meta;
+      memset(&meta, 0, sizeof(meta));
+      item.skipped_from_prior = false;
+      item.unevaluated = false;
+      item.test_ran = false;
+      item.test_failed = false;
+      item.proof_passed = false;
+
+      if (strcmp(pr, "ProofKilled") == 0) {
+        meta.has_prior_reports = true;
+        item.verdict = 1;
+        item.skipped_from_prior = true;
+      } else if (strcmp(pr, "TestKilledSpecGap") == 0) {
+        meta.has_prior_reports = true;
+        item.verdict = 2;
+        item.proof_passed = true;
+        item.test_ran = true;
+        item.test_failed = true;
+        item.skipped_from_prior = true;
+      } else if (strcmp(pr, "ProofOnlySpecGap") == 0) {
+        meta.has_prior_reports = true;
+        item.verdict = 2;
+        item.proof_passed = true;
+      } else {
+        item.verdict = 5;
+        item.proof_passed = true;
+      }
+      if (strcmp(ip, "DuringBaseline") == 0 || strcmp(ip, "DuringLayer2Trial") == 0) {
+        meta.incomplete = true;
+        meta.unevaluated_count = 1;
+        item.unevaluated = true;
+        item.skipped_from_prior = false;
+      } else if (strcmp(ip, "AfterFirstCompleted") == 0) {
+        meta.incomplete = true;
+        meta.unevaluated_count = 1;
+      }
+
+      /* Exercise CheckpointMode factor */
+      if (strcmp(cm, "PerTrialResume") == 0 && !item.unevaluated && !item.skipped_from_prior) {
+        const char *cp_p = "build/test_v080_pict_cp.jsonl";
+        remove(cp_p);
+        assert(tmt_checkpoint_append_ex(cp_p, "ctx080", "pctx080", &item));
+        tmt_result_list cp_ld = {0};
+        size_t cp_mis = 0;
+        assert(tmt_checkpoint_load_ex(cp_p, "ctx080", "pctx080", false, &cp_ld, &cp_mis));
+        assert(cp_ld.count == 1 && cp_ld.items[0].verdict == item.verdict);
+        free(cp_ld.items);
+        remove(cp_p);
+      }
+
+      cfg->format =
+        (strcmp(of, "Text") == 0)  ? TMT_FMT_TEXT :
+        (strcmp(of, "Jsonl") == 0) ? TMT_FMT_JSONL :
+        (strcmp(of, "Sarif") == 0) ? TMT_FMT_SARIF : TMT_FMT_JSON;
+      FILE *tf = tmpfile();
+      assert(tf != NULL);
+      tmt_report_emit_ex(cfg, &rl, &meta, tf);
+      rewind(tf);
+      size_t nr = fread(buf, 1, sizeof(buf) - 1, tf);
+      buf[nr] = '\0';
+      fclose(tf);
+
+      if (cfg->format == TMT_FMT_JSON) {
+        if (meta.incomplete) {
+          assert(strstr(buf, "\"evaluation\": \"incomplete\"") != NULL);
+          assert(strstr(buf, "\"incomplete\": true") != NULL);
+        }
+        if (meta.has_prior_reports) {
+          assert(strstr(buf, "\"skippedFromPriorReport\":") != NULL);
+        }
+        if (item.skipped_from_prior) {
+          assert(strstr(buf, "\"evidence\":\"prior-report\"") != NULL);
+          assert(strstr(buf, "\"skippedFromPriorReport\": 1") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_TEXT) {
+        assert(strstr(buf, "Summary:") != NULL);
+        if (item.skipped_from_prior) {
+          assert(strstr(buf, "1 prior_report") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_JSONL) {
+        if (!item.unevaluated) {
+          assert(strstr(buf, "\"id\":\"tmt-v080-prior\"") != NULL);
+          if (item.skipped_from_prior) {
+            assert(strstr(buf, "\"evidence\":\"prior-report\"") != NULL);
+          }
+        }
+      } else if (cfg->format == TMT_FMT_SARIF) {
+        assert(strstr(buf, "\"version\": \"2.1.0\"") != NULL);
+      }
+      rows++;
+    }
+    fclose(fp);
+    assert(rows >= 28);
+    printf("PASS: PICT v080-dogfood (%d rows + --skip-killed-from + explicit timeout + SIGTERM/prior report)\n", rows);
+  }
+  free(cfg);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -1288,6 +1539,7 @@ int main(int argc, char **argv) {
   test_v050_dogfood_fixes(argc >= 6 ? argv[5] : "verification/pict/v050-dogfood.tsv");
   test_v060_dogfood_fixes(argc >= 7 ? argv[6] : "verification/pict/v060-dogfood.tsv");
   test_v070_dogfood_fixes(argc >= 8 ? argv[7] : "verification/pict/v070-dogfood.tsv");
+  test_v080_dogfood_fixes(argc >= 9 ? argv[8] : "verification/pict/v080-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

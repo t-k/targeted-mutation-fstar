@@ -12,13 +12,14 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.7.0"
+#define TMT_VERSION "0.8.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
 #define TMT_MAX_RULES 24
 #define TMT_MAX_EXCLUDES 64
 #define TMT_MAX_CHECKPOINT_INPUTS 64
+#define TMT_MAX_PRIOR_REPORTS 32
 #define TMT_MAX_FILES 1024
 #define TMT_MAX_LINE_FILTERS 1024
 
@@ -103,6 +104,9 @@ typedef struct {
   char checkpoint_inputs[TMT_MAX_CHECKPOINT_INPUTS][TMT_MAX_PATH];
   uint32_t checkpoint_input_count;
 
+  char skip_killed_from[TMT_MAX_PRIOR_REPORTS][TMT_MAX_PATH];
+  uint32_t skip_killed_from_count;
+
   char fn_filters[32][128];
   uint32_t fn_filter_count;
 
@@ -125,6 +129,7 @@ typedef struct {
   char original_text[64];
   char replacement_text[64];
   char finding_id[128];
+  char file_hash[17];
   bool is_undo_hunk;
 } tmt_mutant;
 
@@ -158,6 +163,7 @@ typedef struct {
   bool grace_exited;
   bool grace_escalated;
   bool ignored_killable;
+  bool skipped_from_prior;
   bool unevaluated;
   int64_t witness_val;
   int64_t synthesized_threshold;
@@ -195,6 +201,7 @@ typedef struct {
 typedef struct {
   bool check_dependents;
   bool audit_ignores;
+  bool has_prior_reports;
   bool trace_baseline_failed;
   char trace_warning[512];
   bool incomplete;
@@ -402,6 +409,8 @@ bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx);
 bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res);
 bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *proof_ctx,
                               const tmt_trial_result *res);
+bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
+                                  char *err, size_t err_cap);
 void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out);
 void tmt_report_emit_ex(const tmt_config *cfg, const tmt_result_list *results,
                         const tmt_report_meta *meta, FILE *out);
