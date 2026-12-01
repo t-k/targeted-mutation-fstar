@@ -52,6 +52,46 @@ bool tmt_write_file(const char *path, const char *data, size_t len) {
   return w == len && rc == 0;
 }
 
+char *tmt_read_stream_all(FILE *fp, size_t max_bytes, size_t *out_len, bool *overflow_out) {
+  if (out_len) *out_len = 0;
+  if (overflow_out) *overflow_out = false;
+  if (!fp || max_bytes == 0) return NULL;
+  size_t cap = 4096;
+  if (cap > max_bytes + 1) cap = max_bytes + 1;
+  char *buf = (char *)malloc(cap);
+  if (!buf) return NULL;
+  size_t len = 0;
+  for (;;) {
+    if (len + 1 >= cap) {
+      if (len >= max_bytes) {
+        char probe = 0;
+        if (fread(&probe, 1, 1, fp) > 0) {
+          if (overflow_out) *overflow_out = true;
+          free(buf);
+          return NULL;
+        }
+        break;
+      }
+      size_t ncap = cap * 2;
+      if (ncap < cap || ncap > max_bytes + 1) ncap = max_bytes + 1;
+      char *nb = (char *)realloc(buf, ncap);
+      if (!nb) { free(buf); return NULL; }
+      buf = nb;
+      cap = ncap;
+    }
+    size_t want = cap - 1 - len;
+    size_t n = fread(buf + len, 1, want, fp);
+    len += n;
+    if (n == 0) {
+      if (ferror(fp)) { free(buf); return NULL; }
+      break;
+    }
+  }
+  buf[len] = '\0';
+  if (out_len) *out_len = len;
+  return buf;
+}
+
 bool tmt_file_exists(const char *path) {
   struct stat st;
   return path && path[0] && stat(path, &st) == 0 && S_ISREG(st.st_mode);
@@ -203,6 +243,16 @@ const char *tmt_rule_name(uint32_t rule_id) {
   }
 }
 
+void tmt_short_rule_name(const char *rule_name, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  if (!rule_name) { out[0] = '\0'; return; }
+  const char *slash = strchr(rule_name, '/');
+  size_t len = slash ? (size_t)(slash - rule_name) : strlen(rule_name);
+  if (len >= cap) len = cap - 1;
+  memcpy(out, rule_name, len);
+  out[len] = '\0';
+}
+
 bool tmt_is_valid_rule_name(const char *name) {
   if (!name || !name[0]) return false;
   for (uint32_t r = 1; r <= 18; r++) {
@@ -256,6 +306,39 @@ const char *tmt_suggest_rule_name(const char *input) {
         best_dist = db;
         best = rn;
       }
+    }
+  }
+  return best;
+}
+
+const char *tmt_suggest_option_name(const char *input) {
+  if (!input || input[0] != '-' || !input[1]) return NULL;
+  static const char *const all_opts[] = {
+    "-h", "--help", "-V", "--version", "-q", "--quiet", "--verbose",
+    "-I", "--include", "-j", "--concurrency",
+    "--list", "--list-rules", "--proof-only", "--no-config",
+    "--audit-ignores", "--clean-created", "--fast-fn", "--no-fast-stage",
+    "--include-specs", "--fail-on-gaps", "--fail-on-spec-gaps",
+    "--fail-on-timeout", "--min-completion-rate", "--require-candidates",
+    "--check-dependents", "--retest", "--report-only", "--replace-baseline",
+    "--checkpoint-input", "--undo-changes", "--fstar", "--krml",
+    "--cache-dir", "--fstar-args", "--test-cmd",
+    "--after-abnormal-exit", "--after-failed-trial",
+    "--c-file", "--c-test-cmd", "--z3rlimit", "--timeout",
+    "--baseline-timeout", "--kill-grace", "--exclude",
+    "--checkpoint-reset-on-mismatch", "--mutators", "--profile",
+    "--fn", "--since", "--baseline", "--write-baseline",
+    "--checkpoint", "--skip-killed-from", "--exclude-rule", "--only-rule",
+    "--lines", "--shard", "--format", "--from"
+  };
+  const char *best = NULL;
+  size_t best_dist = 4; /* threshold: distance <= 3 */
+  size_t n = sizeof(all_opts) / sizeof(all_opts[0]);
+  for (size_t i = 0; i < n; i++) {
+    size_t d = levenshtein_small(input, all_opts[i]);
+    if (d < best_dist) {
+      best_dist = d;
+      best = all_opts[i];
     }
   }
   return best;
@@ -987,8 +1070,51 @@ size_t tmt_warn_unused_ignore_directives(const tmt_file_index *idx,
     }
     if (!any_matched) {
       if (err_out) {
-        fprintf(err_out, "warning: %s:%u: unused tmt:ignore directive (matched 0 mutation candidates)\n",
-                file_path ? file_path : "<input>", line_no);
+        /* Collect available candidate selectors on target line(s) for actionable feedback */
+        char avail[512] = "";
+        size_t avail_len = 0;
+        size_t avail_count = 0;
+        uint32_t avail_line = 0;
+        for (uint32_t ci = 0; ci < cand_count; ci++) {
+          const TmtPulseTypes_candidate *c = &cands[ci];
+          if (c->edit.line < line_no || c->edit.line > max_target_line) continue;
+          char orig[64], repl[64];
+          if (!tmt_compute_replacement(c, src_bytes, src_len, orig, sizeof(orig), repl, sizeof(repl))) {
+            continue;
+          }
+          if (c->edit.line > line_no && c->edit.line <= idx->line_count) {
+            /* Same precedence rule: if the candidate's own line has a tmt:ignore directive,
+               this preceding-line directive cannot target it */
+            size_t cs0 = idx->line_starts[c->edit.line - 1];
+            size_t ce0 = (c->edit.line < idx->line_count) ? (size_t)idx->line_starts[c->edit.line] : idx->len;
+            bool found_same = false, matched_same = false;
+            scan_line_for_ignore(idx->src, idx->len, cs0, ce0,
+                                 tmt_rule_name(c->rule_id), c->edit.col, repl,
+                                 &found_same, &matched_same);
+            if (found_same) continue;
+          }
+          if (avail_line == 0) avail_line = c->edit.line;
+          avail_count++;
+          if (avail_count <= 6) {
+            char short_rule[64];
+            tmt_short_rule_name(tmt_rule_name(c->rule_id), short_rule, sizeof(short_rule));
+            int n = snprintf(avail + avail_len, sizeof(avail) - avail_len, "%s%s@%u:%s",
+                             avail_count > 1 ? ", " : "",
+                             short_rule, c->edit.col, repl);
+            if (n > 0 && (size_t)n < sizeof(avail) - avail_len) {
+              avail_len += (size_t)n;
+            }
+          }
+        }
+        if (avail_count > 0) {
+          fprintf(err_out,
+                  "warning: %s:%u: unused tmt:ignore directive (matched 0 mutation candidates; available on line %u: %s%s)\n",
+                  file_path ? file_path : "<input>", line_no, avail_line, avail,
+                  avail_count > 6 ? ", ..." : "");
+        } else {
+          fprintf(err_out, "warning: %s:%u: unused tmt:ignore directive (matched 0 mutation candidates)\n",
+                  file_path ? file_path : "<input>", line_no);
+        }
       }
       warnings++;
     }

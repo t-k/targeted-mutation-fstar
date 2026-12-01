@@ -2,6 +2,21 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.10.0] - 2026-12-01
+
+### Added
+
+- **Markdown report format (`--format markdown`)**: Supported across both `analyze` (normal runs, `incomplete` partial runs, `baseline-failed` with timings table, `traceBaselineFailed`, working-tree drift, per-file summary table, and copy-pastable `tmt:ignore[rule@col:replacement]` hints) and `list` (GFM-safe table with `|` escaping and code-span fencing).
+- **Finding deep-dive command (`explain <ID|FILE:LINE[:COL]> [--from FILE] [--format text|json|markdown]`)**: Inspects any finding from a JSON report file or piped `stdin` (capped at 64 MiB, binary-safe on Windows), resolving by exact `id` > exact `file:line:col` > exact `file:line` > unique `id` prefix, with actionable verdict guidance and a copy-pastable `@col:replacement` `tmt:ignore` directive. Uses only data from the JSON report without reading local files from disk.
+- **`list --skip-killed-from FILE` pre-flight reduction preview**: Annotates already-killed candidates (`"priorKilled": true` in JSON/JSONL, `[prior-killed]` in text, `prior-killed` in Markdown) while preserving exact shard order, and reports `priorKilledCount` and `remainingCount`.
+- **Per-file summary, unreached-only file aggregation, and `--verbose`**: Multi-file text reports now include a per-file summary; files where all evaluated mutants (2+) are `UNREACHED` collapse into a single summary line (with `consider --exclude` on unfiltered runs) unless `--verbose` is passed; `--verbose` also shows baseline-suppressed findings and individual `UNREACHED` items.
+- **CLI option typo suggestions (`Did you mean`) and missing-value diagnostics**: Unknown flags suggest the closest valid CLI option via edit distance, and value-taking options passed without a value report `option '<opt>' requires a value`.
+
+### Improved
+
+- **Actionable unused `tmt:ignore` warnings & copy-pastable suppression hints**: Unused `tmt:ignore` warnings now list available `<rule>@<col>:<replacement>` selectors on the target line(s) (respecting same-line precedence), and text/Markdown/`explain` guidance suggests exact `// tmt:ignore[<rule>@<col>:<replacement>] equivalent` directives instead of unscoped ignores.
+- **Progress indicator**: Pads verdict labels to prevent leftover characters on `\r` updates and displays elapsed time and ETA.
+
 ## [0.9.0] - 2026-11-30
 
 ### Added

@@ -268,7 +268,7 @@ static bool option_takes_value(const char *a) {
     "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
     "--exclude", "--mutators", "--profile", "--fn", "-j", "--concurrency",
     "--since", "--baseline", "--write-baseline", "--checkpoint", "--skip-killed-from",
-    "--exclude-rule", "--only-rule", "--lines", "--shard", "--format"
+    "--exclude-rule", "--only-rule", "--lines", "--shard", "--format", "--from"
   };
   size_t n = sizeof(opts) / sizeof(opts[0]);
   for (size_t i = 0; i < n; i++) {
@@ -281,6 +281,7 @@ bool tmt_argv_has_no_config(int argc, char **argv) {
   int i = 1;
   if (i < argc &&
       (strcmp(argv[i], "analyze") == 0 || strcmp(argv[i], "list") == 0 ||
+       strcmp(argv[i], "explain") == 0 ||
        strcmp(argv[i], "version") == 0 || strcmp(argv[i], "help") == 0)) {
     i++;
   }
@@ -301,6 +302,9 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       i++;
     } else if (strcmp(argv[i], "list") == 0) {
       cfg->cmd_list = true;
+      i++;
+    } else if (strcmp(argv[i], "explain") == 0) {
+      cfg->cmd_explain = true;
       i++;
     } else if (strcmp(argv[i], "version") == 0) {
       cfg->cmd_version = true;
@@ -379,6 +383,16 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->undo_changes = true;
     } else if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) {
       cfg->quiet = true;
+    } else if (strcmp(a, "--verbose") == 0) {
+      cfg->verbose = true;
+    } else if (strcmp(a, "--from") == 0 && i + 1 < argc) {
+      const char *val = argv[++i];
+      if (strlen(val) >= sizeof(cfg->explain_from)) {
+        snprintf(err, err_cap, "--from path exceeds maximum length (%zu bytes)",
+                 sizeof(cfg->explain_from) - 1);
+        return false;
+      }
+      snprintf(cfg->explain_from, sizeof(cfg->explain_from), "%s", val);
     } else if (strcmp(a, "--fstar") == 0 && i + 1 < argc) {
       snprintf(cfg->fstar_exe, sizeof(cfg->fstar_exe), "%s", argv[++i]);
     } else if (strcmp(a, "--krml") == 0 && i + 1 < argc) {
@@ -541,15 +555,32 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       else if (strcmp(f, "json") == 0) cfg->format = TMT_FMT_JSON;
       else if (strcmp(f, "jsonl") == 0) cfg->format = TMT_FMT_JSONL;
       else if (strcmp(f, "sarif") == 0) cfg->format = TMT_FMT_SARIF;
+      else if (strcmp(f, "markdown") == 0) cfg->format = TMT_FMT_MARKDOWN;
       else {
-        snprintf(err, err_cap, "unknown --format '%s' (expected text|json|jsonl|sarif)", f);
+        snprintf(err, err_cap, "unknown --format '%s' (expected text|json|jsonl|sarif|markdown)", f);
         return false;
       }
     } else if (a[0] == '-') {
-      snprintf(err, err_cap, "unknown option '%s'", a);
+      if (option_takes_value(a)) {
+        snprintf(err, err_cap, "option '%s' requires a value", a);
+      } else {
+        const char *sugg = tmt_suggest_option_name(a);
+        if (sugg) {
+          snprintf(err, err_cap, "unknown option '%s'. Did you mean '%s'?", a, sugg);
+        } else {
+          snprintf(err, err_cap, "unknown option '%s'", a);
+        }
+      }
       return false;
     } else {
-      if (cfg->target_count < TMT_MAX_FILES) {
+      if (cfg->cmd_explain && !cfg->explain_query[0]) {
+        if (strlen(a) >= sizeof(cfg->explain_query)) {
+          snprintf(err, err_cap, "explain query exceeds maximum length (%zu bytes)",
+                   sizeof(cfg->explain_query) - 1);
+          return false;
+        }
+        snprintf(cfg->explain_query, sizeof(cfg->explain_query), "%s", a);
+      } else if (cfg->target_count < TMT_MAX_FILES) {
         snprintf(cfg->targets[cfg->target_count++], TMT_MAX_PATH, "%s", a);
       }
     }
@@ -579,11 +610,15 @@ void tmt_config_autodiscover(tmt_config *cfg) {
     }
   }
   if (cfg->format == TMT_FMT_AUTO) {
+    if (cfg->cmd_explain) {
+      cfg->format = TMT_FMT_TEXT;
+    } else {
 #ifdef _WIN32
-    cfg->format = _isatty(_fileno(stdout)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
+      cfg->format = _isatty(_fileno(stdout)) ? TMT_FMT_TEXT : TMT_FMT_JSON;
 #else
-    cfg->format = isatty(STDOUT_FILENO) ? TMT_FMT_TEXT : TMT_FMT_JSON;
+      cfg->format = isatty(STDOUT_FILENO) ? TMT_FMT_TEXT : TMT_FMT_JSON;
 #endif
+    }
   }
 }
 
@@ -591,7 +626,8 @@ void tmt_print_help(FILE *out) {
   fprintf(out,
     "targeted-mutation-fstar %s - Verified F* & Pulse targeted mutation testing\n\n"
     "Usage:\n"
-    "  targeted-mutation-fstar [analyze|list] [OPTIONS] [FILES_OR_DIRS...]\n\n"
+    "  targeted-mutation-fstar [analyze|list] [OPTIONS] [FILES_OR_DIRS...]\n"
+    "  targeted-mutation-fstar explain <ID|FILE:LINE[:COL]> [--from REPORT.json] [--format text|json|markdown]\n\n"
     "Options:\n"
     "  --fstar PATH            Path to fstar.exe (default: $FSTAR_EXE or auto-discover)\n"
     "  --krml PATH             Path to krml (default: $KARAMEL_EXE or auto-discover)\n"
@@ -626,7 +662,8 @@ void tmt_print_help(FILE *out) {
     "  --list-rules            Print all supported mutation rule names\n"
     "  --shard IDX/TOTAL       Run only shard IDX of TOTAL\n"
     "  --list                  List extracted candidates without running F*\n"
-    "  --format FMT            Output format: analyze supports text|json|jsonl|sarif; list supports text|json|jsonl\n"
+    "  --format FMT            Output format: analyze supports text|json|jsonl|sarif|markdown; list supports text|json|jsonl|markdown\n"
+    "  --from FILE             JSON report file for 'explain' (default: read from stdin when piped)\n"
     "  --baseline FILE         Suppress findings recorded in baseline JSON\n"
     "  --write-baseline FILE   Write gap findings (preserves reasons & merges out-of-scope entries in filtered runs)\n"
     "  --replace-baseline      Replace entire baseline file on --write-baseline even for filtered scopes\n"
@@ -642,6 +679,7 @@ void tmt_print_help(FILE *out) {
     "  --min-completion-rate N Exit 2 when non-ignored completion rate is below N%% (0..100)\n"
     "  --require-candidates    Exit 1 when zero mutation candidates are selected\n"
     "  -q, --quiet             Suppress progress output on stderr\n"
+    "  --verbose               Show baseline-suppressed and individual unreached items in text/markdown output\n"
     "  -V, --version           Print version\n"
     "  -h, --help              Print this help\n\n"
     "Rules:\n"

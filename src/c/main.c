@@ -10,6 +10,8 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
 #else
 #include <errno.h>
 #include <signal.h>
@@ -175,6 +177,19 @@ static bool needs_retest_layer2(const tmt_config *cfg, const tmt_trial_result *p
          (cfg->test_cmd[0] || cfg->c_test_cmd[0]);
 }
 
+static void emit_progress(size_t done, size_t total, const char *verdict, double start_ms) {
+  double elapsed_s = (tmt_now_ms() - start_ms) / 1000.0;
+  if (elapsed_s < 0.0) elapsed_s = 0.0;
+  if (done > 0 && done < total && elapsed_s >= 0.2) {
+    double eta_s = elapsed_s * (double)(total - done) / (double)done;
+    fprintf(stderr, "\r[%zu/%zu] %-14s (%.1fs elapsed, ~%.1fs left)   ",
+            done, total, verdict ? verdict : "", elapsed_s, eta_s);
+  } else {
+    fprintf(stderr, "\r[%zu/%zu] %-14s (%.1fs)                        ",
+            done, total, verdict ? verdict : "", elapsed_s);
+  }
+}
+
 static void resolve_remaining_on_interrupt(const tmt_config *cfg,
                                            const tmt_mutant *mutants,
                                            size_t start_idx, size_t mutant_count,
@@ -241,6 +256,7 @@ typedef struct {
   size_t next_idx;
   size_t completed;
   size_t evaluated_count;
+  double start_ms;
   bool any_infra_error;
   CRITICAL_SECTION lock;
 } win_pool_ctx;
@@ -302,8 +318,8 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
     p->completed++;
     p->evaluated_count++;
     if (!p->config->quiet) {
-      fprintf(stderr, "\r[%zu/%zu] %s", p->completed, p->mutant_count,
-              tmt_verdict_name(p->results->items[idx].verdict));
+      emit_progress(p->completed, p->mutant_count,
+                    tmt_verdict_name(p->results->items[idx].verdict), p->start_ms);
     }
     LeaveCriticalSection(&p->lock);
   }
@@ -376,7 +392,7 @@ static void emit_baseline_failure_report(const tmt_config *cfg,
       }
     }
   }
-  if (cfg && cfg->format == TMT_FMT_JSON) {
+  if (cfg && (cfg->format == TMT_FMT_JSON || cfg->format == TMT_FMT_MARKDOWN)) {
     tmt_result_list empty_res = {0};
     tmt_report_meta meta;
     memset(&meta, 0, sizeof(meta));
@@ -425,9 +441,63 @@ int main(int argc, char **argv) {
   }
   if (cfg.cmd_version) {
     printf("targeted-mutation-fstar %s\n", TMT_VERSION);
+    free(cfg_ptr);
     return 0;
   }
   tmt_config_autodiscover(&cfg);
+
+  if (cfg.cmd_explain) {
+    if (!cfg.explain_query[0]) {
+      fprintf(stderr, "error: explain requires a finding ID or FILE:LINE[:COL] query\n");
+      free(cfg_ptr);
+      return 1;
+    }
+    char *report_data = NULL;
+    size_t report_len = 0;
+    const size_t max_report_bytes = 64U * 1024U * 1024U;
+    if (cfg.explain_from[0] && strcmp(cfg.explain_from, "-") != 0) {
+      FILE *rfp = fopen(cfg.explain_from, "rb");
+      if (!rfp) {
+        fprintf(stderr, "error: cannot read report file '%s'\n", cfg.explain_from);
+        free(cfg_ptr);
+        return 1;
+      }
+      bool overflow = false;
+      report_data = tmt_read_stream_all(rfp, max_report_bytes, &report_len, &overflow);
+      fclose(rfp);
+      if (!report_data) {
+        fprintf(stderr, "error: %s '%s'\n",
+                overflow ? "report file exceeds 64 MiB limit:" : "cannot read report file",
+                cfg.explain_from);
+        free(cfg_ptr);
+        return 1;
+      }
+    } else {
+#ifdef _WIN32
+      bool stdin_is_tty = (_isatty(_fileno(stdin)) != 0);
+      if (!stdin_is_tty) _setmode(_fileno(stdin), _O_BINARY);
+#else
+      bool stdin_is_tty = (isatty(STDIN_FILENO) != 0);
+#endif
+      if (stdin_is_tty) {
+        fprintf(stderr, "error: explain requires --from REPORT.json or a JSON report piped on stdin\n");
+        free(cfg_ptr);
+        return 1;
+      }
+      bool overflow = false;
+      report_data = tmt_read_stream_all(stdin, max_report_bytes, &report_len, &overflow);
+      if (!report_data) {
+        fprintf(stderr, "error: %s\n",
+                overflow ? "stdin JSON report exceeds 64 MiB limit" : "failed to read JSON report from stdin");
+        free(cfg_ptr);
+        return 1;
+      }
+    }
+    int rc = tmt_explain_from_json(&cfg, report_data, report_len, cfg.explain_query, stdout, stderr);
+    free(report_data);
+    free(cfg_ptr);
+    return rc;
+  }
 
   if (cfg.since_rev[0]) {
     if (!tmt_load_git_diff_lines(&cfg, cfg.since_rev, err, sizeof(err))) {
@@ -710,17 +780,46 @@ int main(int argc, char **argv) {
     }
   }
 
-  /* --list mode with JSON / JSONL / text support (SARIF rejected) */
-  if (cfg.cmd_list) {
-    if (cfg.format == TMT_FMT_SARIF) {
-      fprintf(stderr, "error: --format sarif is only supported for 'analyze' (list supports: text, json, jsonl)\n");
+  /* Validate and load --skip-killed-from reports BEFORE list output or mutating any checkpoint file */
+  tmt_result_list prior_killed = {0};
+  for (uint32_t pi = 0; pi < cfg.skip_killed_from_count; pi++) {
+    if (!tmt_prior_report_load_killed(cfg.skip_killed_from[pi], &prior_killed, err, sizeof(err))) {
+      fprintf(stderr, "error: %s\n", err);
+      free(prior_killed.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
+      free(cfg_ptr);
       return 1;
     }
+  }
+
+  /* --list mode with JSON / JSONL / Markdown / text support (SARIF rejected) */
+  if (cfg.cmd_list) {
+    if (cfg.format == TMT_FMT_SARIF) {
+      fprintf(stderr, "error: --format sarif is only supported for 'analyze' (list supports: text, json, jsonl, markdown)\n");
+      free(prior_killed.items);
+      for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
+      free(files); free(loaded); free(mutants); free(mutant_file_idx);
+      free(cfg_ptr);
+      return 1;
+    }
+    size_t prior_killed_hits = 0;
+    for (size_t i = 0; i < mutant_count; i++) {
+      if (!mutants[i].cand.ignored &&
+          find_prior_killed_result(&prior_killed, mutants[i].finding_id, mutants[i].file_hash) != NULL) {
+        prior_killed_hits++;
+      }
+    }
     if (cfg.format == TMT_FMT_JSON) {
-      printf("{\"schemaVersion\":%d,\"count\":%zu,\"candidates\":[\n", TMT_SCHEMA_VERSION, mutant_count);
+      printf("{\"schemaVersion\":%d,\"count\":%zu", TMT_SCHEMA_VERSION, mutant_count);
+      if (cfg.skip_killed_from_count > 0) {
+        printf(",\"priorKilledCount\":%zu,\"remainingCount\":%zu",
+               prior_killed_hits, mutant_count - prior_killed_hits);
+      }
+      printf(",\"candidates\":[\n");
       for (size_t i = 0; i < mutant_count; i++) {
+        bool pk = !mutants[i].cand.ignored &&
+                  find_prior_killed_result(&prior_killed, mutants[i].finding_id, mutants[i].file_hash) != NULL;
         fputs("  {\"id\":", stdout);
         tmt_json_escape(stdout, mutants[i].finding_id);
         fputs(",\"file\":", stdout);
@@ -736,13 +835,15 @@ int main(int argc, char **argv) {
           fputs(",\"enclosingFn\":", stdout);
           tmt_json_escape(stdout, mutants[i].enclosing_fn);
         }
-        printf(",\"ignored\":%s}%s\n",
-               mutants[i].cand.ignored ? "true" : "false",
-               i + 1 < mutant_count ? "," : "");
+        printf(",\"ignored\":%s", mutants[i].cand.ignored ? "true" : "false");
+        if (pk) fputs(",\"priorKilled\":true", stdout);
+        printf("}%s\n", i + 1 < mutant_count ? "," : "");
       }
       printf("]}\n");
     } else if (cfg.format == TMT_FMT_JSONL) {
       for (size_t i = 0; i < mutant_count; i++) {
+        bool pk = !mutants[i].cand.ignored &&
+                  find_prior_killed_result(&prior_killed, mutants[i].finding_id, mutants[i].file_hash) != NULL;
         fputs("{\"id\":", stdout);
         tmt_json_escape(stdout, mutants[i].finding_id);
         fputs(",\"file\":", stdout);
@@ -758,20 +859,66 @@ int main(int argc, char **argv) {
           fputs(",\"enclosingFn\":", stdout);
           tmt_json_escape(stdout, mutants[i].enclosing_fn);
         }
-        printf(",\"ignored\":%s}\n", mutants[i].cand.ignored ? "true" : "false");
+        printf(",\"ignored\":%s", mutants[i].cand.ignored ? "true" : "false");
+        if (pk) fputs(",\"priorKilled\":true", stdout);
+        fputs("}\n", stdout);
+      }
+    } else if (cfg.format == TMT_FMT_MARKDOWN) {
+      printf("# Mutation Candidates\n\n");
+      if (mutant_count == 0) {
+        printf("No mutation candidates selected.\n");
+      } else {
+        printf("| File | Location | Rule | Mutation | Function | Status |\n");
+        printf("|---|---|---|---|---|---|\n");
+        for (size_t i = 0; i < mutant_count; i++) {
+          bool pk = !mutants[i].cand.ignored &&
+                    find_prior_killed_result(&prior_killed, mutants[i].finding_id, mutants[i].file_hash) != NULL;
+          const char *status = mutants[i].cand.ignored ? "ignored" : (pk ? "prior-killed" : "active");
+          fputs("| ", stdout);
+          tmt_md_code_span_cell(stdout, mutants[i].file);
+          printf(" | %u:%u | ", mutants[i].cand.edit.line, mutants[i].cand.edit.col);
+          tmt_md_code_span_cell(stdout, tmt_rule_name(mutants[i].cand.rule_id));
+          fputs(" | ", stdout);
+          tmt_md_code_span_cell(stdout, mutants[i].original_text);
+          fputs(" -> ", stdout);
+          tmt_md_code_span_cell(stdout, mutants[i].replacement_text);
+          fputs(" | ", stdout);
+          if (mutants[i].enclosing_fn[0]) {
+            tmt_md_escape_cell(stdout, mutants[i].enclosing_fn);
+          } else {
+            fputc('-', stdout);
+          }
+          printf(" | %s |\n", status);
+        }
+      }
+      if (cfg.skip_killed_from_count > 0) {
+        printf("\nTotal: %zu candidates across %u files (%zu prior-killed, %zu remaining)\n",
+               mutant_count, file_count, prior_killed_hits, mutant_count - prior_killed_hits);
+      } else {
+        printf("\nTotal: %zu candidates across %u files\n", mutant_count, file_count);
       }
     } else {
       for (size_t i = 0; i < mutant_count; i++) {
-        printf("%s:%u:%u  %s  `%s` -> `%s`%s\n",
+        bool pk = !mutants[i].cand.ignored &&
+                  find_prior_killed_result(&prior_killed, mutants[i].finding_id, mutants[i].file_hash) != NULL;
+        printf("%s:%u:%u  %s  `%s` -> `%s`%s%s\n",
                mutants[i].file, mutants[i].cand.edit.line, mutants[i].cand.edit.col,
                tmt_rule_name(mutants[i].cand.rule_id),
                mutants[i].original_text, mutants[i].replacement_text,
-               mutants[i].cand.ignored ? "  [ignored]" : "");
+               mutants[i].cand.ignored ? "  [ignored]" : "",
+               pk ? "  [prior-killed]" : "");
       }
-      printf("Total: %zu candidates across %u files\n", mutant_count, file_count);
+      if (cfg.skip_killed_from_count > 0) {
+        printf("Total: %zu candidates across %u files (%zu prior-killed, %zu remaining)\n",
+               mutant_count, file_count, prior_killed_hits, mutant_count - prior_killed_hits);
+      } else {
+        printf("Total: %zu candidates across %u files\n", mutant_count, file_count);
+      }
     }
+    free(prior_killed.items);
     for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
     free(files); free(loaded); free(mutants); free(mutant_file_idx);
+    free(cfg_ptr);
     return 0;
   }
 
@@ -825,18 +972,6 @@ int main(int argc, char **argv) {
   if (cbl > 0) ch = tmt_fnv1a64_update(ch, cfg_bits, (size_t)cbl);
   char ctx_hex[32];
   snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
-
-  /* Validate and load --skip-killed-from reports BEFORE mutating/resetting any checkpoint file */
-  tmt_result_list prior_killed = {0};
-  for (uint32_t pi = 0; pi < cfg.skip_killed_from_count; pi++) {
-    if (!tmt_prior_report_load_killed(cfg.skip_killed_from[pi], &prior_killed, err, sizeof(err))) {
-      fprintf(stderr, "error: %s\n", err);
-      free(prior_killed.items);
-      for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
-      free(files); free(loaded); free(mutants); free(mutant_file_idx);
-      return 1;
-    }
-  }
 
   if (cfg.report_only) {
     if (!cfg.checkpoint_path[0]) {
@@ -1172,6 +1307,7 @@ int main(int argc, char **argv) {
     if (!cfg.quiet) {
       fprintf(stderr, "Evaluating %zu mutant(s) with %u worker(s)...\n", mutant_count, workers);
     }
+    double eval_start_ms = tmt_now_ms();
 
     if (workers <= 1) {
       char wdir[TMT_MAX_PATH];
@@ -1232,7 +1368,7 @@ int main(int argc, char **argv) {
           results.items[i].suppressed_by_baseline = true;
         }
         if (!cfg.quiet) {
-          fprintf(stderr, "\r[%zu/%zu] %s", i + 1, mutant_count, tmt_verdict_name(results.items[i].verdict));
+          emit_progress(i + 1, mutant_count, tmt_verdict_name(results.items[i].verdict), eval_start_ms);
         }
       }
       if (!cfg.quiet && mutant_count > 0) fprintf(stderr, "\n");
@@ -1258,6 +1394,7 @@ int main(int argc, char **argv) {
       pool.baseline_count = baseline_count;
       pool.results = &results;
       pool.mutant_count = mutant_count;
+      pool.start_ms = eval_start_ms;
       InitializeCriticalSection(&pool.lock);
 
       HANDLE *threads = (HANDLE *)calloc(workers, sizeof(HANDLE));
@@ -1434,8 +1571,8 @@ int main(int argc, char **argv) {
               completed++;
               evaluated_count++;
               if (!cfg.quiet) {
-                fprintf(stderr, "\r[%zu/%zu] %s", completed, mutant_count,
-                        tmt_verdict_name(results.items[idx].verdict));
+                emit_progress(completed, mutant_count,
+                              tmt_verdict_name(results.items[idx].verdict), eval_start_ms);
               }
               break;
             }

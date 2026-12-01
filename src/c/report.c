@@ -1,6 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tmt_internal.h"
 
+#include <errno.h>
+#include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1011,10 +1014,195 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
   return true;
 }
 
-static void emit_text(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
+typedef struct {
+  char file[TMT_MAX_PATH];
+  size_t total;
+  size_t proof_killed;
+  size_t gaps;
+  size_t unreached;
+  size_t timeout;
+  size_t ignored;
+  size_t baselined;
+  size_t unevaluated;
+  size_t other_rendered;
+} tmt_file_summary;
+
+static tmt_file_summary *build_file_summaries(const tmt_result_list *results, size_t *out_count) {
+  *out_count = 0;
+  if (!results || results->count == 0) return NULL;
+  size_t cap = 16;
+  tmt_file_summary *list = (tmt_file_summary *)calloc(cap, sizeof(*list));
+  if (!list) return NULL;
+  size_t count = 0;
+  for (size_t i = 0; i < results->count; i++) {
+    const tmt_trial_result *r = &results->items[i];
+    const char *fpath = r->mutant.file[0] ? r->mutant.file : "<unknown>";
+    size_t idx = count;
+    for (size_t k = 0; k < count; k++) {
+      if (strcmp(list[k].file, fpath) == 0) { idx = k; break; }
+    }
+    if (idx == count) {
+      if (count >= cap) {
+        size_t ncap = cap * 2;
+        tmt_file_summary *nl = (tmt_file_summary *)realloc(list, ncap * sizeof(*nl));
+        if (!nl) { free(list); return NULL; }
+        list = nl;
+        cap = ncap;
+      }
+      memset(&list[count], 0, sizeof(list[count]));
+      snprintf(list[count].file, sizeof(list[count].file), "%s", fpath);
+      count++;
+    }
+    tmt_file_summary *fs = &list[idx];
+    if (r->unevaluated) {
+      fs->unevaluated++;
+      continue;
+    }
+    fs->total++;
+    if (r->suppressed_by_baseline) {
+      fs->baselined++;
+      continue;
+    }
+    switch (r->verdict) {
+      case 1: fs->proof_killed++; break;
+      case 2:
+      case 3:
+      case 4:
+      case 5: fs->gaps++; fs->other_rendered++; break;
+      case 6: fs->unreached++; break;
+      case 7: fs->timeout++; fs->other_rendered++; break;
+      case 8:
+        fs->ignored++;
+        if (r->ignored_killable) fs->other_rendered++;
+        break;
+      default: break;
+    }
+  }
+  *out_count = count;
+  return list;
+}
+
+static bool is_unreached_only_file(const tmt_file_summary *list, size_t count, const char *file) {
+  if (!list || !file) return false;
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(list[i].file, file) == 0) {
+      return list[i].unreached >= 2 && list[i].unreached == list[i].total && list[i].unevaluated == 0;
+    }
+  }
+  return false;
+}
+
+static void format_ignore_hint(const char *rule_name, uint32_t col, const char *repl,
+                               char *out, size_t cap) {
+  char short_rule[64];
+  tmt_short_rule_name(rule_name, short_rule, sizeof(short_rule));
+  if (col > 0 && repl && repl[0]) {
+    snprintf(out, cap, "// tmt:ignore[%s@%u:%s] equivalent", short_rule, col, repl);
+  } else if (repl && repl[0]) {
+    snprintf(out, cap, "// tmt:ignore[%s:%s] equivalent", short_rule, repl);
+  } else if (col > 0) {
+    snprintf(out, cap, "// tmt:ignore[%s@%u] equivalent", short_rule, col);
+  } else {
+    snprintf(out, cap, "// tmt:ignore[%s] equivalent", short_rule);
+  }
+}
+
+void tmt_md_escape_cell(FILE *out, const char *s) {
+  if (!s) return;
+  for (const char *p = s; *p; p++) {
+    if (*p == '|') fputs("\\|", out);
+    else if (*p == '\n' || *p == '\r') fputc(' ', out);
+    else if (*p == '\\') fputs("\\\\", out);
+    else if (*p == '`') fputs("\\`", out);
+    else if (*p == '*') fputs("\\*", out);
+    else if (*p == '_') fputs("\\_", out);
+    else if (*p == '~') fputs("\\~", out);
+    else if (*p == '[') fputs("\\[", out);
+    else if (*p == ']') fputs("\\]", out);
+    else if (*p == '<') fputs("&lt;", out);
+    else if (*p == '>') fputs("&gt;", out);
+    else fputc(*p, out);
+  }
+}
+
+void tmt_md_code_span_cell(FILE *out, const char *s) {
+  if (!s) { fputs("``", out); return; }
+  size_t max_run = 0, cur_run = 0;
+  for (const char *p = s; *p; p++) {
+    if (*p == '`') {
+      cur_run++;
+      if (cur_run > max_run) max_run = cur_run;
+    } else {
+      cur_run = 0;
+    }
+  }
+  size_t fence = max_run + 1;
+  size_t len = strlen(s);
+  bool need_pad = (len > 0 && (s[0] == '`' || s[len - 1] == '`' || s[0] == ' ' || s[len - 1] == ' '));
+  for (size_t i = 0; i < fence; i++) fputc('`', out);
+  if (need_pad) fputc(' ', out);
+  for (const char *p = s; *p; p++) {
+    if (*p == '|') fputs("\\|", out);
+    else if (*p == '\n' || *p == '\r') fputc(' ', out);
+    else fputc(*p, out);
+  }
+  if (need_pad) fputc(' ', out);
+  for (size_t i = 0; i < fence; i++) fputc('`', out);
+}
+
+static void md_escape_text(FILE *out, const char *s) {
+  if (!s) return;
+  for (const char *p = s; *p; p++) {
+    if (*p == '\n' || *p == '\r') fputc(' ', out);
+    else if (*p == '\\') fputs("\\\\", out);
+    else if (*p == '<') fputs("&lt;", out);
+    else if (*p == '>') fputs("&gt;", out);
+    else if (*p == '[') fputs("\\[", out);
+    else if (*p == ']') fputs("\\]", out);
+    else if (*p == '`') fputs("\\`", out);
+    else if (*p == '*') fputs("\\*", out);
+    else if (*p == '_') fputs("\\_", out);
+    else if (*p == '~') fputs("\\~", out);
+    else fputc(*p, out);
+  }
+}
+
+static bool config_is_filtered_scope(const tmt_config *cfg) {
+  if (!cfg) return false;
+  return cfg->has_line_scope || cfg->fn_filter_count > 0 || cfg->since_rev[0] ||
+         cfg->shard_total > 0 || cfg->only_rule_count > 0 || cfg->exclude_rule_count > 0;
+}
+
+static void md_code_span(FILE *out, const char *s) {
+  if (!s) { fputs("``", out); return; }
+  size_t max_run = 0, cur_run = 0;
+  for (const char *p = s; *p; p++) {
+    if (*p == '`') {
+      cur_run++;
+      if (cur_run > max_run) max_run = cur_run;
+    } else {
+      cur_run = 0;
+    }
+  }
+  size_t fence = max_run + 1;
+  size_t len = strlen(s);
+  bool need_pad = (len > 0 && (s[0] == '`' || s[len - 1] == '`' || s[0] == ' ' || s[len - 1] == ' '));
+  for (size_t i = 0; i < fence; i++) fputc('`', out);
+  if (need_pad) fputc(' ', out);
+  for (const char *p = s; *p; p++) {
+    if (*p == '\n' || *p == '\r') fputc(' ', out);
+    else fputc(*p, out);
+  }
+  if (need_pad) fputc(' ', out);
+  for (size_t i = 0; i < fence; i++) fputc('`', out);
+}
+
+static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
+                      const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
+  bool verbose = (cfg && cfg->verbose);
 
   if (meta && meta->baseline_failed) {
     fprintf(out, "BASELINE FAILED (%s): %s\n",
@@ -1034,6 +1222,162 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
     fprintf(out, "WARNING: %s\n", meta->trace_warning);
   }
 
+  size_t file_sum_count = 0;
+  tmt_file_summary *file_sums = build_file_summaries(results, &file_sum_count);
+
+  for (size_t i = 0; i < results->count; i++) {
+    const tmt_trial_result *r = &results->items[i];
+    if (r->unevaluated) { unevaluated++; continue; }
+    evaluated++;
+    if (r->grace_exited) grace_exited++;
+    if (r->grace_escalated) grace_escalated++;
+    if (r->ignored_killable) ignored_killable++;
+    if (r->skipped_from_prior) skipped_prior++;
+    if (r->suppressed_by_baseline) {
+      suppressed++;
+      if (verbose) {
+        fprintf(out, "%-14s %s:%u:%u  %s: `%s` -> `%s` (%s)\n",
+                "SUPPRESSED", r->mutant.file,
+                r->mutant.cand.edit.line, r->mutant.cand.edit.col,
+                tmt_rule_name(r->mutant.cand.rule_id),
+                r->mutant.original_text, r->mutant.replacement_text,
+                tmt_verdict_name(r->verdict));
+      }
+      continue;
+    }
+    switch (r->verdict) {
+      case 1: proof_killed++; break;
+      case 2: spec_gaps++; break;
+      case 3: input_gaps++; break;
+      case 4: assertion_gaps++; break;
+      case 5: survived++; break;
+      case 6: unreached++; break;
+      case 7: timeouts++; break;
+      case 8: ignored++; break;
+      default: break;
+    }
+
+    if (r->verdict == 1 || (r->verdict == 8 && !r->ignored_killable)) continue;
+    if (r->verdict == 6 && !verbose && is_unreached_only_file(file_sums, file_sum_count, r->mutant.file)) {
+      continue;
+    }
+
+    const char *label = "SURVIVED";
+    if (r->verdict == 2) label = "SPEC GAP";
+    else if (r->verdict == 3) label = "INPUT GAP";
+    else if (r->verdict == 4) label = "ASSERTION GAP";
+    else if (r->verdict == 6) label = "UNREACHED";
+    else if (r->verdict == 7) label = "TIMEOUT";
+    else if (r->verdict == 8 && r->ignored_killable) label = "IGNORED (KILL)";
+
+    fprintf(out, "%-14s %s:%u:%u  %s: `%s` -> `%s`\n",
+            label, r->mutant.file,
+            r->mutant.cand.edit.line, r->mutant.cand.edit.col,
+            tmt_rule_name(r->mutant.cand.rule_id),
+            r->mutant.original_text, r->mutant.replacement_text);
+    if (r->mutant.source_line[0]) {
+      fprintf(out, "  | %s\n", r->mutant.source_line);
+    }
+    char ignore_hint[160];
+    format_ignore_hint(tmt_rule_name(r->mutant.cand.rule_id),
+                       r->mutant.cand.edit.col, r->mutant.replacement_text,
+                       ignore_hint, sizeof(ignore_hint));
+    if (r->verdict == 2) {
+      fprintf(out, "  F* proof accepted the mutated implementation%s\n",
+              r->test_failed ? " (caught by Layer 2 test)" : "");
+      fprintf(out, "  strengthen `ensures` / refinement contract (or suppress if equivalent: `%s`)\n",
+              ignore_hint);
+    } else if (r->verdict == 3 && r->has_witness) {
+      fprintf(out, "  F* proof and tests accepted mutant; missing witness input = %lld\n",
+              (long long)r->witness_val);
+      fprintf(out, "  suppress if equivalent: `%s`\n", ignore_hint);
+    } else if (r->verdict == 4) {
+      fprintf(out, "  F* proof accepted mutant and runtime trace diverged, yet tests passed\n");
+      fprintf(out, "  suppress if equivalent: `%s`\n", ignore_hint);
+    } else if (r->verdict == 7 && r->detail[0]) {
+      fprintf(out, "  %s\n", r->detail);
+    } else if (r->verdict == 8 && r->ignored_killable && r->detail[0]) {
+      fprintf(out, "  %s\n", r->detail);
+    }
+  }
+
+  if (!verbose && file_sums) {
+    bool is_filtered = config_is_filtered_scope(cfg);
+    for (size_t i = 0; i < file_sum_count; i++) {
+      if (file_sums[i].unreached >= 2 && file_sums[i].unreached == file_sums[i].total &&
+          file_sums[i].unevaluated == 0) {
+        fprintf(out, "UNREACHED      %s (%zu unreached edits%s)\n",
+                file_sums[i].file, file_sums[i].unreached,
+                is_filtered ? "" : "; consider --exclude");
+      }
+    }
+  }
+
+  if (file_sums && file_sum_count > 1) {
+    fprintf(out, "\nPer-file summary:\n");
+    for (size_t i = 0; i < file_sum_count; i++) {
+      const tmt_file_summary *fs = &file_sums[i];
+      fprintf(out, "  %s: %zu total, %zu proof_killed, %zu gap(s)",
+              fs->file, fs->total, fs->proof_killed, fs->gaps);
+      if (fs->unreached > 0) fprintf(out, ", %zu unreached", fs->unreached);
+      if (fs->timeout > 0) fprintf(out, ", %zu timeout", fs->timeout);
+      if (fs->ignored > 0) fprintf(out, ", %zu ignored", fs->ignored);
+      if (fs->baselined > 0) fprintf(out, ", %zu baselined", fs->baselined);
+      if (fs->unevaluated > 0) fprintf(out, ", %zu unevaluated", fs->unevaluated);
+      fprintf(out, "\n");
+    }
+  }
+  free(file_sums);
+
+  size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
+  fprintf(out,
+          "\nSummary: %zu total | %zu proof_killed | %zu spec_gap | %zu input_gap | "
+          "%zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
+          evaluated, proof_killed, spec_gaps, input_gaps,
+          assertion_gaps, survived, unreached, timeouts, ignored);
+  if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
+  if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
+  if (grace_exited > 0) fprintf(out, " | %zu grace_exited", grace_exited);
+  if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
+  if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
+  if ((meta && meta->incomplete) || total_uneval > 0) {
+    fprintf(out, " | %zu unevaluated (incomplete)", total_uneval);
+  }
+  if (meta) {
+    fprintf(out, " | scope: %s", meta->check_dependents ? "module+dependents" : "module");
+  }
+  fprintf(out, "\n");
+}
+
+static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
+                          const tmt_report_meta *meta, FILE *out) {
+  bool verbose = (cfg && cfg->verbose);
+
+  if (meta && meta->baseline_failed) {
+    fprintf(out, "# Targeted Mutation Report (Baseline Failed)\n\n");
+    fputs("- **Stage:** ", out);
+    md_code_span(out, meta->baseline_stage[0] ? meta->baseline_stage : "unknown");
+    fputc('\n', out);
+    fputs("- **Error:** ", out);
+    md_escape_text(out, meta->baseline_error[0] ? meta->baseline_error : "baseline failed");
+    fputc('\n', out);
+    if (meta->baseline_timings && meta->baseline_timing_count > 0) {
+      fprintf(out, "\n## Baseline Timings\n\n| File | Duration | Status |\n|---|---:|---|\n");
+      for (size_t i = 0; i < meta->baseline_timing_count; i++) {
+        const tmt_baseline_timing *bt = &meta->baseline_timings[i];
+        fputs("| ", out);
+        tmt_md_code_span_cell(out, bt->file);
+        fprintf(out, " | %.1fs | ", bt->duration_ms / 1000.0);
+        tmt_md_escape_cell(out, bt->status);
+        fprintf(out, " |\n");
+      }
+    }
+    return;
+  }
+
+  size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
+  size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
+  size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
     if (r->unevaluated) { unevaluated++; continue; }
@@ -1054,59 +1398,163 @@ static void emit_text(const tmt_result_list *results, const tmt_report_meta *met
       case 8: ignored++; break;
       default: break;
     }
+  }
+  size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
+  bool is_incomplete = (meta && meta->incomplete) || total_uneval > 0;
+  size_t total_gaps = spec_gaps + input_gaps + assertion_gaps + survived;
 
-    if (r->verdict == 1 || (r->verdict == 8 && !r->ignored_killable)) continue;
+  fprintf(out, "# Targeted Mutation Report\n\n");
+  if (is_incomplete) {
+    fprintf(out, "> **Incomplete run:** %zu mutant(s) were not evaluated.\n\n", total_uneval);
+  }
+  if (meta && meta->trace_baseline_failed && meta->trace_warning[0]) {
+    fputs("> **Warning:** ", out);
+    md_escape_text(out, meta->trace_warning);
+    fputs("\n\n", out);
+  }
+  if (meta && meta->wt_cleaned_count > 0) {
+    fprintf(out, "> **Working tree:** cleaned %zu newly created file(s).\n\n", meta->wt_cleaned_count);
+  }
+  if (meta && meta->wt_changed_count > 0) {
+    fprintf(out, "> **Working tree drift:** %zu file(s) changed during analysis.\n\n", meta->wt_changed_count);
+  }
+
+  fprintf(out, "## Summary\n\n");
+  fprintf(out, "| Metric | Count |\n|---|---:|\n");
+  fprintf(out, "| Total evaluated | %zu |\n", evaluated);
+  fprintf(out, "| Proof killed | %zu |\n", proof_killed);
+  fprintf(out, "| Spec gap | %zu |\n", spec_gaps);
+  fprintf(out, "| Input gap | %zu |\n", input_gaps);
+  fprintf(out, "| Assertion gap | %zu |\n", assertion_gaps);
+  fprintf(out, "| Survived | %zu |\n", survived);
+  fprintf(out, "| Unreached | %zu |\n", unreached);
+  fprintf(out, "| Timeout | %zu |\n", timeouts);
+  fprintf(out, "| Ignored | %zu |\n", ignored);
+  if (ignored_killable > 0) fprintf(out, "| Ignored (killable) | %zu |\n", ignored_killable);
+  if (skipped_prior > 0) fprintf(out, "| Skipped (prior report) | %zu |\n", skipped_prior);
+  if (suppressed > 0) fprintf(out, "| Suppressed (baseline) | %zu |\n", suppressed);
+  if (grace_exited > 0) fprintf(out, "| Grace exited | %zu |\n", grace_exited);
+  if (grace_escalated > 0) fprintf(out, "| Forced kill (SIGKILL) | %zu |\n", grace_escalated);
+  if (is_incomplete) fprintf(out, "| Unevaluated | %zu |\n", total_uneval);
+  if (meta) {
+    fprintf(out, "| Verification scope | %s |\n", meta->check_dependents ? "module+dependents" : "module");
+  }
+
+  size_t file_sum_count = 0;
+  tmt_file_summary *file_sums = build_file_summaries(results, &file_sum_count);
+  if (file_sums && file_sum_count > 0) {
+    fprintf(out, "\n## Per-File Summary\n\n");
+    fprintf(out, "| File | Total | Proof Killed | Gaps | Unreached | Timeout | Ignored | Baselined |\n");
+    fprintf(out, "|---|---:|---:|---:|---:|---:|---:|---:|\n");
+    for (size_t i = 0; i < file_sum_count; i++) {
+      const tmt_file_summary *fs = &file_sums[i];
+      fputs("| ", out);
+      tmt_md_code_span_cell(out, fs->file);
+      fprintf(out, " | %zu | %zu | %zu | %zu | %zu | %zu | %zu |\n",
+              fs->total, fs->proof_killed, fs->gaps, fs->unreached,
+              fs->timeout, fs->ignored, fs->baselined);
+    }
+  }
+
+  size_t rendered_findings = 0;
+  for (size_t i = 0; i < results->count; i++) {
+    const tmt_trial_result *r = &results->items[i];
+    if (r->unevaluated) continue;
+    if (r->suppressed_by_baseline) {
+      if (!verbose) continue;
+    } else {
+      if (r->verdict == 1 || (r->verdict == 8 && !r->ignored_killable)) continue;
+      if (r->verdict == 6 && !verbose && is_unreached_only_file(file_sums, file_sum_count, r->mutant.file)) {
+        continue;
+      }
+    }
+    if (rendered_findings == 0) {
+      fprintf(out, "\n## Findings\n\n");
+    }
+    rendered_findings++;
 
     const char *label = "SURVIVED";
-    if (r->verdict == 2) label = "SPEC GAP";
+    if (r->suppressed_by_baseline) label = "SUPPRESSED";
+    else if (r->verdict == 2) label = "SPEC GAP";
     else if (r->verdict == 3) label = "INPUT GAP";
     else if (r->verdict == 4) label = "ASSERTION GAP";
     else if (r->verdict == 6) label = "UNREACHED";
     else if (r->verdict == 7) label = "TIMEOUT";
     else if (r->verdict == 8 && r->ignored_killable) label = "IGNORED (KILL)";
 
-    fprintf(out, "%-14s %s:%u:%u  %s: `%s` -> `%s`\n",
-            label, r->mutant.file,
-            r->mutant.cand.edit.line, r->mutant.cand.edit.col,
-            tmt_rule_name(r->mutant.cand.rule_id),
-            r->mutant.original_text, r->mutant.replacement_text);
-    if (r->mutant.source_line[0]) {
-      fprintf(out, "  | %s\n", r->mutant.source_line);
+    char loc_buf[TMT_MAX_PATH + 32];
+    snprintf(loc_buf, sizeof(loc_buf), "%s:%u:%u", r->mutant.file,
+             r->mutant.cand.edit.line, r->mutant.cand.edit.col);
+    fprintf(out, "- **%s** ", label);
+    md_code_span(out, loc_buf);
+    fputs(" (", out);
+    md_code_span(out, tmt_rule_name(r->mutant.cand.rule_id));
+    fputs("): ", out);
+    md_code_span(out, r->mutant.original_text);
+    fputs(" -> ", out);
+    md_code_span(out, r->mutant.replacement_text);
+    if (r->mutant.enclosing_fn[0]) {
+      fputs(" in ", out);
+      md_code_span(out, r->mutant.enclosing_fn);
     }
-    if (r->verdict == 2) {
-      fprintf(out, "  F* proof accepted the mutated implementation%s\n",
-              r->test_failed ? " (caught by Layer 2 test)" : "");
-      fprintf(out, "  strengthen `ensures` / refinement contract (or suppress if equivalent: `// tmt:ignore equivalent`)\n");
-    } else if (r->verdict == 3 && r->has_witness) {
-      fprintf(out, "  F* proof and tests accepted mutant; missing witness input = %lld\n",
-              (long long)r->witness_val);
-    } else if (r->verdict == 4) {
-      fprintf(out, "  F* proof accepted mutant and runtime trace diverged, yet tests passed\n");
-    } else if (r->verdict == 7 && r->detail[0]) {
-      fprintf(out, "  %s\n", r->detail);
-    } else if (r->verdict == 8 && r->ignored_killable && r->detail[0]) {
-      fprintf(out, "  %s\n", r->detail);
+    fputs(" (", out);
+    md_code_span(out, r->mutant.finding_id);
+    fputs(")\n", out);
+    if (r->mutant.source_line[0]) {
+      fputs("  - Source: ", out);
+      md_code_span(out, r->mutant.source_line);
+      fputc('\n', out);
+    }
+    char ignore_hint[160];
+    format_ignore_hint(tmt_rule_name(r->mutant.cand.rule_id),
+                       r->mutant.cand.edit.col, r->mutant.replacement_text,
+                       ignore_hint, sizeof(ignore_hint));
+    if (!r->suppressed_by_baseline) {
+      if (r->verdict == 2) {
+        fprintf(out, "  - F* proof accepted mutant%s. Strengthen `ensures` / refinement or suppress with ",
+                r->test_failed ? " (caught by Layer 2 test)" : "");
+        md_code_span(out, ignore_hint);
+        fputc('\n', out);
+      } else if (r->verdict == 3 && r->has_witness) {
+        fprintf(out, "  - Missing witness input: `%lld` (suppress if equivalent: ",
+                (long long)r->witness_val);
+        md_code_span(out, ignore_hint);
+        fputs(")\n", out);
+      } else if (r->verdict == 4) {
+        fputs("  - Runtime trace diverged yet tests passed (suppress if equivalent: ", out);
+        md_code_span(out, ignore_hint);
+        fputs(")\n", out);
+      } else if (r->detail[0]) {
+        fputs("  - Detail: ", out);
+        md_escape_text(out, r->detail);
+        fputc('\n', out);
+      }
     }
   }
 
-  size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
-  fprintf(out,
-          "\nSummary: %zu total | %zu proof_killed | %zu spec_gap | %zu input_gap | "
-          "%zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
-          evaluated, proof_killed, spec_gaps, input_gaps,
-          assertion_gaps, survived, unreached, timeouts, ignored);
-  if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
-  if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
-  if (grace_exited > 0) fprintf(out, " | %zu grace_exited", grace_exited);
-  if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
-  if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
-  if ((meta && meta->incomplete) || total_uneval > 0) {
-    fprintf(out, " | %zu unevaluated (incomplete)", total_uneval);
+  bool any_unreached_agg = false;
+  if (!verbose && file_sums) {
+    bool is_filtered = config_is_filtered_scope(cfg);
+    for (size_t i = 0; i < file_sum_count; i++) {
+      if (file_sums[i].unreached >= 2 && file_sums[i].unreached == file_sums[i].total &&
+          file_sums[i].unevaluated == 0) {
+        if (!any_unreached_agg) {
+          fprintf(out, "\n## Unreached Files\n\n");
+          any_unreached_agg = true;
+        }
+        fputs("- ", out);
+        md_code_span(out, file_sums[i].file);
+        fprintf(out, " (%zu unreached edits%s)\n", file_sums[i].unreached,
+                is_filtered ? "" : "; consider `--exclude`");
+      }
+    }
   }
-  if (meta) {
-    fprintf(out, " | scope: %s", meta->check_dependents ? "module+dependents" : "module");
+
+  if (rendered_findings == 0 && !any_unreached_agg && total_gaps == 0) {
+    fprintf(out, "\nNo surviving mutation gaps.\n");
   }
-  fprintf(out, "\n");
+
+  free(file_sums);
 }
 
 static void emit_json_item(const tmt_trial_result *r, FILE *out) {
@@ -1314,14 +1762,595 @@ static void emit_sarif(const tmt_result_list *results, FILE *out) {
 void tmt_report_emit_ex(const tmt_config *cfg, const tmt_result_list *results,
                         const tmt_report_meta *meta, FILE *out) {
   switch (cfg->format) {
-    case TMT_FMT_JSON:  emit_json(results, meta, out); break;
-    case TMT_FMT_JSONL: emit_jsonl(results, out); break;
-    case TMT_FMT_SARIF: emit_sarif(results, out); break;
+    case TMT_FMT_JSON:     emit_json(results, meta, out); break;
+    case TMT_FMT_JSONL:    emit_jsonl(results, out); break;
+    case TMT_FMT_SARIF:    emit_sarif(results, out); break;
+    case TMT_FMT_MARKDOWN: emit_markdown(cfg, results, meta, out); break;
     case TMT_FMT_TEXT:
-    default:            emit_text(results, meta, out); break;
+    default:               emit_text(cfg, results, meta, out); break;
   }
 }
 
 void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out) {
   tmt_report_emit_ex(cfg, results, NULL, out);
+}
+
+typedef struct {
+  char id[128];
+  char file[TMT_MAX_PATH];
+  uint32_t line;
+  uint32_t column;
+  char rule[64];
+  char original[64];
+  char replacement[64];
+  char enclosing_fn[128];
+  char source_line[160];
+  char verdict[32];
+  char evidence[64];
+  char detail[256];
+  bool proof_passed;
+  bool test_ran;
+  bool test_failed;
+  bool suppressed;
+  bool grace_exited;
+  bool grace_escalated;
+  bool ignored_killable;
+  bool infra_error;
+  bool has_witness;
+  int64_t witness;
+  bool has_threshold;
+  int64_t threshold;
+  double duration_ms;
+} tmt_explain_item;
+
+static bool parse_json_int64_strict(const char **pp, int64_t *out) {
+  const char *p = *pp;
+  const char *q = p;
+  if (*q == '-') q++;
+  if (*q == '0') {
+    q++;
+  } else if (*q >= '1' && *q <= '9') {
+    while (*q >= '0' && *q <= '9') q++;
+  } else {
+    return false;
+  }
+  /* Reject fractional or exponential notation for integer fields */
+  if (*q == '.' || *q == 'e' || *q == 'E') return false;
+  size_t n = (size_t)(q - p);
+  if (n == 0 || n >= 32) return false;
+  char tmp[32];
+  memcpy(tmp, p, n);
+  tmp[n] = '\0';
+  errno = 0;
+  char *endp = NULL;
+  long long v = strtoll(tmp, &endp, 10);
+  if (errno == ERANGE || !endp || *endp != '\0') return false;
+  *out = (int64_t)v;
+  *pp = q;
+  return true;
+}
+
+static bool parse_json_double_strict(const char **pp, double *out) {
+  const char *p = *pp;
+  const char *q = p;
+  if (*q == '-') q++;
+  if (*q == '0') {
+    q++;
+  } else if (*q >= '1' && *q <= '9') {
+    while (*q >= '0' && *q <= '9') q++;
+  } else {
+    return false;
+  }
+  if (*q == '.') {
+    q++;
+    if (*q < '0' || *q > '9') return false;
+    while (*q >= '0' && *q <= '9') q++;
+  }
+  if (*q == 'e' || *q == 'E') {
+    q++;
+    if (*q == '+' || *q == '-') q++;
+    if (*q < '0' || *q > '9') return false;
+    while (*q >= '0' && *q <= '9') q++;
+  }
+  size_t n = (size_t)(q - p);
+  if (n == 0 || n >= 128) return false;
+  char tmp[128];
+  memcpy(tmp, p, n);
+  tmp[n] = '\0';
+  errno = 0;
+  char *endp = NULL;
+  double v = strtod(tmp, &endp);
+  if (errno == ERANGE || !endp || *endp != '\0' || !isfinite(v)) return false;
+  *out = v;
+  *pp = q;
+  return true;
+}
+
+static bool parse_report_results_for_explain(const char *data, size_t len,
+                                             tmt_explain_item **out_items, size_t *out_count,
+                                             char *err, size_t err_cap) {
+  *out_items = NULL;
+  *out_count = 0;
+  if (!data || len == 0) {
+    snprintf(err, err_cap, "empty JSON report input");
+    return false;
+  }
+  if (memchr(data, '\0', len) != NULL) {
+    snprintf(err, err_cap, "invalid JSON report (contains NUL byte)");
+    return false;
+  }
+  const char *p = data;
+  skip_json_ws(&p);
+  if (*p != '{') {
+    snprintf(err, err_cap, "invalid JSON report (expected JSON object)");
+    return false;
+  }
+  p++;
+
+  tmt_explain_item *items = NULL;
+  size_t count = 0, cap = 0;
+  bool found_results = false;
+  bool syntax_ok = false;
+
+  skip_json_ws(&p);
+  if (*p == '}') {
+    p++;
+    syntax_ok = true;
+  } else {
+    for (;;) {
+      skip_json_ws(&p);
+      if (*p != '"') break;
+      char key[64] = "";
+      if (!read_json_quoted_strict(&p, key, sizeof(key), false)) break;
+      skip_json_ws(&p);
+      if (*p != ':') break;
+      p++;
+      skip_json_ws(&p);
+      if (strcmp(key, "results") == 0) {
+        if (*p != '[') {
+          snprintf(err, err_cap, "invalid JSON report (\"results\" is not an array)");
+          free(items);
+          return false;
+        }
+        found_results = true;
+        p++;
+        skip_json_ws(&p);
+        bool arr_ok = false;
+        if (*p == ']') {
+          p++;
+          arr_ok = true;
+        } else {
+          for (;;) {
+            skip_json_ws(&p);
+            if (*p != '{') break;
+            p++;
+            tmt_explain_item it;
+            memset(&it, 0, sizeof(it));
+            bool obj_ok = false;
+            skip_json_ws(&p);
+            if (*p == '}') {
+              p++;
+              obj_ok = true;
+            } else {
+              for (;;) {
+                skip_json_ws(&p);
+                if (*p != '"') break;
+                char ikey[64] = "";
+                if (!read_json_quoted_strict(&p, ikey, sizeof(ikey), false)) break;
+                skip_json_ws(&p);
+                if (*p != ':') break;
+                p++;
+                skip_json_ws(&p);
+                if (strcmp(ikey, "id") == 0) {
+                  if (!read_json_quoted_strict(&p, it.id, sizeof(it.id), true)) break;
+                } else if (strcmp(ikey, "file") == 0) {
+                  if (!read_json_quoted_strict(&p, it.file, sizeof(it.file), true)) break;
+                } else if (strcmp(ikey, "rule") == 0) {
+                  if (!read_json_quoted_strict(&p, it.rule, sizeof(it.rule), false)) break;
+                } else if (strcmp(ikey, "original") == 0) {
+                  if (!read_json_quoted_strict(&p, it.original, sizeof(it.original), false)) break;
+                } else if (strcmp(ikey, "replacement") == 0) {
+                  if (!read_json_quoted_strict(&p, it.replacement, sizeof(it.replacement), false)) break;
+                } else if (strcmp(ikey, "enclosingFn") == 0) {
+                  if (!read_json_quoted_strict(&p, it.enclosing_fn, sizeof(it.enclosing_fn), false)) break;
+                } else if (strcmp(ikey, "sourceLine") == 0) {
+                  if (!read_json_quoted_strict(&p, it.source_line, sizeof(it.source_line), false)) break;
+                } else if (strcmp(ikey, "verdict") == 0) {
+                  if (!read_json_quoted_strict(&p, it.verdict, sizeof(it.verdict), false)) break;
+                } else if (strcmp(ikey, "evidence") == 0) {
+                  if (!read_json_quoted_strict(&p, it.evidence, sizeof(it.evidence), false)) break;
+                } else if (strcmp(ikey, "detail") == 0) {
+                  if (!read_json_quoted_strict(&p, it.detail, sizeof(it.detail), false)) break;
+                } else if (strcmp(ikey, "line") == 0) {
+                  int64_t v = 0;
+                  if (!parse_json_int64_strict(&p, &v) || v < 1 || v > 4294967295LL) break;
+                  it.line = (uint32_t)v;
+                } else if (strcmp(ikey, "column") == 0) {
+                  int64_t v = 0;
+                  if (!parse_json_int64_strict(&p, &v) || v < 1 || v > 4294967295LL) break;
+                  it.column = (uint32_t)v;
+                } else if (strcmp(ikey, "witness") == 0) {
+                  if (!parse_json_int64_strict(&p, &it.witness)) break;
+                  it.has_witness = true;
+                } else if (strcmp(ikey, "synthesizedThreshold") == 0) {
+                  if (!parse_json_int64_strict(&p, &it.threshold)) break;
+                  it.has_threshold = true;
+                } else if (strcmp(ikey, "durationMs") == 0) {
+                  if (!parse_json_double_strict(&p, &it.duration_ms) || it.duration_ms < 0.0) break;
+                } else if (strcmp(ikey, "proofPassed") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.proof_passed = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.proof_passed = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "testRan") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.test_ran = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.test_ran = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "testFailed") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.test_failed = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.test_failed = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "suppressed") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.suppressed = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.suppressed = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "graceExited") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.grace_exited = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.grace_exited = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "graceEscalated") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.grace_escalated = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.grace_escalated = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "ignoredKillable") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.ignored_killable = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.ignored_killable = false; p += 5; }
+                  else break;
+                } else if (strcmp(ikey, "infraError") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.infra_error = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.infra_error = false; p += 5; }
+                  else break;
+                } else {
+                  if (!skip_json_value(&p)) break;
+                }
+                skip_json_ws(&p);
+                if (*p == '}') { p++; obj_ok = true; break; }
+                if (*p != ',') break;
+                p++;
+              }
+            }
+            if (!obj_ok) break;
+            if (count >= 65536) {
+              snprintf(err, err_cap, "JSON report exceeds 65536 results limit");
+              free(items);
+              return false;
+            }
+            if (count >= cap) {
+              size_t ncap = cap ? cap * 2 : 64;
+              tmt_explain_item *ni = (tmt_explain_item *)realloc(items, ncap * sizeof(*ni));
+              if (!ni) {
+                snprintf(err, err_cap, "out of memory parsing JSON report");
+                free(items);
+                return false;
+              }
+              items = ni;
+              cap = ncap;
+            }
+            items[count++] = it;
+            skip_json_ws(&p);
+            if (*p == ']') { p++; arr_ok = true; break; }
+            if (*p != ',') break;
+            p++;
+          }
+        }
+        if (!arr_ok) break;
+      } else {
+        if (!skip_json_value(&p)) break;
+      }
+      skip_json_ws(&p);
+      if (*p == '}') { p++; syntax_ok = true; break; }
+      if (*p != ',') break;
+      p++;
+    }
+  }
+  if (syntax_ok) {
+    skip_json_ws(&p);
+    if (*p != '\0') syntax_ok = false;
+  }
+  if (!syntax_ok) {
+    snprintf(err, err_cap, "invalid JSON report (malformed JSON)");
+    free(items);
+    return false;
+  }
+  if (!found_results) {
+    snprintf(err, err_cap, "invalid JSON report (missing \"results\" array)");
+    free(items);
+    return false;
+  }
+  *out_items = items;
+  *out_count = count;
+  return true;
+}
+
+static const char *explain_guidance(const tmt_explain_item *it) {
+  if (strcmp(it->verdict, "proof_killed") == 0) {
+    return "F* typechecker/SMT rejected this mutation; specification already protects this site.";
+  }
+  if (strcmp(it->verdict, "spec_gap") == 0) {
+    return it->test_failed
+      ? "F* proof accepted the mutant (though Layer 2 tests caught it). Strengthen `ensures` / refinement types."
+      : "F* proof accepted the mutant. Strengthen `ensures` / refinement types or add a Layer 2 test.";
+  }
+  if (strcmp(it->verdict, "input_gap") == 0) {
+    return "Both F* proof and Layer 2 tests accepted the mutant. Add a test case exercising the missing boundary witness.";
+  }
+  if (strcmp(it->verdict, "assertion_gap") == 0) {
+    return "Runtime trace diverged at this site yet tests still passed. Add an assertion on the affected behavior.";
+  }
+  if (strcmp(it->verdict, "survived") == 0) {
+    return "Both F* proof and Layer 2 tests accepted the mutant. Strengthen the specification or add a targeted test.";
+  }
+  if (strcmp(it->verdict, "unreached") == 0) {
+    return "No test executed this site during baseline tracing. Add test coverage or exclude unreachable code.";
+  }
+  if (strcmp(it->verdict, "timeout") == 0) {
+    return "Verification or test timed out. Increase `--timeout` / `--z3rlimit` or inspect solver/test performance.";
+  }
+  if (strcmp(it->verdict, "ignored") == 0) {
+    return it->ignored_killable
+      ? "Suppressed via `tmt:ignore`, but `--audit-ignores` found it is killable (consider removing the ignore)."
+      : "Suppressed via `tmt:ignore`.";
+  }
+  return "Inspect the mutated site and decide whether to strengthen proof/tests or suppress as equivalent.";
+}
+
+int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t json_len,
+                          const char *query, FILE *out, FILE *err_out) {
+  if (!query || !query[0]) {
+    if (err_out) fprintf(err_out, "error: explain requires a finding ID or FILE:LINE[:COL] query\n");
+    return 1;
+  }
+  if (cfg && (cfg->format == TMT_FMT_SARIF || cfg->format == TMT_FMT_JSONL)) {
+    if (err_out) fprintf(err_out, "error: explain supports --format text|json|markdown\n");
+    return 1;
+  }
+
+  tmt_explain_item *items = NULL;
+  size_t count = 0;
+  char err[256] = "";
+  if (!parse_report_results_for_explain(json_data, json_len, &items, &count, err, sizeof(err))) {
+    if (err_out) fprintf(err_out, "error: %s\n", err);
+    return 1;
+  }
+
+  /* Resolution priority: 1) exact id, 2) exact file:line:col, 3) exact file:line, 4) unique id prefix */
+  size_t matched_idx = count;
+  size_t match_count = 0;
+
+  /* 1. Exact ID match */
+  for (size_t i = 0; i < count; i++) {
+    if (strcmp(items[i].id, query) == 0) {
+      matched_idx = i;
+      match_count = 1;
+      break;
+    }
+  }
+
+  /* 2. Exact file:line:col match */
+  if (match_count == 0) {
+    for (size_t i = 0; i < count; i++) {
+      char site_col[TMT_MAX_PATH + 32];
+      snprintf(site_col, sizeof(site_col), "%s:%u:%u", items[i].file, items[i].line, items[i].column);
+      if (strcmp(site_col, query) == 0) {
+        if (match_count == 0) matched_idx = i;
+        match_count++;
+      }
+    }
+    if (match_count > 1) {
+      if (err_out) {
+        fprintf(err_out, "error: ambiguous location '%s' matched %zu findings; specify an exact ID:\n", query, match_count);
+        size_t shown = 0;
+        for (size_t i = 0; i < count && shown < 5; i++) {
+          char site_col[TMT_MAX_PATH + 32];
+          snprintf(site_col, sizeof(site_col), "%s:%u:%u", items[i].file, items[i].line, items[i].column);
+          if (strcmp(site_col, query) == 0) {
+            fprintf(err_out, "  %s  %s  `%s` -> `%s` (%s)\n",
+                    items[i].id, items[i].rule, items[i].original, items[i].replacement, items[i].verdict);
+            shown++;
+          }
+        }
+      }
+      free(items);
+      return 1;
+    }
+  }
+
+  /* 3. Exact file:line match */
+  if (match_count == 0) {
+    for (size_t i = 0; i < count; i++) {
+      char site_line[TMT_MAX_PATH + 32];
+      snprintf(site_line, sizeof(site_line), "%s:%u", items[i].file, items[i].line);
+      if (strcmp(site_line, query) == 0) {
+        if (match_count == 0) matched_idx = i;
+        match_count++;
+      }
+    }
+    if (match_count > 1) {
+      if (err_out) {
+        fprintf(err_out, "error: ambiguous location '%s' matched %zu findings; specify FILE:LINE:COL or exact ID:\n",
+                query, match_count);
+        size_t shown = 0;
+        for (size_t i = 0; i < count && shown < 5; i++) {
+          char site_line[TMT_MAX_PATH + 32];
+          snprintf(site_line, sizeof(site_line), "%s:%u", items[i].file, items[i].line);
+          if (strcmp(site_line, query) == 0) {
+            fprintf(err_out, "  %s  %s:%u:%u  %s  `%s` -> `%s` (%s)\n",
+                    items[i].id, items[i].file, items[i].line, items[i].column,
+                    items[i].rule, items[i].original, items[i].replacement, items[i].verdict);
+            shown++;
+          }
+        }
+      }
+      free(items);
+      return 1;
+    }
+  }
+
+  /* 4. Unique ID prefix match */
+  if (match_count == 0) {
+    size_t qlen = strlen(query);
+    for (size_t i = 0; i < count; i++) {
+      if (strncmp(items[i].id, query, qlen) == 0) {
+        if (match_count == 0) matched_idx = i;
+        match_count++;
+      }
+    }
+    if (match_count > 1) {
+      if (err_out) {
+        fprintf(err_out, "error: ambiguous ID prefix '%s' matched %zu findings:\n", query, match_count);
+        size_t shown = 0;
+        for (size_t i = 0; i < count && shown < 5; i++) {
+          if (strncmp(items[i].id, query, qlen) == 0) {
+            fprintf(err_out, "  %s  %s:%u:%u  %s\n",
+                    items[i].id, items[i].file, items[i].line, items[i].column, items[i].verdict);
+            shown++;
+          }
+        }
+      }
+      free(items);
+      return 1;
+    }
+  }
+
+  if (match_count == 0 || matched_idx >= count) {
+    if (err_out) fprintf(err_out, "error: no finding matching '%s' in report (%zu results searched)\n", query, count);
+    free(items);
+    return 1;
+  }
+
+  const tmt_explain_item *it = &items[matched_idx];
+  const char *source_line = it->source_line;
+  char ignore_hint[160];
+  format_ignore_hint(it->rule, it->column, it->replacement, ignore_hint, sizeof(ignore_hint));
+  const char *guidance = explain_guidance(it);
+
+  tmt_format fmt = cfg ? cfg->format : TMT_FMT_TEXT;
+  if (fmt == TMT_FMT_JSON) {
+    fprintf(out, "{\n  \"id\": ");
+    json_escape(out, it->id);
+    fprintf(out, ",\n  \"verdict\": ");
+    json_escape(out, it->verdict);
+    fprintf(out, ",\n  \"file\": ");
+    json_escape(out, it->file);
+    fprintf(out, ",\n  \"line\": %u,\n  \"column\": %u,\n  \"rule\": ", it->line, it->column);
+    json_escape(out, it->rule);
+    fprintf(out, ",\n  \"original\": ");
+    json_escape(out, it->original);
+    fprintf(out, ",\n  \"replacement\": ");
+    json_escape(out, it->replacement);
+    if (it->enclosing_fn[0]) {
+      fprintf(out, ",\n  \"enclosingFn\": ");
+      json_escape(out, it->enclosing_fn);
+    }
+    if (source_line[0]) {
+      fprintf(out, ",\n  \"sourceLine\": ");
+      json_escape(out, source_line);
+    }
+    fprintf(out, ",\n  \"proofPassed\": %s,\n  \"testRan\": %s,\n  \"testFailed\": %s,\n  \"suppressed\": %s,\n  \"durationMs\": %.2f",
+            it->proof_passed ? "true" : "false",
+            it->test_ran ? "true" : "false",
+            it->test_failed ? "true" : "false",
+            it->suppressed ? "true" : "false",
+            it->duration_ms);
+    if (it->evidence[0]) {
+      fprintf(out, ",\n  \"evidence\": ");
+      json_escape(out, it->evidence);
+    }
+    if (it->has_witness) {
+      fprintf(out, ",\n  \"witness\": %lld", (long long)it->witness);
+    }
+    if (it->has_threshold) {
+      fprintf(out, ",\n  \"synthesizedThreshold\": %lld", (long long)it->threshold);
+    }
+    if (it->detail[0]) {
+      fprintf(out, ",\n  \"detail\": ");
+      json_escape(out, it->detail);
+    }
+    fprintf(out, ",\n  \"guidance\": ");
+    json_escape(out, guidance);
+    fprintf(out, ",\n  \"ignoreDirective\": ");
+    json_escape(out, ignore_hint);
+    fprintf(out, "\n}\n");
+  } else if (fmt == TMT_FMT_MARKDOWN) {
+    fputs("# Finding ", out);
+    md_code_span(out, it->id);
+    fputs("\n\n- **Verdict:** ", out);
+    md_code_span(out, it->verdict);
+    fprintf(out, "%s\n", it->suppressed ? " (suppressed by baseline)" : "");
+    char loc_buf[TMT_MAX_PATH + 32];
+    snprintf(loc_buf, sizeof(loc_buf), "%s:%u:%u", it->file, it->line, it->column);
+    fputs("- **Location:** ", out);
+    md_code_span(out, loc_buf);
+    if (it->enclosing_fn[0]) {
+      fputs(" in ", out);
+      md_code_span(out, it->enclosing_fn);
+    }
+    fputs("\n- **Rule:** ", out);
+    md_code_span(out, it->rule);
+    fputs("\n- **Mutation:** ", out);
+    md_code_span(out, it->original);
+    fputs(" -> ", out);
+    md_code_span(out, it->replacement);
+    fputc('\n', out);
+    if (source_line[0]) {
+      fputs("- **Source:** ", out);
+      md_code_span(out, source_line);
+      fputc('\n', out);
+    }
+    fprintf(out, "- **Proof passed:** `%s` | **Test ran:** `%s` | **Test failed:** `%s` | **Duration:** %.1fms\n",
+            it->proof_passed ? "true" : "false",
+            it->test_ran ? "true" : "false",
+            it->test_failed ? "true" : "false",
+            it->duration_ms);
+    if (it->evidence[0]) {
+      fputs("- **Evidence:** ", out);
+      md_code_span(out, it->evidence);
+      fputc('\n', out);
+    }
+    if (it->has_witness) fprintf(out, "- **Missing witness input:** `%lld`\n", (long long)it->witness);
+    if (it->has_threshold) fprintf(out, "- **Synthesized threshold:** `%lld`\n", (long long)it->threshold);
+    if (it->detail[0]) {
+      fputs("- **Detail:** ", out);
+      md_escape_text(out, it->detail);
+      fputc('\n', out);
+    }
+    fprintf(out, "- **Next step:** %s\n", guidance);
+    fputs("- **Suppress if equivalent:** ", out);
+    md_code_span(out, ignore_hint);
+    fputc('\n', out);
+  } else {
+    fprintf(out, "Finding:   %s\n", it->id);
+    fprintf(out, "Verdict:   %s%s\n", it->verdict, it->suppressed ? " (suppressed by baseline)" : "");
+    fprintf(out, "Location:  %s:%u:%u", it->file, it->line, it->column);
+    if (it->enclosing_fn[0]) fprintf(out, "  (fn %s)", it->enclosing_fn);
+    fprintf(out, "\n");
+    fprintf(out, "Rule:      %s\n", it->rule);
+    fprintf(out, "Mutation:  `%s` -> `%s`\n", it->original, it->replacement);
+    if (source_line[0]) {
+      fprintf(out, "Source:    %s\n", source_line);
+    }
+    fprintf(out, "Oracle:    proofPassed=%s, testRan=%s, testFailed=%s (%.1fms)\n",
+            it->proof_passed ? "true" : "false",
+            it->test_ran ? "true" : "false",
+            it->test_failed ? "true" : "false",
+            it->duration_ms);
+    if (it->evidence[0]) fprintf(out, "Evidence:  %s\n", it->evidence);
+    if (it->has_witness) fprintf(out, "Witness:   %lld\n", (long long)it->witness);
+    if (it->has_threshold) fprintf(out, "Threshold: %lld\n", (long long)it->threshold);
+    if (it->detail[0]) fprintf(out, "Detail:    %s\n", it->detail);
+    fprintf(out, "Guidance:  %s\n", guidance);
+    fprintf(out, "Ignore:    %s\n", ignore_hint);
+  }
+
+  free(items);
+  return 0;
 }

@@ -1787,6 +1787,403 @@ static void test_v090_dogfood_fixes(const char *pict_tsv) {
   printf("PASS: PICT v090-dogfood (%d rows + working-tree drift detection + --clean-created + security regressions)\n", rows);
 }
 
+static void test_v100_dogfood_fixes(const char *tsv_path) {
+  FILE *fp = fopen(tsv_path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  int rows = 0;
+
+  while (fgets(line, sizeof(line), fp)) {
+    char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '\0' || *p == '\n' || *p == '\r') continue;
+    char *nl = strpbrk(p, "\r\n");
+    if (nl) *nl = '\0';
+
+    char *cols[4] = {0};
+    int nc = 0;
+    char *tok = p;
+    while (nc < 4 && tok) {
+      cols[nc++] = tok;
+      char *tab = strchr(tok, '\t');
+      if (tab) { *tab = '\0'; tok = tab + 1; }
+      else tok = NULL;
+    }
+    assert(nc == 4);
+    const char *feat = cols[0];
+    const char *fmt_s = cols[1];
+    const char *state_s = cols[2];
+    const char *input_s = cols[3];
+    rows++;
+
+    if (strcmp(feat, "UnusedIgnoreHint") == 0) {
+      const char *src =
+        "module HintDemo\n"
+        "let f (x: int) : bool =\n"
+        "  x >= 10 // tmt:ignore[boolean-op-swap] wrong rule\n"
+        "let g (x: int) : int = x // tmt:ignore no candidates here\n";
+      TmtPulseTypes_candidate cands[64];
+      uint32_t cnt = TmtPulseExtractor_extract_fst((uint8_t *)src, (uint32_t)strlen(src),
+                                                   cands, 64, false, false);
+      tmt_file_index idx;
+      assert(tmt_file_index_build(&idx, src, strlen(src)));
+      const char *tmp = "build/test_v100_unused.txt";
+      FILE *ef = fopen(tmp, "wb");
+      assert(ef != NULL);
+      size_t w = tmt_warn_unused_ignore_directives(&idx, "HintDemo.fst", cands, cnt, src, strlen(src), ef);
+      fclose(ef);
+      size_t elen = 0;
+      char *ebuf = tmt_read_file(tmp, &elen);
+      assert(ebuf != NULL);
+      if (strcmp(state_s, "Normal") == 0) {
+        assert(w == 2);
+        assert(strstr(ebuf, "available on line 3:") != NULL);
+        assert(strstr(ebuf, "infix-cmp-boundary@5:>") != NULL);
+      } else {
+        assert(strstr(ebuf, "HintDemo.fst:4: unused tmt:ignore directive (matched 0 mutation candidates)\n") != NULL);
+      }
+      free(ebuf);
+      remove(tmp);
+      tmt_file_index_free(&idx);
+    } else if (strcmp(feat, "OptionTypo") == 0) {
+      tmt_config_init(cfg);
+      char err[256] = "";
+      if (strcmp(state_s, "Normal") == 0) {
+        char *argv[] = {"tmfstar", "--fail-on-gap", "a.fst"};
+        assert(!tmt_config_parse_args(cfg, 3, argv, err, sizeof(err)));
+        assert(strstr(err, "Did you mean '--fail-on-gaps'?") != NULL);
+      } else {
+        char *argv[] = {"tmfstar", "--format"};
+        assert(!tmt_config_parse_args(cfg, 2, argv, err, sizeof(err)));
+        assert(strstr(err, "requires a value") != NULL);
+      }
+    } else if (strcmp(feat, "MarkdownReport") == 0) {
+      tmt_config_init(cfg);
+      cfg->format = TMT_FMT_MARKDOWN;
+      cfg->verbose = (strcmp(state_s, "VerboseSuppressed") == 0);
+      tmt_trial_result items[2];
+      memset(items, 0, sizeof(items));
+      snprintf(items[0].mutant.finding_id, sizeof(items[0].mutant.finding_id), "tmt-1111111111111111");
+      snprintf(items[0].mutant.file, sizeof(items[0].mutant.file), "A.fst");
+      items[0].mutant.cand.edit.line = 10;
+      items[0].mutant.cand.edit.col = 7;
+      items[0].mutant.cand.rule_id = 1;
+      snprintf(items[0].mutant.original_text, sizeof(items[0].mutant.original_text), "gte");
+      snprintf(items[0].mutant.replacement_text, sizeof(items[0].mutant.replacement_text), "gt");
+      items[0].verdict = 2; /* spec_gap */
+      items[0].proof_passed = true;
+      if (strcmp(state_s, "VerboseSuppressed") == 0) {
+        items[0].suppressed_by_baseline = true;
+      }
+
+      snprintf(items[1].mutant.finding_id, sizeof(items[1].mutant.finding_id), "tmt-2222222222222222");
+      snprintf(items[1].mutant.file, sizeof(items[1].mutant.file), "B.fst");
+      items[1].mutant.cand.edit.line = 20;
+      items[1].mutant.cand.edit.col = 4;
+      items[1].mutant.cand.rule_id = 2;
+      snprintf(items[1].mutant.original_text, sizeof(items[1].mutant.original_text), ">=");
+      snprintf(items[1].mutant.replacement_text, sizeof(items[1].mutant.replacement_text), ">");
+      items[1].verdict = 1; /* proof_killed */
+      if (strcmp(state_s, "Incomplete") == 0) {
+        items[1].unevaluated = true;
+      }
+
+      tmt_result_list rl = { items, 2, 2 };
+      tmt_report_meta meta;
+      memset(&meta, 0, sizeof(meta));
+      tmt_baseline_timing bt;
+      memset(&bt, 0, sizeof(bt));
+      if (strcmp(state_s, "BaselineFailed") == 0) {
+        meta.baseline_failed = true;
+        snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "fstar");
+        snprintf(meta.baseline_error, sizeof(meta.baseline_error), "baseline failed");
+        snprintf(bt.file, sizeof(bt.file), "A.fst");
+        bt.duration_ms = 1200.0;
+        snprintf(bt.status, sizeof(bt.status), "failed");
+        meta.baseline_timings = &bt;
+        meta.baseline_timing_count = 1;
+      } else if (strcmp(state_s, "Incomplete") == 0) {
+        meta.incomplete = true;
+        meta.unevaluated_count = 1;
+      }
+
+      const char *tmp = "build/test_v100_md.md";
+      FILE *mf = fopen(tmp, "wb");
+      assert(mf != NULL);
+      tmt_report_emit_ex(cfg, &rl, &meta, mf);
+      fclose(mf);
+      size_t mlen = 0;
+      char *mbuf = tmt_read_file(tmp, &mlen);
+      assert(mbuf != NULL);
+      if (strcmp(state_s, "BaselineFailed") == 0) {
+        assert(strstr(mbuf, "Baseline Failed") != NULL);
+        assert(strstr(mbuf, "| `A.fst` | 1.2s | failed |") != NULL);
+      } else if (strcmp(state_s, "Incomplete") == 0) {
+        assert(strstr(mbuf, "Incomplete run:") != NULL);
+        assert(strstr(mbuf, "| Unevaluated | 1 |") != NULL);
+      } else if (strcmp(state_s, "VerboseSuppressed") == 0) {
+        assert(strstr(mbuf, "**SUPPRESSED**") != NULL);
+        assert(strstr(mbuf, "| Suppressed (baseline) | 1 |") != NULL);
+      } else {
+        assert(strstr(mbuf, "## Per-File Summary") != NULL);
+        assert(strstr(mbuf, "// tmt:ignore[mach-cmp-boundary@7:gt] equivalent") != NULL);
+      }
+      free(mbuf);
+      remove(tmp);
+    } else if (strcmp(feat, "PerFileAndUnreached") == 0) {
+      tmt_config_init(cfg);
+      cfg->format = (strcmp(fmt_s, "Markdown") == 0) ? TMT_FMT_MARKDOWN : TMT_FMT_TEXT;
+      cfg->verbose = (strcmp(state_s, "VerboseSuppressed") == 0);
+      tmt_trial_result items[3];
+      memset(items, 0, sizeof(items));
+      for (int k = 0; k < 2; k++) {
+        snprintf(items[k].mutant.finding_id, sizeof(items[k].mutant.finding_id), "tmt-unr%d", k);
+        snprintf(items[k].mutant.file, sizeof(items[k].mutant.file), "Dead.fst");
+        items[k].mutant.cand.edit.line = (uint32_t)(10 + k);
+        items[k].mutant.cand.edit.col = 3;
+        items[k].mutant.cand.rule_id = 2;
+        snprintf(items[k].mutant.original_text, sizeof(items[k].mutant.original_text), ">=");
+        snprintf(items[k].mutant.replacement_text, sizeof(items[k].mutant.replacement_text), ">");
+        items[k].verdict = 6; /* unreached */
+      }
+      snprintf(items[2].mutant.finding_id, sizeof(items[2].mutant.finding_id), "tmt-live1");
+      snprintf(items[2].mutant.file, sizeof(items[2].mutant.file), "Live.fst");
+      items[2].mutant.cand.edit.line = 5;
+      items[2].mutant.cand.edit.col = 3;
+      items[2].mutant.cand.rule_id = 2;
+      snprintf(items[2].mutant.original_text, sizeof(items[2].mutant.original_text), ">=");
+      snprintf(items[2].mutant.replacement_text, sizeof(items[2].mutant.replacement_text), ">");
+      items[2].verdict = 2;
+      items[2].suppressed_by_baseline = true;
+
+      tmt_result_list rl = { items, 3, 3 };
+      const char *tmp = "build/test_v100_pf.txt";
+      FILE *pf = fopen(tmp, "wb");
+      assert(pf != NULL);
+      tmt_report_emit_ex(cfg, &rl, NULL, pf);
+      fclose(pf);
+      size_t plen = 0;
+      char *pbuf = tmt_read_file(tmp, &plen);
+      assert(pbuf != NULL);
+      if (cfg->verbose) {
+        assert(strstr(pbuf, "SUPPRESSED") != NULL);
+        assert(strstr(pbuf, "consider --exclude") == NULL && strstr(pbuf, "consider `--exclude`") == NULL);
+      } else {
+        assert(strstr(pbuf, "2 unreached edits") != NULL);
+        if (cfg->format == TMT_FMT_TEXT) {
+          assert(strstr(pbuf, "Per-file summary:") != NULL);
+        } else {
+          assert(strstr(pbuf, "## Unreached Files") != NULL);
+        }
+      }
+      free(pbuf);
+      remove(tmp);
+    } else if (strcmp(feat, "ExplainQuery") == 0) {
+      tmt_config_init(cfg);
+      if (strcmp(fmt_s, "Json") == 0) cfg->format = TMT_FMT_JSON;
+      else if (strcmp(fmt_s, "Markdown") == 0) cfg->format = TMT_FMT_MARKDOWN;
+      else cfg->format = TMT_FMT_TEXT;
+
+      const char *rep =
+        "{\"schemaVersion\":1,\"results\":["
+        "{\"id\":\"tmt-aaaa111122223333\",\"file\":\"fixtures/ThresholdDemo.fst\",\"line\":10,\"column\":7,"
+        "\"rule\":\"mach-cmp-boundary/v1\",\"original\":\"gte\",\"replacement\":\"gt\",\"enclosingFn\":\"is_adult_weak\","
+        "\"verdict\":\"input_gap\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false,\"suppressed\":false,"
+        "\"durationMs\":42.5,\"witness\":18,\"synthesizedThreshold\":18,\"detail\":\"F* proof accepted mutant\"},"
+        "{\"id\":\"tmt-aaaa999988887777\",\"file\":\"fixtures/ThresholdDemo.fst\",\"line\":10,\"column\":15,"
+        "\"rule\":\"int-literal-threshold/v1\",\"original\":\"18ul\",\"replacement\":\"17ul\",\"enclosingFn\":\"is_adult_weak\","
+        "\"verdict\":\"spec_gap\",\"proofPassed\":true,\"testRan\":false,\"testFailed\":false,\"suppressed\":false,\"durationMs\":10.0}"
+        "]}";
+
+      const char *out_p = "build/test_v100_exp_out.txt";
+      const char *err_p = "build/test_v100_exp_err.txt";
+      FILE *of = fopen(out_p, "wb");
+      FILE *ef = fopen(err_p, "wb");
+      assert(of && ef);
+      if (strcmp(state_s, "AmbiguousOrError") == 0) {
+        int rc1 = tmt_explain_from_json(cfg, rep, strlen(rep), "tmt-aaaa", of, ef);
+        int rc2 = tmt_explain_from_json(cfg, rep, strlen(rep), "fixtures/ThresholdDemo.fst:10", of, ef);
+        int rc3 = tmt_explain_from_json(cfg, rep, strlen(rep), "tmt-nope", of, ef);
+        assert(rc1 == 1 && rc2 == 1 && rc3 == 1);
+      } else {
+        const char *q = (strcmp(input_s, "StdinPipe") == 0) ? "fixtures/ThresholdDemo.fst:10:7" : "tmt-aaaa1111";
+        int rc = tmt_explain_from_json(cfg, rep, strlen(rep), q, of, ef);
+        assert(rc == 0);
+      }
+      fclose(of);
+      fclose(ef);
+      size_t olen = 0, elen = 0;
+      char *obuf = tmt_read_file(out_p, &olen);
+      char *ebuf = tmt_read_file(err_p, &elen);
+      assert(obuf && ebuf);
+      if (strcmp(state_s, "AmbiguousOrError") == 0) {
+        assert(strstr(ebuf, "ambiguous ID prefix") != NULL);
+        assert(strstr(ebuf, "ambiguous location") != NULL);
+        assert(strstr(ebuf, "no finding matching") != NULL);
+      } else {
+        assert(strstr(obuf, "tmt-aaaa111122223333") != NULL);
+        assert(strstr(obuf, "// tmt:ignore[mach-cmp-boundary@7:gt] equivalent") != NULL);
+        assert(strstr(obuf, "18") != NULL);
+      }
+      free(obuf);
+      free(ebuf);
+      remove(out_p);
+      remove(err_p);
+    } else if (strcmp(feat, "ListPriorKilled") == 0) {
+      /* Verify stream reader helper handles full reads and overflow cap cleanly */
+      const char *tmp = "build/test_v100_stream.txt";
+      assert(tmt_write_file(tmp, "{\"results\":[]}", 14));
+      FILE *sf = fopen(tmp, "rb");
+      assert(sf != NULL);
+      size_t slen = 0;
+      bool ov = false;
+      char *sbuf = tmt_read_stream_all(sf, 64, &slen, &ov);
+      fclose(sf);
+      assert(sbuf != NULL && slen == 14 && !ov);
+      free(sbuf);
+      sf = fopen(tmp, "rb");
+      assert(sf != NULL);
+      sbuf = tmt_read_stream_all(sf, 8, &slen, &ov);
+      fclose(sf);
+      assert(sbuf == NULL && ov);
+      remove(tmp);
+    }
+  }
+  fclose(fp);
+  assert(rows >= 21);
+
+  /* Regression tests for Codex 6.2 Sol & 6.1 Terra review findings */
+  {
+    /* 1. durationMs overflow/negative and line/column 0/uint32 overflow rejected */
+    tmt_config_init(cfg);
+    cfg->format = TMT_FMT_JSON;
+    const char *bad_dur = "{\"results\":[{\"id\":\"tmt-bad1\",\"durationMs\":1e999}]}";
+    const char *neg_dur = "{\"results\":[{\"id\":\"tmt-bad1n\",\"durationMs\":-1}]}";
+    const char *bad_line = "{\"results\":[{\"id\":\"tmt-bad2\",\"line\":4294967297,\"column\":1}]}";
+    const char *zero_line = "{\"results\":[{\"id\":\"tmt-bad2z\",\"line\":0,\"column\":1}]}";
+    const char *bad_col = "{\"results\":[{\"id\":\"tmt-bad3\",\"line\":1,\"column\":4294967297}]}";
+    const char *zero_col = "{\"results\":[{\"id\":\"tmt-bad3z\",\"line\":1,\"column\":0}]}";
+    const char *out_p = "build/test_v100_reg_out.txt";
+    const char *err_p = "build/test_v100_reg_err.txt";
+    FILE *of = fopen(out_p, "wb");
+    FILE *ef = fopen(err_p, "wb");
+    assert(of && ef);
+    assert(tmt_explain_from_json(cfg, bad_dur, strlen(bad_dur), "tmt-bad1", of, ef) == 1);
+    assert(tmt_explain_from_json(cfg, neg_dur, strlen(neg_dur), "tmt-bad1n", of, ef) == 1);
+    assert(tmt_explain_from_json(cfg, bad_line, strlen(bad_line), "tmt-bad2", of, ef) == 1);
+    assert(tmt_explain_from_json(cfg, zero_line, strlen(zero_line), "tmt-bad2z", of, ef) == 1);
+    assert(tmt_explain_from_json(cfg, bad_col, strlen(bad_col), "tmt-bad3", of, ef) == 1);
+    assert(tmt_explain_from_json(cfg, zero_col, strlen(zero_col), "tmt-bad3z", of, ef) == 1);
+    /* Oversized file path (>= 1024 bytes) in JSON report must be rejected rather than truncated */
+    char over_file_json[1280];
+    char over_path[1040];
+    memset(over_path, 'x', 1030);
+    over_path[1030] = '\0';
+    snprintf(over_file_json, sizeof(over_file_json),
+             "{\"results\":[{\"id\":\"tmt-over\",\"file\":\"%s\",\"line\":1,\"column\":1}]}", over_path);
+    assert(tmt_explain_from_json(cfg, over_file_json, strlen(over_file_json), "tmt-over", of, ef) == 1);
+    fclose(of);
+    fclose(ef);
+    size_t olen = 0;
+    char *obuf = tmt_read_file(out_p, &olen);
+    assert(obuf && olen == 0);
+    free(obuf);
+    remove(out_p);
+    remove(err_p);
+
+    /* 2. explain does NOT disclose local files from untrusted report paths */
+    const char *lfi_rep =
+      "{\"results\":[{\"id\":\"tmt-lfi1\",\"file\":\"Makefile\",\"line\":1,\"column\":1,"
+      "\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\","
+      "\"verdict\":\"spec_gap\",\"proofPassed\":true,\"testRan\":false,\"testFailed\":false,\"durationMs\":1.0}]}";
+    of = fopen(out_p, "wb");
+    ef = fopen(err_p, "wb");
+    assert(of && ef);
+    assert(tmt_explain_from_json(cfg, lfi_rep, strlen(lfi_rep), "tmt-lfi1", of, ef) == 0);
+    fclose(of);
+    fclose(ef);
+    obuf = tmt_read_file(out_p, &olen);
+    assert(obuf && strstr(obuf, "sourceLine") == NULL && strstr(obuf, "CC ?=") == NULL);
+    free(obuf);
+    remove(out_p);
+    remove(err_p);
+
+    /* 3. Long path (>255 bytes) in explain query works; >1055 bytes rejected */
+    char long_q[400];
+    memset(long_q, 'a', 300);
+    snprintf(long_q + 300, sizeof(long_q) - 300, "/M.fst:10:5");
+    tmt_config_init(cfg);
+    char perr[256] = "";
+    char *argv_ok[] = {"tmfstar", "explain", long_q};
+    assert(tmt_config_parse_args(cfg, 3, argv_ok, perr, sizeof(perr)));
+    assert(strcmp(cfg->explain_query, long_q) == 0);
+
+    char too_long_q[1200];
+    memset(too_long_q, 'b', 1100);
+    too_long_q[1100] = '\0';
+    tmt_config_init(cfg);
+    char *argv_bad[] = {"tmfstar", "explain", too_long_q};
+    assert(!tmt_config_parse_args(cfg, 3, argv_bad, perr, sizeof(perr)));
+    assert(strstr(perr, "maximum length") != NULL);
+
+    /* 4. Preceding-line unused tmt:ignore does not suggest candidates shadowed by same-line tmt:ignore */
+    const char *shad_src =
+      "module Shad\n"
+      "// tmt:ignore[boolean-op-swap] shadowed\n"
+      "let f (x: int) : bool = x >= 10 // tmt:ignore[infix-cmp-boundary] same line\n";
+    TmtPulseTypes_candidate scands[32];
+    uint32_t scnt = TmtPulseExtractor_extract_fst((uint8_t *)shad_src, (uint32_t)strlen(shad_src),
+                                                  scands, 32, false, false);
+    tmt_file_index sidx;
+    assert(tmt_file_index_build(&sidx, shad_src, strlen(shad_src)));
+    ef = fopen(err_p, "wb");
+    assert(ef != NULL);
+    size_t sw = tmt_warn_unused_ignore_directives(&sidx, "Shad.fst", scands, scnt, shad_src, strlen(shad_src), ef);
+    fclose(ef);
+    assert(sw == 1);
+    size_t elen = 0;
+    char *ebuf = tmt_read_file(err_p, &elen);
+    assert(ebuf != NULL);
+    assert(strstr(ebuf, "available on line 3:") == NULL);
+    free(ebuf);
+    remove(err_p);
+    tmt_file_index_free(&sidx);
+
+    /* 5. Mixed proof_killed + 2 unreached file is NOT aggregated into consider --exclude */
+    tmt_config_init(cfg);
+    cfg->format = TMT_FMT_TEXT;
+    tmt_trial_result mitems[3];
+    memset(mitems, 0, sizeof(mitems));
+    for (int k = 0; k < 3; k++) {
+      snprintf(mitems[k].mutant.finding_id, sizeof(mitems[k].mutant.finding_id), "tmt-m%d", k);
+      snprintf(mitems[k].mutant.file, sizeof(mitems[k].mutant.file), "Mixed.fst");
+      mitems[k].mutant.cand.edit.line = (uint32_t)(5 + k);
+      mitems[k].mutant.cand.edit.col = 3;
+      mitems[k].mutant.cand.rule_id = 2;
+      snprintf(mitems[k].mutant.original_text, sizeof(mitems[k].mutant.original_text), ">=");
+      snprintf(mitems[k].mutant.replacement_text, sizeof(mitems[k].mutant.replacement_text), ">");
+      mitems[k].verdict = (k == 0) ? 1 : 6; /* 1 proof_killed, 2 unreached */
+    }
+    tmt_result_list mrl = { mitems, 3, 3 };
+    of = fopen(out_p, "wb");
+    assert(of != NULL);
+    tmt_report_emit_ex(cfg, &mrl, NULL, of);
+    fclose(of);
+    obuf = tmt_read_file(out_p, &olen);
+    assert(obuf != NULL);
+    assert(strstr(obuf, "consider --exclude") == NULL);
+    free(obuf);
+    remove(out_p);
+  }
+
+  free(cfg);
+  printf("PASS: PICT v100-dogfood (%d rows + unused ignore hints + option typo + markdown + per-file/unreached + explain + security regressions)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -1807,6 +2204,7 @@ int main(int argc, char **argv) {
   test_v070_dogfood_fixes(argc >= 8 ? argv[7] : "verification/pict/v070-dogfood.tsv");
   test_v080_dogfood_fixes(argc >= 9 ? argv[8] : "verification/pict/v080-dogfood.tsv");
   test_v090_dogfood_fixes(argc >= 10 ? argv[9] : "verification/pict/v090-dogfood.tsv");
+  test_v100_dogfood_fixes(argc >= 11 ? argv[10] : "verification/pict/v100-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

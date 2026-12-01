@@ -1,0 +1,13 @@
+# PICT model for v0.10.0 dogfooding fixes (TS v0.11.0 cross-language improvements)
+Feature: UnusedIgnoreHint, OptionTypo, MarkdownReport, PerFileAndUnreached, ExplainQuery, ListPriorKilled
+Format: Text, Json, Markdown
+State: Normal, Incomplete, BaselineFailed, VerboseSuppressed, AmbiguousOrError
+InputSource: File, StdinPipe
+
+IF [Feature] <> "ExplainQuery" THEN [InputSource] = "File";
+IF [Feature] = "UnusedIgnoreHint" THEN [Format] = "Text" AND [State] IN {"Normal", "AmbiguousOrError"};
+IF [Feature] = "OptionTypo" THEN [Format] = "Text" AND [State] IN {"Normal", "AmbiguousOrError"};
+IF [Feature] = "MarkdownReport" THEN [Format] = "Markdown" AND [State] IN {"Normal", "Incomplete", "BaselineFailed", "VerboseSuppressed"};
+IF [Feature] = "PerFileAndUnreached" THEN [Format] IN {"Text", "Markdown"} AND [State] IN {"Normal", "VerboseSuppressed"};
+IF [Feature] = "ExplainQuery" THEN [State] IN {"Normal", "AmbiguousOrError"};
+IF [Feature] = "ListPriorKilled" THEN [State] = "Normal";

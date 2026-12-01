@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.9.0"
+#define TMT_VERSION "0.10.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -28,7 +28,8 @@ typedef enum {
   TMT_FMT_TEXT,
   TMT_FMT_JSON,
   TMT_FMT_JSONL,
-  TMT_FMT_SARIF
+  TMT_FMT_SARIF,
+  TMT_FMT_MARKDOWN
 } tmt_format;
 
 typedef struct {
@@ -41,6 +42,7 @@ typedef struct {
 typedef struct {
   bool cmd_list;
   bool cmd_list_rules;
+  bool cmd_explain;
   bool cmd_version;
   bool cmd_help;
   bool proof_only;
@@ -57,6 +59,7 @@ typedef struct {
   bool replace_baseline;
   bool undo_changes;
   bool quiet;
+  bool verbose;
   bool timeout_explicit;
   bool fast_fn;
   bool no_fast_stage;
@@ -89,6 +92,8 @@ typedef struct {
   char baseline_out[TMT_MAX_PATH];
   char checkpoint_path[TMT_MAX_PATH];
   char work_root[TMT_MAX_PATH];
+  char explain_query[TMT_MAX_PATH + 32];
+  char explain_from[TMT_MAX_PATH];
 
   char includes[TMT_MAX_INCLUDES][TMT_MAX_PATH];
   uint32_t include_count;
@@ -237,8 +242,10 @@ uint64_t tmt_fnv1a64_init(void);
 uint64_t tmt_fnv1a64_update(uint64_t h, const char *data, size_t len);
 uint64_t tmt_fnv1a64(const char *data, size_t len);
 const char *tmt_rule_name(uint32_t rule_id);
+void tmt_short_rule_name(const char *rule_name, char *out, size_t cap);
 bool tmt_is_valid_rule_name(const char *name);
 const char *tmt_suggest_rule_name(const char *input);
+const char *tmt_suggest_option_name(const char *input);
 void tmt_print_rules(FILE *out);
 const char *tmt_verdict_name(uint8_t verdict);
 bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap);
@@ -471,5 +478,10 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
 void tmt_report_emit(const tmt_config *cfg, const tmt_result_list *results, FILE *out);
 void tmt_report_emit_ex(const tmt_config *cfg, const tmt_result_list *results,
                         const tmt_report_meta *meta, FILE *out);
+int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t json_len,
+                          const char *query, FILE *out, FILE *err_out);
+void tmt_md_escape_cell(FILE *out, const char *s);
+void tmt_md_code_span_cell(FILE *out, const char *s);
+char *tmt_read_stream_all(FILE *fp, size_t max_bytes, size_t *out_len, bool *overflow_out);
 
 #endif

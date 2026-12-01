@@ -71,9 +71,14 @@ Every core algorithm lives in `src/fstar/`, verifies with `fstar.exe --report_as
 ## Usage
 
 ```sh
-# Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe; also supports jsonl)
+# Preview extracted mutation candidates without running F* (auto-formats text on TTY, json on pipe; also supports jsonl and markdown)
 targeted-mutation-fstar list --format text fixtures/ThresholdDemo.fst
-targeted-mutation-fstar list --format jsonl fixtures/ThresholdDemo.fst
+targeted-mutation-fstar list --format markdown fixtures/ThresholdDemo.fst
+targeted-mutation-fstar list --format jsonl --skip-killed-from unit-report.json fixtures/ThresholdDemo.fst
+
+# Inspect a single finding from a JSON report (or pipe JSON on stdin)
+targeted-mutation-fstar explain tmt-ad3aea81ac00795a --from report.json
+targeted-mutation-fstar analyze --format json fixtures/ThresholdDemo.fst | targeted-mutation-fstar explain fixtures/ThresholdDemo.fst:10:7
 
 # List all 18 supported mutation rules
 targeted-mutation-fstar --list-rules
@@ -179,7 +184,7 @@ targeted-mutation-fstar analyze --fn is_adult_weak \
   --fail-on-gaps fixtures/ThresholdDemo.fst
 ```
 
-> **Note on `list` formats:** `analyze` supports `text`, `json`, `jsonl`, and `sarif`. `list` supports `text`, `json`, and `jsonl` (passing `--format sarif` to `list` exits with code `1`).
+> **Note on output formats:** `analyze` supports `text`, `json`, `jsonl`, `sarif`, and `markdown`. `list` supports `text`, `json`, `jsonl`, and `markdown` (passing `--format sarif` to `list` exits with code `1`). `explain` supports `text`, `json`, and `markdown`. Pass `--verbose` to show baseline-suppressed findings and individual `UNREACHED` entries in text/markdown output.
 
 Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `afterAbnormalExit`, `afterFailedTrial`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `auditIgnores`, `cleanCreated`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointResetOnMismatch`, `skipKilledFrom`). Pass `--no-config` to ignore the project config file for a single invocation. Unknown keys emit a warning including the active `targeted-mutation-fstar` version.
 

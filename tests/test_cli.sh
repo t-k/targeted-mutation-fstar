@@ -1278,4 +1278,168 @@ assert d5.get("evaluation") == "baseline-failed" and d5.get("workingTreeCleaned"
 print("PASS: v0.9.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 11: v0.10.0 dogfood fixes (unused ignore hints, option typo, --format markdown, per-file/--verbose, explain, list --skip-killed-from) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+fake_ok_fstar = os.path.join(scratch, "fake_ok_fstar_v100.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+
+# 1. Unused tmt:ignore directive suggests available @col:repl selectors
+hint_fst = os.path.join(scratch, "HintV100.fst")
+with open(hint_fst, "w") as f:
+    f.write("module HintV100\nlet f (x: int) : bool =\n  x >= 10 // tmt:ignore[boolean-op-swap] typo\n")
+res_hint = subprocess.run([bin_path, "list", "--format", "text", hint_fst], capture_output=True, text=True)
+assert res_hint.returncode == 0, res_hint.stderr
+assert "available on line 3:" in res_hint.stderr and "infix-cmp-boundary@5:>" in res_hint.stderr, res_hint.stderr
+
+# 2. CLI option typo Did you mean & missing value
+res_typo = subprocess.run([bin_path, "analyze", "--fail-on-gap", hint_fst], capture_output=True, text=True)
+assert res_typo.returncode == 1
+assert "Did you mean \x27--fail-on-gaps\x27?" in res_typo.stderr, res_typo.stderr
+res_miss = subprocess.run([bin_path, "list", "--format"], capture_output=True, text=True)
+assert res_miss.returncode == 1
+assert "requires a value" in res_miss.stderr, res_miss.stderr
+
+# 3. --format markdown for analyze (normal, incomplete, baseline-failed) + count consistency + copy-pastable ignore
+mf_a = os.path.join(scratch, "MultiA.fst")
+mf_b = os.path.join(scratch, "MultiB.fst")
+with open(mf_a, "w") as f:
+    f.write("module MultiA\nlet a (x: int) : bool = x >= 10\n")
+with open(mf_b, "w") as f:
+    f.write("module MultiB\nlet b (x: int) : bool = x <= 20\n")
+
+res_json = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", mf_a, mf_b
+], capture_output=True, text=True)
+assert res_json.returncode == 0, res_json.stderr
+d_json = json.loads(res_json.stdout)
+assert d_json["summary"]["total"] == 2 and d_json["summary"]["specGap"] == 2, d_json
+
+res_md = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "markdown", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", mf_a, mf_b
+], capture_output=True, text=True)
+assert res_md.returncode == 0, res_md.stderr
+assert "| Total evaluated | 2 |" in res_md.stdout, res_md.stdout
+assert "| Spec gap | 2 |" in res_md.stdout, res_md.stdout
+assert "## Per-File Summary" in res_md.stdout, res_md.stdout
+assert "// tmt:ignore[infix-cmp-boundary@" in res_md.stdout, res_md.stdout
+
+# Multi-file text output includes Per-file summary and copy-pastable ignore
+res_txt = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", mf_a, mf_b
+], capture_output=True, text=True)
+assert res_txt.returncode == 0, res_txt.stderr
+assert "Per-file summary:" in res_txt.stdout, res_txt.stdout
+assert "// tmt:ignore[infix-cmp-boundary@" in res_txt.stdout, res_txt.stdout
+
+# --verbose shows baseline-suppressed findings in text/markdown
+base_v100 = os.path.join(scratch, "base_v100.json")
+res_wb = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--write-baseline", base_v100, mf_a
+], capture_output=True, text=True)
+assert res_wb.returncode == 0, res_wb.stderr
+res_v = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--verbose", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--baseline", base_v100, mf_a
+], capture_output=True, text=True)
+assert res_v.returncode == 0, res_v.stderr
+assert "SUPPRESSED" in res_v.stdout and "1 baselined" in res_v.stdout, res_v.stdout
+
+# Baseline failure emits Markdown when --format markdown
+res_bf_md = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "markdown", "--fstar", "/nonexistent/fstar.exe",
+    "--only-rule", "infix-cmp-boundary/v1", mf_a
+], capture_output=True, text=True)
+assert res_bf_md.returncode == 1
+assert "# Targeted Mutation Report (Baseline Failed)" in res_bf_md.stdout, res_bf_md.stdout
+
+# 4. explain subcommand (--from FILE and piped stdin, text/json/markdown, prefix, site, error)
+rep_v100 = os.path.join(scratch, "report_v100.json")
+with open(rep_v100, "w") as f:
+    f.write(res_json.stdout)
+first_id = d_json["results"][0]["id"]
+first_file = d_json["results"][0]["file"]
+first_line = d_json["results"][0]["line"]
+first_col = d_json["results"][0]["column"]
+
+res_exp_file = subprocess.run([
+    bin_path, "explain", first_id, "--from", rep_v100
+], capture_output=True, text=True)
+assert res_exp_file.returncode == 0, res_exp_file.stderr
+assert first_id in res_exp_file.stdout and "// tmt:ignore[infix-cmp-boundary@" in res_exp_file.stdout, res_exp_file.stdout
+
+res_exp_pipe = subprocess.run([
+    bin_path, "explain", f"{first_file}:{first_line}:{first_col}", "--format", "json"
+], input=res_json.stdout, capture_output=True, text=True)
+assert res_exp_pipe.returncode == 0, res_exp_pipe.stderr
+d_exp = json.loads(res_exp_pipe.stdout)
+assert d_exp["id"] == first_id and "tmt:ignore[infix-cmp-boundary@" in d_exp["ignoreDirective"], d_exp
+
+res_exp_md = subprocess.run([
+    bin_path, "explain", first_id[:10], "--format", "markdown"
+], input=res_json.stdout, capture_output=True, text=True)
+assert res_exp_md.returncode == 0, res_exp_md.stderr
+assert f"# Finding `{first_id}`" in res_exp_md.stdout, res_exp_md.stdout
+
+res_exp_404 = subprocess.run([
+    bin_path, "explain", "tmt-0000000000000000", "--from", rep_v100
+], capture_output=True, text=True)
+assert res_exp_404.returncode == 1 and "no finding matching" in res_exp_404.stderr, res_exp_404.stderr
+
+# 5. list --skip-killed-from FILE across json, jsonl, text, markdown (preserving shard order)
+prior_l2_json = os.path.join(scratch, "prior_l2_v100.json")
+res_pk_gen = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--test-cmd", "sed -n \"10p\" \"$TMT_MUTANT_FILE\" | grep -q \"18ul\"",
+    "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_pk_gen.returncode == 0, res_pk_gen.stderr
+with open(prior_l2_json, "w") as f:
+    f.write(res_pk_gen.stdout)
+
+res_list_json = subprocess.run([
+    bin_path, "list", "--format", "json", "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--skip-killed-from", prior_l2_json, "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_list_json.returncode == 0, res_list_json.stderr
+d_lj = json.loads(res_list_json.stdout)
+assert d_lj["count"] == 3 and d_lj["priorKilledCount"] == 2 and d_lj["remainingCount"] == 1, d_lj
+assert sum(1 for c in d_lj["candidates"] if c.get("priorKilled")) == 2, d_lj
+
+res_list_md = subprocess.run([
+    bin_path, "list", "--format", "markdown", "--lines", "fixtures/ThresholdDemo.fst:9-10",
+    "--skip-killed-from", prior_l2_json, "fixtures/ThresholdDemo.fst"
+], capture_output=True, text=True)
+assert res_list_md.returncode == 0, res_list_md.stderr
+assert "# Mutation Candidates" in res_list_md.stdout and "prior-killed" in res_list_md.stdout, res_list_md.stdout
+assert "(2 prior-killed, 1 remaining)" in res_list_md.stdout, res_list_md.stdout
+
+# 6. list --format markdown escapes || (boolean-op-swap) so GFM table preserves 6 columns, and keeps >= literal in code span
+bool_fst = os.path.join(scratch, "BoolMd.fst")
+with open(bool_fst, "w") as f:
+    f.write("module BoolMd\nlet both (a b: bool) (x: int) : bool = (a && b || a) && x >= 10\n")
+res_bmd = subprocess.run([bin_path, "list", "--format", "markdown", bool_fst], capture_output=True, text=True)
+assert res_bmd.returncode == 0, res_bmd.stderr
+assert "\\|\\|" in res_bmd.stdout, res_bmd.stdout
+assert "`>=` -> `>`" in res_bmd.stdout and "&gt;=" not in res_bmd.stdout, res_bmd.stdout
+for row in res_bmd.stdout.splitlines():
+    if row.startswith("|"):
+        # Count unescaped pipes: 6 columns -> 7 unescaped pipes
+        unescaped = row.replace("\\|", "")
+        assert unescaped.count("|") == 7, f"broken GFM row: {row}"
+
+print("PASS: v0.10.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"
