@@ -1442,4 +1442,192 @@ for row in res_bmd.stdout.splitlines():
 print("PASS: v0.10.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 12: v0.11.0 dogfood fixes (SARIF URI encoding, text Finding ID, prior hash merge, checkpoint/baseline summary, -I ctx, --markdown-summary, --sample-prior-killed) ==="
+python3 -c '
+import json, os, re, subprocess, sys
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+
+fake_ok_fstar = os.path.join(scratch, "fake_ok_fstar_v110.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+
+# 1. SARIF URI percent-encodes space and # in relative filenames
+ws_uri = os.path.join(scratch, "ws_v110_uri")
+os.makedirs(os.path.join(ws_uri, "src"), exist_ok=True)
+special_rel = "src/transfer #1.fst"
+with open(os.path.join(ws_uri, special_rel), "w") as f:
+    f.write("module Transfer\nlet ok (x: int) : bool = x >= 10\n")
+
+res_sarif = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", special_rel
+], cwd=ws_uri, capture_output=True, text=True)
+assert res_sarif.returncode == 0, res_sarif.stderr
+d_sarif = json.loads(res_sarif.stdout)
+sarif_uri = d_sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+assert sarif_uri == "src/transfer%20%231.fst", sarif_uri
+
+# 2. Text report emits full 20-char [tmt-<16hex>] finding ID usable directly in explain
+res_json_u = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", special_rel
+], cwd=ws_uri, capture_output=True, text=True)
+assert res_json_u.returncode == 0, res_json_u.stderr
+res_txt_u = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", special_rel
+], cwd=ws_uri, capture_output=True, text=True)
+assert res_txt_u.returncode == 0, res_txt_u.stderr
+m_id = re.search(r"\[(tmt-[0-9a-f]{16})\]", res_txt_u.stdout)
+assert m_id, f"missing full finding ID in text output: {res_txt_u.stdout}"
+res_exp = subprocess.run([
+    bin_path, "explain", m_id.group(1), "--format", "json"
+], input=res_json_u.stdout, capture_output=True, text=True)
+assert res_exp.returncode == 0, res_exp.stderr
+assert json.loads(res_exp.stdout)["id"] == m_id.group(1)
+
+# 3. Multiple --skip-killed-from merge: stale/missing-hash report before fresh report does not shadow fresh kill
+ws_pk = os.path.join(scratch, "ws_v110_pk")
+os.makedirs(ws_pk, exist_ok=True)
+with open(os.path.join(ws_pk, "Demo.fst"), "w") as f:
+    f.write("module Demo\nlet f (x: int) : bool = x >= 10\nlet g (y: int) : bool = y <= 20\n")
+res_base_pk = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_base_pk.returncode == 0, res_base_pk.stderr
+d_base_pk = json.loads(res_base_pk.stdout)
+assert len(d_base_pk["results"]) == 2
+fresh_id = d_base_pk["results"][0]["id"]
+fresh_hash = d_base_pk["results"][0]["fileHash"]
+stale_rep = os.path.join(ws_pk, "stale.json")
+fresh_rep = os.path.join(ws_pk, "fresh.json")
+with open(stale_rep, "w") as f:
+    json.dump({"results": [{"id": fresh_id, "verdict": "proof_killed"}]}, f)
+with open(fresh_rep, "w") as f:
+    json.dump({"results": [
+        {"id": d_base_pk["results"][0]["id"], "verdict": "proof_killed", "fileHash": fresh_hash},
+        {"id": d_base_pk["results"][1]["id"], "verdict": "proof_killed", "fileHash": fresh_hash},
+    ]}, f)
+res_merged = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", "/nonexistent/fstar.exe",
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", stale_rep, "--skip-killed-from", fresh_rep, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_merged.returncode == 0, res_merged.stderr
+d_merged = json.loads(res_merged.stdout)
+assert d_merged["summary"]["skippedFromPriorReport"] == 2, d_merged
+assert d_merged.get("baselineSkipped") is True and d_merged.get("baselineSkipReason") == "prior-report", d_merged
+
+# 4. Checkpoint reuse reports reusedFromCheckpoint, baselineSkipped, progress breakdown, and invalidates on -I change
+cp_v110 = os.path.join(ws_pk, "cp_v110.jsonl")
+res_cp1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_cp1.returncode == 0, res_cp1.stderr
+res_cp2 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_cp2.returncode == 0, res_cp2.stderr
+d_cp2 = json.loads(res_cp2.stdout)
+assert d_cp2["summary"]["reusedFromCheckpoint"] == 2, d_cp2
+assert d_cp2.get("baselineSkipped") is True and d_cp2.get("baselineSkipReason") == "checkpoint", d_cp2
+assert "2 checkpoint" in res_cp2.stderr and "baseline skipped: checkpoint" in res_cp2.stderr, res_cp2.stderr
+
+res_cp2_txt = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_cp2_txt.returncode == 0, res_cp2_txt.stderr
+assert "reused 2 from checkpoint" in res_cp2_txt.stdout and "baseline skipped (checkpoint)" in res_cp2_txt.stdout, res_cp2_txt.stdout
+
+# Adding -I changes checkpoint fingerprint so stale entries are NOT reused, and -I a -I b != -I aI:b
+inc_a = os.path.join(ws_pk, "a")
+inc_b = os.path.join(ws_pk, "b")
+inc_ab = os.path.join(ws_pk, "aI:b")
+os.makedirs(inc_a, exist_ok=True)
+os.makedirs(inc_b, exist_ok=True)
+os.makedirs(inc_ab, exist_ok=True)
+cp_inc_ab = os.path.join(ws_pk, "cp_inc_ab.jsonl")
+res_cp_inc = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar,
+    "-I", inc_a, "-I", inc_b, "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--checkpoint", cp_inc_ab, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_cp_inc.returncode == 0, res_cp_inc.stderr
+res_cp_inc_collide = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar,
+    "-I", inc_ab, "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--checkpoint", cp_inc_ab, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_cp_inc_collide.returncode == 0, res_cp_inc_collide.stderr
+d_cp_inc = json.loads(res_cp_inc_collide.stdout)
+assert d_cp_inc["summary"]["reusedFromCheckpoint"] == 0, d_cp_inc
+assert "baselineSkipped" not in d_cp_inc, d_cp_inc
+
+# 5. --markdown-summary defaults to Markdown with collapsible <details> sections
+res_mds = subprocess.run([
+    bin_path, "analyze", "--quiet", "--markdown-summary", "--fstar", fake_ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_mds.returncode == 0, res_mds.stderr
+assert "<details>" in res_mds.stdout and "<summary>Findings (2)</summary>" in res_mds.stdout, res_mds.stdout
+assert "</details>" in res_mds.stdout, res_mds.stdout
+
+# 6. --sample-prior-killed N deterministically samples from prior-killed and bypasses both prior & checkpoint
+res_ls1 = subprocess.run([
+    bin_path, "list", "--format", "json", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", fresh_rep, "--sample-prior-killed", "1", "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+res_ls2 = subprocess.run([
+    bin_path, "list", "--format", "json", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", fresh_rep, "--sample-prior-killed", "1", "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_ls1.returncode == 0 and res_ls2.returncode == 0
+d_ls1, d_ls2 = json.loads(res_ls1.stdout), json.loads(res_ls2.stdout)
+assert d_ls1 == d_ls2, "sampling must be deterministic"
+assert d_ls1["priorKilledCount"] == 1 and d_ls1["sampledPriorKilledCount"] == 1 and d_ls1["remainingCount"] == 1, d_ls1
+
+# Use a logging fake fstar to prove the sampled mutant is actually re-executed despite matching cp_v110 & fresh_rep
+fstar_log = os.path.join(ws_pk, "fstar_sample_calls.log")
+log_fstar = os.path.join(scratch, "log_fstar_v110.sh")
+with open(log_fstar, "w") as f:
+    f.write(f"#!/bin/sh\necho \"$*\" >> \"{fstar_log}\"\nexit 0\n")
+os.chmod(log_fstar, 0o755)
+if os.path.exists(fstar_log):
+    os.remove(fstar_log)
+
+# First verify cp_v110 alone reuses all 2 mutants with 0 fstar invocations
+res_cp_check = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", log_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_cp_check.returncode == 0, res_cp_check.stderr
+assert json.loads(res_cp_check.stdout)["summary"]["reusedFromCheckpoint"] == 2
+assert not os.path.exists(fstar_log), "checkpoint-only run must not invoke fstar"
+
+# Now run with --skip-killed-from + --checkpoint + --sample-prior-killed 1 and verify fstar IS invoked
+res_samp = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", log_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", fresh_rep, "--checkpoint", cp_v110, "--sample-prior-killed", "1", "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_samp.returncode == 0, res_samp.stderr
+d_samp = json.loads(res_samp.stdout)
+assert d_samp["summary"]["skippedFromPriorReport"] == 1, d_samp
+assert d_samp["summary"]["sampledPriorKilled"] == 1, d_samp
+assert d_samp["summary"]["reusedFromCheckpoint"] == 0, d_samp
+sampled_items = [r for r in d_samp["results"] if r.get("sampledPriorKilled")]
+assert len(sampled_items) == 1 and "evidence" not in sampled_items[0], sampled_items
+assert "1 sampled-prior" in res_samp.stderr, res_samp.stderr
+assert os.path.exists(fstar_log) and len(open(fstar_log).read().splitlines()) >= 2, "sampled mutant must actually invoke fstar"
+
+print("PASS: v0.11.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

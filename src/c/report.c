@@ -798,7 +798,8 @@ static bool skip_json_value(const char **pp) {
 
 static bool add_prior_killed_entry(tmt_result_list *out_killed, const tmt_trial_result *entry) {
   for (size_t i = 0; i < out_killed->count; i++) {
-    if (strcmp(out_killed->items[i].mutant.finding_id, entry->mutant.finding_id) == 0) {
+    if (strcmp(out_killed->items[i].mutant.finding_id, entry->mutant.finding_id) == 0 &&
+        strcmp(out_killed->items[i].mutant.file_hash, entry->mutant.file_hash) == 0) {
       /* Prefer proof_killed over Layer 2 test-killed spec_gap when merging multiple reports */
       if (out_killed->items[i].verdict != 1 && entry->verdict == 1) {
         out_killed->items[i] = *entry;
@@ -1236,9 +1237,10 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
     if (r->suppressed_by_baseline) {
       suppressed++;
       if (verbose) {
-        fprintf(out, "%-14s %s:%u:%u  %s: `%s` -> `%s` (%s)\n",
+        fprintf(out, "%-14s %s:%u:%u  [%s]  %s: `%s` -> `%s` (%s)\n",
                 "SUPPRESSED", r->mutant.file,
                 r->mutant.cand.edit.line, r->mutant.cand.edit.col,
+                r->mutant.finding_id,
                 tmt_rule_name(r->mutant.cand.rule_id),
                 r->mutant.original_text, r->mutant.replacement_text,
                 tmt_verdict_name(r->verdict));
@@ -1270,9 +1272,10 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
     else if (r->verdict == 7) label = "TIMEOUT";
     else if (r->verdict == 8 && r->ignored_killable) label = "IGNORED (KILL)";
 
-    fprintf(out, "%-14s %s:%u:%u  %s: `%s` -> `%s`\n",
+    fprintf(out, "%-14s %s:%u:%u  [%s]  %s: `%s` -> `%s`\n",
             label, r->mutant.file,
             r->mutant.cand.edit.line, r->mutant.cand.edit.col,
+            r->mutant.finding_id,
             tmt_rule_name(r->mutant.cand.rule_id),
             r->mutant.original_text, r->mutant.replacement_text);
     if (r->mutant.source_line[0]) {
@@ -1337,11 +1340,17 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
           assertion_gaps, survived, unreached, timeouts, ignored);
   if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
   if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
+  if (meta && meta->sampled_prior_killed > 0) fprintf(out, " | %zu sampled_prior_killed", meta->sampled_prior_killed);
+  if (meta && meta->checkpoint_reused > 0) fprintf(out, " | reused %zu from checkpoint", meta->checkpoint_reused);
   if (grace_exited > 0) fprintf(out, " | %zu grace_exited", grace_exited);
   if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
   if ((meta && meta->incomplete) || total_uneval > 0) {
     fprintf(out, " | %zu unevaluated (incomplete)", total_uneval);
+  }
+  if (meta && meta->baseline_skipped) {
+    fprintf(out, " | baseline skipped (%s)",
+            meta->baseline_skip_reason[0] ? meta->baseline_skip_reason : "cached");
   }
   if (meta) {
     fprintf(out, " | scope: %s", meta->check_dependents ? "module+dependents" : "module");
@@ -1432,18 +1441,31 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out, "| Ignored | %zu |\n", ignored);
   if (ignored_killable > 0) fprintf(out, "| Ignored (killable) | %zu |\n", ignored_killable);
   if (skipped_prior > 0) fprintf(out, "| Skipped (prior report) | %zu |\n", skipped_prior);
+  if (meta && meta->sampled_prior_killed > 0) fprintf(out, "| Sampled (prior killed) | %zu |\n", meta->sampled_prior_killed);
+  if (meta && meta->checkpoint_reused > 0) fprintf(out, "| Reused (checkpoint) | %zu |\n", meta->checkpoint_reused);
   if (suppressed > 0) fprintf(out, "| Suppressed (baseline) | %zu |\n", suppressed);
   if (grace_exited > 0) fprintf(out, "| Grace exited | %zu |\n", grace_exited);
   if (grace_escalated > 0) fprintf(out, "| Forced kill (SIGKILL) | %zu |\n", grace_escalated);
   if (is_incomplete) fprintf(out, "| Unevaluated | %zu |\n", total_uneval);
+  if (meta && meta->baseline_skipped) {
+    fputs("| Baseline | skipped (", out);
+    tmt_md_escape_cell(out, meta->baseline_skip_reason[0] ? meta->baseline_skip_reason : "cached");
+    fputs(") |\n", out);
+  }
   if (meta) {
     fprintf(out, "| Verification scope | %s |\n", meta->check_dependents ? "module+dependents" : "module");
   }
 
+  bool compact = (cfg && cfg->markdown_summary);
   size_t file_sum_count = 0;
   tmt_file_summary *file_sums = build_file_summaries(results, &file_sum_count);
   if (file_sums && file_sum_count > 0) {
-    fprintf(out, "\n## Per-File Summary\n\n");
+    if (compact) {
+      fprintf(out, "\n<details>\n<summary>Per-File Summary (%zu %s)</summary>\n\n",
+              file_sum_count, file_sum_count == 1 ? "file" : "files");
+    } else {
+      fprintf(out, "\n## Per-File Summary\n\n");
+    }
     fprintf(out, "| File | Total | Proof Killed | Gaps | Unreached | Timeout | Ignored | Baselined |\n");
     fprintf(out, "|---|---:|---:|---:|---:|---:|---:|---:|\n");
     for (size_t i = 0; i < file_sum_count; i++) {
@@ -1454,9 +1476,28 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
               fs->total, fs->proof_killed, fs->gaps, fs->unreached,
               fs->timeout, fs->ignored, fs->baselined);
     }
+    if (compact) {
+      fprintf(out, "\n</details>\n");
+    }
   }
 
   size_t rendered_findings = 0;
+  size_t total_renderable_findings = 0;
+  if (compact) {
+    for (size_t i = 0; i < results->count; i++) {
+      const tmt_trial_result *r = &results->items[i];
+      if (r->unevaluated) continue;
+      if (r->suppressed_by_baseline) {
+        if (!verbose) continue;
+      } else {
+        if (r->verdict == 1 || (r->verdict == 8 && !r->ignored_killable)) continue;
+        if (r->verdict == 6 && !verbose && is_unreached_only_file(file_sums, file_sum_count, r->mutant.file)) {
+          continue;
+        }
+      }
+      total_renderable_findings++;
+    }
+  }
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
     if (r->unevaluated) continue;
@@ -1469,7 +1510,11 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
       }
     }
     if (rendered_findings == 0) {
-      fprintf(out, "\n## Findings\n\n");
+      if (compact) {
+        fprintf(out, "\n<details>\n<summary>Findings (%zu)</summary>\n\n", total_renderable_findings);
+      } else {
+        fprintf(out, "\n## Findings\n\n");
+      }
     }
     rendered_findings++;
 
@@ -1531,15 +1576,31 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
       }
     }
   }
+  if (compact && rendered_findings > 0) {
+    fprintf(out, "\n</details>\n");
+  }
 
   bool any_unreached_agg = false;
+  size_t unreached_agg_count = 0;
   if (!verbose && file_sums) {
     bool is_filtered = config_is_filtered_scope(cfg);
+    if (compact) {
+      for (size_t i = 0; i < file_sum_count; i++) {
+        if (file_sums[i].unreached >= 2 && file_sums[i].unreached == file_sums[i].total &&
+            file_sums[i].unevaluated == 0) {
+          unreached_agg_count++;
+        }
+      }
+    }
     for (size_t i = 0; i < file_sum_count; i++) {
       if (file_sums[i].unreached >= 2 && file_sums[i].unreached == file_sums[i].total &&
           file_sums[i].unevaluated == 0) {
         if (!any_unreached_agg) {
-          fprintf(out, "\n## Unreached Files\n\n");
+          if (compact) {
+            fprintf(out, "\n<details>\n<summary>Unreached Files (%zu)</summary>\n\n", unreached_agg_count);
+          } else {
+            fprintf(out, "\n## Unreached Files\n\n");
+          }
           any_unreached_agg = true;
         }
         fputs("- ", out);
@@ -1547,6 +1608,9 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
         fprintf(out, " (%zu unreached edits%s)\n", file_sums[i].unreached,
                 is_filtered ? "" : "; consider `--exclude`");
       }
+    }
+    if (compact && any_unreached_agg) {
+      fprintf(out, "\n</details>\n");
     }
   }
 
@@ -1596,6 +1660,9 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
   }
   if (r->skipped_from_prior) {
     fprintf(out, ",\"evidence\":\"prior-report\"");
+  }
+  if (r->sampled_prior_killed) {
+    fprintf(out, ",\"sampledPriorKilled\":true");
   }
   if (r->infra_error) {
     fprintf(out, ",\"infraError\":true");
@@ -1666,6 +1733,11 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
   if (is_incomplete) {
     fprintf(out, "  \"incomplete\": true,\n  \"unevaluated\": %zu,\n", total_uneval);
   }
+  if (meta && meta->baseline_skipped) {
+    fprintf(out, "  \"baselineSkipped\": true,\n  \"baselineSkipReason\": ");
+    json_escape(out, meta->baseline_skip_reason[0] ? meta->baseline_skip_reason : "cached");
+    fprintf(out, ",\n");
+  }
   if (meta && meta->trace_baseline_failed) {
     fprintf(out, "  \"traceBaselineFailed\": true,\n  \"traceWarning\": ");
     json_escape(out, meta->trace_warning);
@@ -1695,6 +1767,12 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
   if ((meta && meta->has_prior_reports) || skipped_prior > 0) {
     fprintf(out, ", \"skippedFromPriorReport\": %zu", skipped_prior);
   }
+  if (meta && meta->sampled_prior_killed > 0) {
+    fprintf(out, ", \"sampledPriorKilled\": %zu", meta->sampled_prior_killed);
+  }
+  if (meta && (meta->has_checkpoint || meta->checkpoint_reused > 0)) {
+    fprintf(out, ", \"reusedFromCheckpoint\": %zu", meta->checkpoint_reused);
+  }
   if (is_incomplete) {
     fprintf(out, ", \"unevaluated\": %zu", total_uneval);
   }
@@ -1717,6 +1795,110 @@ static void emit_jsonl(const tmt_result_list *results, FILE *out) {
     emit_json_item(&results->items[i], out);
     fputc('\n', out);
   }
+}
+
+static bool is_rfc3986_unreserved(unsigned char c) {
+  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+         c == '-' || c == '_' || c == '.' || c == '~';
+}
+
+static bool is_uri_path_sep(char c) {
+#ifdef _WIN32
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
+
+static bool encode_uri_segments(const char *p, char *out, size_t cap, size_t *pos_io, bool leading_slash) {
+  static const char hex[] = "0123456789ABCDEF";
+  size_t pos = *pos_io;
+  size_t seg_count = 0;
+
+  while (*p) {
+    while (is_uri_path_sep(*p)) p++;
+    if (!*p) break;
+    const char *seg_start = p;
+    while (*p && !is_uri_path_sep(*p)) {
+      unsigned char uc = (unsigned char)*p;
+      if (uc < 0x20 || uc == 0x7F) return false;
+      p++;
+    }
+    size_t seg_len = (size_t)(p - seg_start);
+    if (seg_len == 1 && seg_start[0] == '.') {
+      continue;
+    }
+    if (seg_len == 2 && seg_start[0] == '.' && seg_start[1] == '.') {
+      return false; /* Reject parent-directory traversal */
+    }
+    if (seg_count > 0 || leading_slash) {
+      if (pos + 1 >= cap) return false;
+      out[pos++] = '/';
+    }
+    for (size_t i = 0; i < seg_len; i++) {
+      unsigned char c = (unsigned char)seg_start[i];
+      if (is_rfc3986_unreserved(c)) {
+        if (pos + 1 >= cap) return false;
+        out[pos++] = (char)c;
+      } else {
+        if (pos + 3 >= cap) return false;
+        out[pos++] = '%';
+        out[pos++] = hex[(c >> 4) & 0x0F];
+        out[pos++] = hex[c & 0x0F];
+      }
+    }
+    seg_count++;
+  }
+  if (seg_count == 0) return false;
+  out[pos] = '\0';
+  *pos_io = pos;
+  return true;
+}
+
+bool tmt_sarif_encode_relative_uri(const char *path, char *out, size_t cap) {
+  if (!path || !path[0] || !out || cap < 2) return false;
+  /* Reject POSIX absolute, Windows root-relative (\foo), and UNC (//server or \\server) */
+  if (path[0] == '/' || path[0] == '\\') return false;
+  /* Reject Windows drive-letter paths (C:/... or C:\... or C:foo) */
+  if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) && path[1] == ':') {
+    return false;
+  }
+  size_t pos = 0;
+  return encode_uri_segments(path, out, cap, &pos, false);
+}
+
+bool tmt_sarif_encode_uri(const char *path, char *out, size_t cap) {
+  if (!path || !path[0] || !out || cap < 2) return false;
+  if (tmt_sarif_encode_relative_uri(path, out, cap)) return true;
+  /* Allow POSIX absolute path (non-UNC) as file:/// URI */
+  if (path[0] == '/' && path[1] != '/' && path[1] != '\\') {
+    const char *prefix = "file://";
+    size_t plen = strlen(prefix);
+    if (plen + 2 >= cap) return false;
+    memcpy(out, prefix, plen);
+    size_t pos = plen;
+    return encode_uri_segments(path + 1, out, cap, &pos, true);
+  }
+  /* Allow Windows absolute drive path (C:/... or C:\...) as file:///C:/... URI */
+  if (((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+      path[1] == ':' && (path[2] == '/' || path[2] == '\\')) {
+    const char *prefix = "file:///";
+    size_t plen = strlen(prefix);
+    if (plen + 4 >= cap) return false;
+    memcpy(out, prefix, plen);
+    size_t pos = plen;
+    out[pos++] = path[0];
+    out[pos++] = ':';
+    /* Normalize backslash separators in Windows drive paths even when tested on POSIX */
+    char norm[TMT_MAX_PATH];
+    size_t nlen = strlen(path + 3);
+    if (nlen >= sizeof(norm)) return false;
+    for (size_t i = 0; i <= nlen; i++) {
+      norm[i] = (path[3 + i] == '\\') ? '/' : path[3 + i];
+    }
+    return encode_uri_segments(norm, out, cap, &pos, true);
+  }
+  return false;
 }
 
 static void emit_sarif(const tmt_result_list *results, FILE *out) {
@@ -1746,15 +1928,22 @@ static void emit_sarif(const tmt_result_list *results, FILE *out) {
              tmt_verdict_name(r->verdict),
              r->mutant.original_text, r->mutant.replacement_text,
              tmt_rule_name(r->mutant.cand.rule_id));
+    const char *raw_uri_path = r->mutant.canonical_file[0] ? r->mutant.canonical_file : r->mutant.file;
+    char encoded_uri[TMT_MAX_PATH * 3 + 16];
+    bool uri_ok = tmt_sarif_encode_uri(raw_uri_path, encoded_uri, sizeof(encoded_uri));
     fprintf(out, "      {\"ruleId\": ");
     json_escape(out, tmt_rule_name(r->mutant.cand.rule_id));
     fprintf(out, ", \"level\": \"%s\", \"message\": {\"text\": ",
             r->verdict == 2 ? "warning" : "error");
     json_escape(out, msg);
-    fprintf(out, "}, \"locations\": [{\"physicalLocation\": {\"artifactLocation\": {\"uri\": ");
-    json_escape(out, r->mutant.file);
-    fprintf(out, "}, \"region\": {\"startLine\": %u, \"startColumn\": %u}}}]}",
-            r->mutant.cand.edit.line, r->mutant.cand.edit.col);
+    if (uri_ok) {
+      fprintf(out, "}, \"locations\": [{\"physicalLocation\": {\"artifactLocation\": {\"uri\": ");
+      json_escape(out, encoded_uri);
+      fprintf(out, "}, \"region\": {\"startLine\": %u, \"startColumn\": %u}}}]}",
+              r->mutant.cand.edit.line, r->mutant.cand.edit.col);
+    } else {
+      fprintf(out, "}, \"locations\": []}");
+    }
   }
   fprintf(out, "\n    ]\n  }]\n}\n");
 }

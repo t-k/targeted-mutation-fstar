@@ -317,7 +317,7 @@ const char *tmt_suggest_option_name(const char *input) {
     "-h", "--help", "-V", "--version", "-q", "--quiet", "--verbose",
     "-I", "--include", "-j", "--concurrency",
     "--list", "--list-rules", "--proof-only", "--no-config",
-    "--audit-ignores", "--clean-created", "--fast-fn", "--no-fast-stage",
+    "--audit-ignores", "--clean-created", "--markdown-summary", "--fast-fn", "--no-fast-stage",
     "--include-specs", "--fail-on-gaps", "--fail-on-spec-gaps",
     "--fail-on-timeout", "--min-completion-rate", "--require-candidates",
     "--check-dependents", "--retest", "--report-only", "--replace-baseline",
@@ -328,7 +328,7 @@ const char *tmt_suggest_option_name(const char *input) {
     "--baseline-timeout", "--kill-grace", "--exclude",
     "--checkpoint-reset-on-mismatch", "--mutators", "--profile",
     "--fn", "--since", "--baseline", "--write-baseline",
-    "--checkpoint", "--skip-killed-from", "--exclude-rule", "--only-rule",
+    "--checkpoint", "--skip-killed-from", "--sample-prior-killed", "--exclude-rule", "--only-rule",
     "--lines", "--shard", "--format", "--from"
   };
   const char *best = NULL;

@@ -5,6 +5,7 @@
 #include "tmt_internal.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #ifdef _WIN32
@@ -76,6 +77,61 @@ static bool find_json_uint(const char *json, const char *key, uint32_t *out) {
   return true;
 }
 
+static bool find_json_uint_strict(const char *json, const char *key, uint32_t max_val,
+                                  uint32_t *out, bool *found_invalid) {
+  if (found_invalid) *found_invalid = false;
+  const char *p = json;
+  int obj_depth = 0;
+  int arr_depth = 0;
+  while (*p) {
+    if (*p == '{') { obj_depth++; p++; continue; }
+    if (*p == '}') { if (obj_depth > 0) obj_depth--; p++; continue; }
+    if (*p == '[') { arr_depth++; p++; continue; }
+    if (*p == ']') { if (arr_depth > 0) arr_depth--; p++; continue; }
+    if (*p == '"') {
+      p++;
+      char kbuf[128];
+      size_t ki = 0;
+      while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) p++;
+        if (ki + 1 < sizeof(kbuf)) kbuf[ki++] = *p;
+        p++;
+      }
+      kbuf[ki] = '\0';
+      if (*p == '"') p++;
+      if (obj_depth == 1 && arr_depth == 0 && strcmp(kbuf, key) == 0) {
+        const char *q = p;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == ':') {
+          q++;
+          while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+          if (!isdigit((unsigned char)*q)) {
+            if (found_invalid) *found_invalid = true;
+            return false;
+          }
+          errno = 0;
+          char *end = NULL;
+          unsigned long v = strtoul(q, &end, 10);
+          if (errno == ERANGE || !end || end == q || v > (unsigned long)max_val) {
+            if (found_invalid) *found_invalid = true;
+            return false;
+          }
+          while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
+          if (*end != '\0' && *end != ',' && *end != '}') {
+            if (found_invalid) *found_invalid = true;
+            return false;
+          }
+          *out = (uint32_t)v;
+          return true;
+        }
+      }
+      continue;
+    }
+    p++;
+  }
+  return false;
+}
+
 static bool find_json_bool(const char *json, const char *key, bool *out) {
   char pat[128];
   snprintf(pat, sizeof(pat), "\"%s\"", key);
@@ -136,7 +192,8 @@ static bool is_known_config_key(const char *key) {
     "cFile", "cTestCmd",
     "baseline", "include", "exclude", "checkpointInputs", "skipKilledFrom",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
-    "proofOnly", "auditIgnores", "cleanCreated", "failOnGaps", "failOnSpecGaps", "failOnTimeout",
+    "proofOnly", "auditIgnores", "cleanCreated", "markdownSummary", "samplePriorKilled",
+    "failOnGaps", "failOnSpecGaps", "failOnTimeout",
     "minCompletionRate", "requireCandidates", "checkDependents",
     "retest", "replaceBaseline", "checkpointResetOnMismatch"
   };
@@ -218,6 +275,17 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_bool(json, "proofOnly", &cfg->proof_only);
   find_json_bool(json, "auditIgnores", &cfg->audit_ignores);
   find_json_bool(json, "cleanCreated", &cfg->clean_created);
+  find_json_bool(json, "markdownSummary", &cfg->markdown_summary);
+  {
+    bool spk_invalid = false;
+    uint32_t spk_val = 0;
+    if (find_json_uint_strict(json, "samplePriorKilled", 1000000U, &spk_val, &spk_invalid)) {
+      cfg->sample_prior_killed = spk_val;
+    } else if (spk_invalid) {
+      fprintf(stderr, "warning: invalid samplePriorKilled in '%s' (expected integer 0..1000000) — ignoring\n", path);
+      cfg->sample_prior_killed = 0;
+    }
+  }
   find_json_bool(json, "failOnGaps", &cfg->fail_on_gaps);
   find_json_bool(json, "failOnSpecGaps", &cfg->fail_on_spec_gaps);
   find_json_bool(json, "failOnTimeout", &cfg->fail_on_timeout);
@@ -268,6 +336,7 @@ static bool option_takes_value(const char *a) {
     "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
     "--exclude", "--mutators", "--profile", "--fn", "-j", "--concurrency",
     "--since", "--baseline", "--write-baseline", "--checkpoint", "--skip-killed-from",
+    "--sample-prior-killed",
     "--exclude-rule", "--only-rule", "--lines", "--shard", "--format", "--from"
   };
   size_t n = sizeof(opts) / sizeof(opts[0]);
@@ -336,6 +405,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->audit_ignores = true;
     } else if (strcmp(a, "--clean-created") == 0) {
       cfg->clean_created = true;
+    } else if (strcmp(a, "--markdown-summary") == 0) {
+      cfg->markdown_summary = true;
     } else if (strcmp(a, "--fast-fn") == 0) {
       cfg->fast_fn = true;
     } else if (strcmp(a, "--no-fast-stage") == 0) {
@@ -499,6 +570,19 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         snprintf(err, err_cap, "too many --skip-killed-from paths (max %d)", TMT_MAX_PRIOR_REPORTS);
         return false;
       }
+    } else if (strcmp(a, "--sample-prior-killed") == 0 && i + 1 < argc) {
+      const char *val = argv[++i];
+      if (!isdigit((unsigned char)val[0])) {
+        snprintf(err, err_cap, "invalid --sample-prior-killed '%s' (expected non-negative integer)", val);
+        return false;
+      }
+      char *end = NULL;
+      unsigned long n = strtoul(val, &end, 10);
+      if (!end || *end != '\0' || n > 1000000UL) {
+        snprintf(err, err_cap, "invalid --sample-prior-killed '%s' (expected 0..1000000)", val);
+        return false;
+      }
+      cfg->sample_prior_killed = (uint32_t)n;
     } else if (strcmp(a, "--exclude-rule") == 0 && i + 1 < argc) {
       const char *rname = argv[++i];
       if (!tmt_is_valid_rule_name(rname)) {
@@ -585,6 +669,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       }
     }
   }
+  if (cfg->report_only && cfg->sample_prior_killed > 0) {
+    snprintf(err, err_cap, "--sample-prior-killed cannot be combined with --report-only");
+    return false;
+  }
   return true;
 }
 
@@ -610,7 +698,9 @@ void tmt_config_autodiscover(tmt_config *cfg) {
     }
   }
   if (cfg->format == TMT_FMT_AUTO) {
-    if (cfg->cmd_explain) {
+    if (cfg->markdown_summary && !cfg->cmd_explain) {
+      cfg->format = TMT_FMT_MARKDOWN;
+    } else if (cfg->cmd_explain) {
       cfg->format = TMT_FMT_TEXT;
     } else {
 #ifdef _WIN32
@@ -663,6 +753,7 @@ void tmt_print_help(FILE *out) {
     "  --shard IDX/TOTAL       Run only shard IDX of TOTAL\n"
     "  --list                  List extracted candidates without running F*\n"
     "  --format FMT            Output format: analyze supports text|json|jsonl|sarif|markdown; list supports text|json|jsonl|markdown\n"
+    "  --markdown-summary      Compact PR-ready Markdown output using collapsible <details> sections\n"
     "  --from FILE             JSON report file for 'explain' (default: read from stdin when piped)\n"
     "  --baseline FILE         Suppress findings recorded in baseline JSON\n"
     "  --write-baseline FILE   Write gap findings (preserves reasons & merges out-of-scope entries in filtered runs)\n"
@@ -671,6 +762,7 @@ void tmt_print_help(FILE *out) {
     "  --checkpoint-input PATH Extra file to include in checkpoint fingerprint (repeatable)\n"
     "  --checkpoint-reset-on-mismatch  Reset stale checkpoint file when context fingerprint changes\n"
     "  --skip-killed-from FILE Skip mutants already killed in a prior JSON report (repeatable)\n"
+    "  --sample-prior-killed N Deterministically re-run N prior-killed mutants (bypasses prior & checkpoint)\n"
     "  --retest                Reuse Layer 1 proof verdicts from checkpoint and re-run Layer 2 tests\n"
     "  --report-only           Emit report directly from --checkpoint without running F* or Layer 2\n"
     "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains\n"

@@ -2184,6 +2184,325 @@ static void test_v100_dogfood_fixes(const char *tsv_path) {
   printf("PASS: PICT v100-dogfood (%d rows + unused ignore hints + option typo + markdown + per-file/unreached + explain + security regressions)\n", rows);
 }
 
+static void test_v110_dogfood_fixes(const char *tsv_path) {
+  FILE *fp = fopen(tsv_path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  int rows = 0;
+
+  while (fgets(line, sizeof(line), fp)) {
+    char *feat = strtok(line, "\t\r\n");
+    char *fmt = strtok(NULL, "\t\r\n");
+    char *pc = strtok(NULL, "\t\r\n");
+    char *mode = strtok(NULL, "\t\r\n");
+    if (!feat || !fmt || !pc || !mode) continue;
+    rows++;
+
+    if (strcmp(feat, "SarifUriEncode") == 0) {
+      char uri[256];
+      if (strcmp(pc, "NormalRel") == 0) {
+        assert(tmt_sarif_encode_relative_uri("src/Module.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "src/Module.fst") == 0);
+#ifdef _WIN32
+        assert(tmt_sarif_encode_relative_uri("./src\\Sub\\Mod_1.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "src/Sub/Mod_1.fst") == 0);
+#else
+        /* On POSIX, backslash is a valid filename character and must be percent-encoded as %5C */
+        assert(tmt_sarif_encode_relative_uri("src/a\\b.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "src/a%5Cb.fst") == 0);
+#endif
+      } else if (strcmp(pc, "SpecialChars") == 0) {
+        assert(tmt_sarif_encode_relative_uri("src/transfer #1.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "src/transfer%20%231.fst") == 0);
+        assert(tmt_sarif_encode_relative_uri("src/a%20b?x=1.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "src/a%2520b%3Fx%3D1.fst") == 0);
+        assert(tmt_sarif_encode_relative_uri("src/\xE3\x83\x86.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "src/%E3%83%86.fst") == 0);
+
+        /* Verify emit_sarif emits encoded URI */
+        tmt_config_init(cfg);
+        cfg->format = TMT_FMT_SARIF;
+        tmt_trial_result item;
+        memset(&item, 0, sizeof(item));
+        snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-1122334455667788");
+        snprintf(item.mutant.file, sizeof(item.mutant.file), "src/transfer #1.fst");
+        snprintf(item.mutant.canonical_file, sizeof(item.mutant.canonical_file), "src/transfer #1.fst");
+        item.mutant.cand.edit.line = 4;
+        item.mutant.cand.edit.col = 5;
+        item.mutant.cand.rule_id = 2;
+        snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), ">=");
+        snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), ">");
+        item.verdict = 2;
+        tmt_result_list rl = { &item, 1, 1 };
+        const char *out_p = "build/test_v110_sarif.json";
+        FILE *of = fopen(out_p, "wb");
+        assert(of != NULL);
+        tmt_report_emit_ex(cfg, &rl, NULL, of);
+        fclose(of);
+        size_t olen = 0;
+        char *obuf = tmt_read_file(out_p, &olen);
+        assert(obuf && strstr(obuf, "\"uri\": \"src/transfer%20%231.fst\"") != NULL);
+        free(obuf);
+        remove(out_p);
+      } else {
+        /* UnsafeOrStale: reject absolute, drive-letter, UNC, root-relative, traversal, control chars */
+        assert(!tmt_sarif_encode_relative_uri("/abs/path.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("\\rootrel\\a.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("//server/share/a.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("\\\\server\\share\\a.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("C:/foo/bar.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("C:\\foo\\bar.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("C:rel.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("../outside.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("src/../outside.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("src/bad\x01.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri(".", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_relative_uri("", uri, sizeof(uri)));
+
+        /* tmt_sarif_encode_uri allows POSIX/Windows absolute as file:/// URI but still rejects UNC/traversal */
+        assert(tmt_sarif_encode_uri("/tmp/a #1.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "file:///tmp/a%20%231.fst") == 0);
+        assert(tmt_sarif_encode_uri("C:\\work\\a #1.fst", uri, sizeof(uri)));
+        assert(strcmp(uri, "file:///C:/work/a%20%231.fst") == 0);
+        assert(!tmt_sarif_encode_uri("//server/share/a.fst", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_uri("/tmp/../etc/passwd", uri, sizeof(uri)));
+        assert(!tmt_sarif_encode_uri("\\rootrel\\a.fst", uri, sizeof(uri)));
+
+        /* emit_sarif must NOT leak raw invalid/UNC/control-char paths when encoding fails */
+        tmt_config_init(cfg);
+        cfg->format = TMT_FMT_SARIF;
+        tmt_trial_result bad_item;
+        memset(&bad_item, 0, sizeof(bad_item));
+        snprintf(bad_item.mutant.finding_id, sizeof(bad_item.mutant.finding_id), "tmt-baduri00000000");
+        snprintf(bad_item.mutant.file, sizeof(bad_item.mutant.file), "//evil-host/share/secret.fst");
+        snprintf(bad_item.mutant.canonical_file, sizeof(bad_item.mutant.canonical_file), "//evil-host/share/secret.fst");
+        bad_item.mutant.cand.edit.line = 1;
+        bad_item.mutant.cand.edit.col = 1;
+        bad_item.mutant.cand.rule_id = 2;
+        snprintf(bad_item.mutant.original_text, sizeof(bad_item.mutant.original_text), ">=");
+        snprintf(bad_item.mutant.replacement_text, sizeof(bad_item.mutant.replacement_text), ">");
+        bad_item.verdict = 2;
+        tmt_result_list brl = { &bad_item, 1, 1 };
+        const char *bad_out_p = "build/test_v110_sarif_bad.json";
+        FILE *bof = fopen(bad_out_p, "wb");
+        assert(bof != NULL);
+        tmt_report_emit_ex(cfg, &brl, NULL, bof);
+        fclose(bof);
+        size_t bolen = 0;
+        char *bobuf = tmt_read_file(bad_out_p, &bolen);
+        assert(bobuf && strstr(bobuf, "\"locations\": []") != NULL && strstr(bobuf, "evil-host") == NULL);
+        free(bobuf);
+        remove(bad_out_p);
+      }
+    } else if (strcmp(feat, "TextFindingId") == 0) {
+      tmt_config_init(cfg);
+      cfg->format = TMT_FMT_TEXT;
+      cfg->verbose = (strcmp(mode, "VerboseOrSummary") == 0);
+      tmt_trial_result item;
+      memset(&item, 0, sizeof(item));
+      snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-aabbccdd11223344");
+      snprintf(item.mutant.file, sizeof(item.mutant.file), "Demo.fst");
+      item.mutant.cand.edit.line = 10;
+      item.mutant.cand.edit.col = 7;
+      item.mutant.cand.rule_id = 1;
+      snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), "gte");
+      snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), "gt");
+      item.verdict = 2;
+      item.suppressed_by_baseline = cfg->verbose;
+      tmt_result_list rl = { &item, 1, 1 };
+      const char *out_p = "build/test_v110_text.txt";
+      FILE *of = fopen(out_p, "wb");
+      assert(of != NULL);
+      tmt_report_emit_ex(cfg, &rl, NULL, of);
+      fclose(of);
+      size_t olen = 0;
+      char *obuf = tmt_read_file(out_p, &olen);
+      assert(obuf && strstr(obuf, "[tmt-aabbccdd11223344]") != NULL);
+      if (cfg->verbose) {
+        assert(strstr(obuf, "SUPPRESSED") != NULL);
+      } else {
+        assert(strstr(obuf, "SPEC GAP") != NULL);
+      }
+      free(obuf);
+      remove(out_p);
+    } else if (strcmp(feat, "PriorMergeHash") == 0) {
+      const char *r1 = "build/test_v110_r1.json";
+      const char *r2 = "build/test_v110_r2.json";
+      const char *j1 = (strcmp(pc, "UnsafeOrStale") == 0)
+        ? "{\"results\":[{\"id\":\"tmt-same1\",\"verdict\":\"proof_killed\"},{\"id\":\"tmt-same2\",\"verdict\":\"proof_killed\",\"fileHash\":\"0000000000000001\"}]}"
+        : "{\"results\":[{\"id\":\"tmt-same1\",\"verdict\":\"spec_gap\",\"testRan\":true,\"testFailed\":true,\"fileHash\":\"1111222233334444\"}]}";
+      const char *j2 = (strcmp(pc, "UnsafeOrStale") == 0)
+        ? "{\"results\":[{\"id\":\"tmt-same1\",\"verdict\":\"proof_killed\",\"fileHash\":\"abcdef0123456789\"},{\"id\":\"tmt-same2\",\"verdict\":\"proof_killed\",\"fileHash\":\"fedcba9876543210\"}]}"
+        : "{\"results\":[{\"id\":\"tmt-same1\",\"verdict\":\"proof_killed\",\"fileHash\":\"1111222233334444\"}]}";
+      assert(tmt_write_file(r1, j1, strlen(j1)));
+      assert(tmt_write_file(r2, j2, strlen(j2)));
+      tmt_result_list pk = {0};
+      char perr[256] = "";
+      assert(tmt_prior_report_load_killed(r1, &pk, perr, sizeof(perr)));
+      assert(tmt_prior_report_load_killed(r2, &pk, perr, sizeof(perr)));
+      if (strcmp(pc, "UnsafeOrStale") == 0) {
+        /* Distinct (id, fileHash) entries are preserved so stale/missing hashes never shadow fresh ones */
+        assert(pk.count == 4);
+        bool found_fresh1 = false, found_fresh2 = false;
+        for (size_t k = 0; k < pk.count; k++) {
+          if (strcmp(pk.items[k].mutant.finding_id, "tmt-same1") == 0 &&
+              strcmp(pk.items[k].mutant.file_hash, "abcdef0123456789") == 0) found_fresh1 = true;
+          if (strcmp(pk.items[k].mutant.finding_id, "tmt-same2") == 0 &&
+              strcmp(pk.items[k].mutant.file_hash, "fedcba9876543210") == 0) found_fresh2 = true;
+        }
+        assert(found_fresh1 && found_fresh2);
+      } else {
+        /* Same (id, fileHash) deduplicates and upgrades to proof_killed */
+        assert(pk.count == 1 && pk.items[0].verdict == 1);
+      }
+      free(pk.items);
+      remove(r1);
+      remove(r2);
+    } else if (strcmp(feat, "CheckpointSummary") == 0) {
+      tmt_config_init(cfg);
+      cfg->format = (strcmp(fmt, "Json") == 0) ? TMT_FMT_JSON
+                  : (strcmp(fmt, "Markdown") == 0) ? TMT_FMT_MARKDOWN : TMT_FMT_TEXT;
+      tmt_trial_result item;
+      memset(&item, 0, sizeof(item));
+      snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-cp1");
+      snprintf(item.mutant.file, sizeof(item.mutant.file), "Cp.fst");
+      item.mutant.cand.edit.line = 5;
+      item.mutant.cand.edit.col = 3;
+      item.mutant.cand.rule_id = 2;
+      snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), ">=");
+      snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), ">");
+      item.verdict = 1;
+      tmt_result_list rl = { &item, 1, 1 };
+      tmt_report_meta meta;
+      memset(&meta, 0, sizeof(meta));
+      meta.has_checkpoint = true;
+      meta.checkpoint_reused = (strcmp(pc, "AllCached") == 0) ? 1 : 0;
+      meta.baseline_skipped = (strcmp(pc, "AllCached") == 0);
+      if (meta.baseline_skipped) snprintf(meta.baseline_skip_reason, sizeof(meta.baseline_skip_reason), "checkpoint");
+      const char *out_p = "build/test_v110_cp_out.txt";
+      FILE *of = fopen(out_p, "wb");
+      assert(of != NULL);
+      tmt_report_emit_ex(cfg, &rl, &meta, of);
+      fclose(of);
+      size_t olen = 0;
+      char *obuf = tmt_read_file(out_p, &olen);
+      assert(obuf != NULL);
+      if (strcmp(pc, "AllCached") == 0) {
+        if (cfg->format == TMT_FMT_JSON) {
+          assert(strstr(obuf, "\"baselineSkipped\": true") != NULL);
+          assert(strstr(obuf, "\"baselineSkipReason\": \"checkpoint\"") != NULL);
+          assert(strstr(obuf, "\"reusedFromCheckpoint\": 1") != NULL);
+        } else if (cfg->format == TMT_FMT_MARKDOWN) {
+          assert(strstr(obuf, "| Reused (checkpoint) | 1 |") != NULL);
+          assert(strstr(obuf, "| Baseline | skipped (checkpoint) |") != NULL);
+        } else {
+          assert(strstr(obuf, "reused 1 from checkpoint") != NULL);
+          assert(strstr(obuf, "baseline skipped (checkpoint)") != NULL);
+        }
+      } else if (cfg->format == TMT_FMT_MARKDOWN) {
+        assert(strstr(obuf, "| Baseline | skipped") == NULL);
+      }
+      free(obuf);
+      remove(out_p);
+    } else if (strcmp(feat, "MarkdownSummary") == 0) {
+      tmt_config_init(cfg);
+      cfg->format = TMT_FMT_MARKDOWN;
+      cfg->markdown_summary = true;
+      tmt_trial_result item;
+      memset(&item, 0, sizeof(item));
+      snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-mdsum1");
+      snprintf(item.mutant.file, sizeof(item.mutant.file), "Sum.fst");
+      item.mutant.cand.edit.line = 8;
+      item.mutant.cand.edit.col = 4;
+      item.mutant.cand.rule_id = 2;
+      snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), ">=");
+      snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), ">");
+      item.verdict = 2;
+      tmt_result_list rl = { &item, 1, 1 };
+      tmt_report_meta meta;
+      memset(&meta, 0, sizeof(meta));
+      if (strcmp(pc, "AllCached") == 0) {
+        meta.has_checkpoint = true;
+        meta.checkpoint_reused = 1;
+        meta.baseline_skipped = true;
+        snprintf(meta.baseline_skip_reason, sizeof(meta.baseline_skip_reason), "checkpoint");
+      }
+      const char *out_p = "build/test_v110_mdsum.md";
+      FILE *of = fopen(out_p, "wb");
+      assert(of != NULL);
+      tmt_report_emit_ex(cfg, &rl, &meta, of);
+      fclose(of);
+      size_t olen = 0;
+      char *obuf = tmt_read_file(out_p, &olen);
+      assert(obuf != NULL);
+      assert(strstr(obuf, "<details>\n<summary>Per-File Summary (1 file)</summary>") != NULL);
+      assert(strstr(obuf, "<details>\n<summary>Findings (1)</summary>") != NULL);
+      assert(strstr(obuf, "</details>") != NULL);
+      assert(strstr(obuf, "## Findings") == NULL);
+      free(obuf);
+      remove(out_p);
+    } else if (strcmp(feat, "SamplePriorKilled") == 0) {
+      char perr[256] = "";
+      tmt_config_init(cfg);
+      if (strcmp(mode, "Sampled") == 0) {
+        char *argv_ok[] = {"tmfstar", "analyze", "--sample-prior-killed", "2", "--markdown-summary", "Demo.fst"};
+        assert(tmt_config_parse_args(cfg, 6, argv_ok, perr, sizeof(perr)));
+        assert(cfg->sample_prior_killed == 2 && cfg->markdown_summary);
+        tmt_config_autodiscover(cfg);
+        assert(cfg->format == TMT_FMT_MARKDOWN);
+      } else {
+        char *argv_bad1[] = {"tmfstar", "analyze", "--sample-prior-killed", "-1", "Demo.fst"};
+        assert(!tmt_config_parse_args(cfg, 5, argv_bad1, perr, sizeof(perr)));
+        tmt_config_init(cfg);
+        char *argv_bad2[] = {"tmfstar", "analyze", "--sample-prior-killed", "1000001", "Demo.fst"};
+        assert(!tmt_config_parse_args(cfg, 5, argv_bad2, perr, sizeof(perr)));
+        /* --sample-prior-killed + --report-only must be rejected */
+        tmt_config_init(cfg);
+        char *argv_bad3[] = {"tmfstar", "analyze", "--report-only", "--sample-prior-killed", "1", "Demo.fst"};
+        assert(!tmt_config_parse_args(cfg, 6, argv_bad3, perr, sizeof(perr)));
+        assert(strstr(perr, "--report-only") != NULL);
+        /* Option typo suggestions for new flags */
+        const char *s1 = tmt_suggest_option_name("--markdown-summar");
+        assert(s1 && strcmp(s1, "--markdown-summary") == 0);
+        const char *s2 = tmt_suggest_option_name("--sample-prior-kille");
+        assert(s2 && strcmp(s2, "--sample-prior-killed") == 0);
+      }
+    }
+  }
+  fclose(fp);
+  assert(rows >= 16);
+
+  /* Config file loading for markdownSummary and samplePriorKilled (including strict rejection) */
+  const char *cfg_p = "build/test_v110_cfg.json";
+  const char *cfg_j = "{\"testCmd\": \"samplePriorKilled\", \"markdownSummary\": true, \"samplePriorKilled\": 3}\n";
+  assert(tmt_write_file(cfg_p, cfg_j, strlen(cfg_j)));
+  tmt_config_init(cfg);
+  tmt_config_load_project_file(cfg, cfg_p);
+  assert(cfg->markdown_summary && cfg->sample_prior_killed == 3);
+  remove(cfg_p);
+
+  const char *cfg_bad_vals[] = {
+    "{\"samplePriorKilled\": 1.5}\n",
+    "{\"samplePriorKilled\": 1 2}\n",
+    "{\"samplePriorKilled\": 1000001}\n",
+    "{\"samplePriorKilled\": 999999999999999999999}\n"
+  };
+  for (size_t k = 0; k < 4; k++) {
+    assert(tmt_write_file(cfg_p, cfg_bad_vals[k], strlen(cfg_bad_vals[k])));
+    tmt_config_init(cfg);
+    tmt_config_load_project_file(cfg, cfg_p);
+    assert(cfg->sample_prior_killed == 0);
+    remove(cfg_p);
+  }
+
+  free(cfg);
+  printf("PASS: PICT v110-dogfood (%d rows + SARIF URI + text ID + prior merge + checkpoint summary + markdown-summary + sample-prior-killed)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -2205,6 +2524,7 @@ int main(int argc, char **argv) {
   test_v080_dogfood_fixes(argc >= 9 ? argv[8] : "verification/pict/v080-dogfood.tsv");
   test_v090_dogfood_fixes(argc >= 10 ? argv[9] : "verification/pict/v090-dogfood.tsv");
   test_v100_dogfood_fixes(argc >= 11 ? argv[10] : "verification/pict/v100-dogfood.tsv");
+  test_v110_dogfood_fixes(argc >= 12 ? argv[11] : "verification/pict/v110-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

@@ -1,0 +1,12 @@
+# PICT model for v0.11.0 dogfooding fixes (TS v0.11.1 cross-language improvements)
+Feature: SarifUriEncode, TextFindingId, PriorMergeHash, CheckpointSummary, MarkdownSummary, SamplePriorKilled
+Format: Text, Json, Markdown, Sarif
+PathOrCache: NormalRel, SpecialChars, UnsafeOrStale, AllCached
+Mode: Default, VerboseOrSummary, Sampled
+
+IF [Feature] = "SarifUriEncode" THEN [Format] = "Sarif" AND [Mode] = "Default" AND [PathOrCache] IN {"NormalRel", "SpecialChars", "UnsafeOrStale"};
+IF [Feature] = "TextFindingId" THEN [Format] = "Text" AND [PathOrCache] = "NormalRel" AND [Mode] IN {"Default", "VerboseOrSummary"};
+IF [Feature] = "PriorMergeHash" THEN [Format] = "Json" AND [PathOrCache] IN {"NormalRel", "UnsafeOrStale"} AND [Mode] = "Default";
+IF [Feature] = "CheckpointSummary" THEN [Format] IN {"Text", "Json", "Markdown"} AND [PathOrCache] IN {"NormalRel", "AllCached"} AND [Mode] = "Default";
+IF [Feature] = "MarkdownSummary" THEN [Format] = "Markdown" AND [PathOrCache] IN {"NormalRel", "AllCached"} AND [Mode] = "VerboseOrSummary";
+IF [Feature] = "SamplePriorKilled" THEN [Format] IN {"Text", "Json"} AND [PathOrCache] = "NormalRel" AND [Mode] IN {"Default", "Sampled"};

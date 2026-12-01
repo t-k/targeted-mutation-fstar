@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.10.0"
+#define TMT_VERSION "0.11.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -68,6 +68,7 @@ typedef struct {
   bool no_config;
   bool audit_ignores;
   bool clean_created;
+  bool markdown_summary;
 
   tmt_format format;
   uint32_t z3rlimit;
@@ -75,6 +76,7 @@ typedef struct {
   uint32_t baseline_timeout_sec;
   uint32_t kill_grace_sec;
   uint32_t concurrency;
+  uint32_t sample_prior_killed;
   int32_t shard_index;
   int32_t shard_total;
 
@@ -170,6 +172,7 @@ typedef struct {
   bool grace_escalated;
   bool ignored_killable;
   bool skipped_from_prior;
+  bool sampled_prior_killed;
   bool unevaluated;
   int64_t witness_val;
   int64_t synthesized_threshold;
@@ -208,6 +211,11 @@ typedef struct {
   bool check_dependents;
   bool audit_ignores;
   bool has_prior_reports;
+  bool has_checkpoint;
+  size_t checkpoint_reused;
+  size_t sampled_prior_killed;
+  bool baseline_skipped;
+  char baseline_skip_reason[32];
   bool trace_baseline_failed;
   char trace_warning[512];
   bool incomplete;
@@ -482,6 +490,8 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
                           const char *query, FILE *out, FILE *err_out);
 void tmt_md_escape_cell(FILE *out, const char *s);
 void tmt_md_code_span_cell(FILE *out, const char *s);
+bool tmt_sarif_encode_relative_uri(const char *path, char *out, size_t cap);
+bool tmt_sarif_encode_uri(const char *path, char *out, size_t cap);
 char *tmt_read_stream_all(FILE *fp, size_t max_bytes, size_t *out_len, bool *overflow_out);
 
 #endif

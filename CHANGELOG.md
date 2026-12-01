@@ -2,6 +2,21 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.11.0] - 2026-12-01
+
+### Added
+
+- **Compact PR-ready Markdown output (`--markdown-summary`, config `markdownSummary`)**: Emits a compact Markdown report using collapsible `<details>` sections for Per-File Summary, Findings, and Unreached Files while keeping the top-level Summary table visible. Defaults output format to `markdown` when `--format` is omitted.
+- **Deterministic prior-killed sampling (`--sample-prior-killed N`, config `samplePriorKilled`)**: Deterministically selects up to `N` prior-killed candidates from `--skip-killed-from` and re-runs them (bypassing both prior-report skipping and checkpoint reuse) so two-stage workflows can spot-check independent layer coverage. Supported in both `analyze` (`sampledPriorKilled` in JSON items/summary and progress logs) and `list` (`sampledPriorKilledCount` / `[sample-prior-killed]`), and rejected when combined with `--report-only`.
+- **Full finding IDs in human text reports**: Text reports now display the full 20-character `[tmt-<16hex>]` finding ID on every finding line (and `--verbose` `SUPPRESSED` lines) so IDs can be copied directly into `targeted-mutation-fstar explain <ID>`.
+- **Checkpoint reuse count, baseline-skip reporting, and start-of-run progress breakdown**: Tracks the exact number of checkpoint entries applied in the current run (`reusedFromCheckpoint` in JSON, `reused N from checkpoint` in text, `Reused (checkpoint)` in Markdown), records when baselines are skipped (`baselineSkipped` / `baselineSkipReason` in JSON, `baseline skipped (<reason>)` in text/Markdown), and prints the breakdown of remaining, prior-report, sampled-prior, checkpoint, and ignored counts at evaluation start.
+
+### Fixed
+
+- **SARIF 2.1.0 `artifactLocation.uri` percent-encoding and path safety**: Percent-encodes each path segment per RFC 3986 (handling spaces, `#`, `?`, `%`, non-ASCII UTF-8, and POSIX `\` as `%5C`), rejects absolute paths, Windows drive letters, UNC paths, Windows root-relative paths, control characters, and `..` traversal from relative URIs (using `file:///` URIs for valid out-of-workspace absolute paths and omitting `locations` rather than emitting raw invalid paths on encoding failure).
+- **Multi-report `--skip-killed-from` merging with stale/missing `fileHash`**: Deduplicates prior-killed entries by `(finding_id, file_hash)` so stale or `fileHash`-missing entries in an earlier report never shadow or overwrite fresh entries in a later report.
+- **Checkpoint context isolation for `-I` and `--include-specs`**: Incorporates raw `-I`/`--include` paths (length-prefixed to prevent boundary collisions) and `--include-specs` into the checkpoint fingerprint while preserving backward compatibility with `v5p`/`v6p` checkpoints when neither flag is used.
+
 ## [0.10.0] - 2026-12-01
 
 ### Added
