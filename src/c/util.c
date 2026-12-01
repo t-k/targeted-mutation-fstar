@@ -317,7 +317,8 @@ const char *tmt_suggest_option_name(const char *input) {
     "-h", "--help", "-V", "--version", "-q", "--quiet", "--verbose",
     "-I", "--include", "-j", "--concurrency",
     "--list", "--list-rules", "--proof-only", "--no-config",
-    "--audit-ignores", "--clean-created", "--markdown-summary", "--fast-fn", "--no-fast-stage",
+    "--audit-ignores", "--clean-created", "--markdown-summary", "--test-timeout-as-killed",
+    "--fast-fn", "--no-fast-stage",
     "--include-specs", "--fail-on-gaps", "--fail-on-spec-gaps",
     "--fail-on-timeout", "--min-completion-rate", "--require-candidates",
     "--check-dependents", "--retest", "--report-only", "--replace-baseline",
@@ -2014,8 +2015,9 @@ uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
   return h;
 }
 
-bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
-                           uint32_t *count, uint32_t max_files, bool *overflowed) {
+static bool collect_fst_files_rec(const char *path, char files[][TMT_MAX_PATH],
+                                  uint32_t *count, uint32_t max_files, bool *overflowed,
+                                  tmt_collect_stats *stats, bool is_top_level) {
   struct stat st;
   if (stat(path, &st) != 0) return false;
   if (S_ISREG(st.st_mode)) {
@@ -2026,6 +2028,13 @@ bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
       } else if (overflowed) {
         *overflowed = true;
       }
+    } else if (ends_with(path, ".fsti")) {
+      if (stats) {
+        stats->fsti_count++;
+        if (is_top_level) stats->explicit_fsti_targets++;
+      }
+    } else if (is_top_level && stats) {
+      stats->explicit_non_fst_targets++;
     }
     return true;
   }
@@ -2042,7 +2051,7 @@ bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
           strcmp(fd.cFileName, "node_modules") == 0) continue;
       char child[TMT_MAX_PATH];
       snprintf(child, sizeof(child), "%s/%s", path, fd.cFileName);
-      tmt_collect_fst_files(child, files, count, max_files, overflowed);
+      collect_fst_files_rec(child, files, count, max_files, overflowed, stats, false);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     return true;
@@ -2056,13 +2065,24 @@ bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
           strcmp(ent->d_name, "node_modules") == 0) continue;
       char child[TMT_MAX_PATH];
       snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-      tmt_collect_fst_files(child, files, count, max_files, overflowed);
+      collect_fst_files_rec(child, files, count, max_files, overflowed, stats, false);
     }
     closedir(d);
     return true;
 #endif
   }
   return false;
+}
+
+bool tmt_collect_fst_files_ex(const char *path, char files[][TMT_MAX_PATH],
+                              uint32_t *count, uint32_t max_files, bool *overflowed,
+                              tmt_collect_stats *stats) {
+  return collect_fst_files_rec(path, files, count, max_files, overflowed, stats, true);
+}
+
+bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
+                           uint32_t *count, uint32_t max_files, bool *overflowed) {
+  return collect_fst_files_rec(path, files, count, max_files, overflowed, NULL, true);
 }
 
 /* ---------- Working-tree drift detection & optional --clean-created ---------- */

@@ -1,0 +1,17 @@
+Feature	Format	SourceOrTimeout	TimeoutAsKilled	AuditIgnores
+ZeroFstDiagnostic	Text	FstiOnly	Off	Off
+ZeroFstDiagnostic	Text	OtherFile	Off	Off
+ZeroFstDiagnostic	Text	SpecOnlyFst	Off	Off
+TestTimeoutClassification	Text	Layer2Timeout	Off	Off
+TestTimeoutClassification	Json	Layer2Timeout	Off	Off
+TestTimeoutClassification	Markdown	Layer2Timeout	Off	Off
+TestTimeoutClassification	Explain	Layer2Timeout	Off	Off
+TestTimeoutClassification	Text	Layer2Timeout	On	Off
+TestTimeoutClassification	Json	Layer2Timeout	On	Off
+TestTimeoutClassification	Markdown	Layer2Timeout	On	Off
+TestTimeoutClassification	Explain	Layer2Timeout	On	Off
+TestTimeoutClassification	Json	Layer1Timeout	On	Off
+TestTimeoutClassification	Json	Layer2Timeout	Off	On
+TestTimeoutClassification	Json	Layer2Timeout	On	On
+SurvivedIgnoreHint	Text	SurvivedGap	Off	Off
+SurvivedIgnoreHint	Markdown	SurvivedGap	Off	Off

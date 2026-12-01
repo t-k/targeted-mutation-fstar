@@ -192,7 +192,7 @@ static bool is_known_config_key(const char *key) {
     "cFile", "cTestCmd",
     "baseline", "include", "exclude", "checkpointInputs", "skipKilledFrom",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
-    "proofOnly", "auditIgnores", "cleanCreated", "markdownSummary", "samplePriorKilled",
+    "proofOnly", "auditIgnores", "cleanCreated", "markdownSummary", "testTimeoutAsKilled", "samplePriorKilled",
     "failOnGaps", "failOnSpecGaps", "failOnTimeout",
     "minCompletionRate", "requireCandidates", "checkDependents",
     "retest", "replaceBaseline", "checkpointResetOnMismatch"
@@ -276,6 +276,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_bool(json, "auditIgnores", &cfg->audit_ignores);
   find_json_bool(json, "cleanCreated", &cfg->clean_created);
   find_json_bool(json, "markdownSummary", &cfg->markdown_summary);
+  find_json_bool(json, "testTimeoutAsKilled", &cfg->test_timeout_as_killed);
   {
     bool spk_invalid = false;
     uint32_t spk_val = 0;
@@ -407,6 +408,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->clean_created = true;
     } else if (strcmp(a, "--markdown-summary") == 0) {
       cfg->markdown_summary = true;
+    } else if (strcmp(a, "--test-timeout-as-killed") == 0) {
+      cfg->test_timeout_as_killed = true;
     } else if (strcmp(a, "--fast-fn") == 0) {
       cfg->fast_fn = true;
     } else if (strcmp(a, "--no-fast-stage") == 0) {
@@ -736,6 +739,7 @@ void tmt_print_help(FILE *out) {
     "  --fast-fn               Use F* --admit_except Module.fn for faster large-file trials\n"
     "  --check-dependents      Re-verify dependent local modules when a mutant survives its own module\n"
     "  --test-cmd CMD          Layer 2 shell command to test PROOF_SURVIVED mutants\n"
+    "  --test-timeout-as-killed Treat Layer 2 --test-cmd timeouts as test-killed SPEC GAP (not Layer 1 F* timeouts)\n"
     "  --after-abnormal-exit CMD Cleanup hook run when a trial times out or exits by signal\n"
     "  --after-failed-trial CMD  Reset hook run after a failed/timed-out/crashed Layer 2 --test-cmd trial\n"
     "  --c-file PATH           Layer 2 KaRaMeL-extracted C file for operand tracing\n"

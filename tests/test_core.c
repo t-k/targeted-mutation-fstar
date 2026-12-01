@@ -2503,6 +2503,337 @@ static void test_v110_dogfood_fixes(const char *tsv_path) {
   printf("PASS: PICT v110-dogfood (%d rows + SARIF URI + text ID + prior merge + checkpoint summary + markdown-summary + sample-prior-killed)\n", rows);
 }
 
+static void test_v120_dogfood_fixes(const char *tsv_path) {
+  FILE *fp = fopen(tsv_path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  int rows = 0;
+
+  while (fgets(line, sizeof(line), fp)) {
+    char *feat = strtok(line, "\t\r\n");
+    char *fmt = strtok(NULL, "\t\r\n");
+    char *src = strtok(NULL, "\t\r\n");
+    char *tak = strtok(NULL, "\t\r\n");
+    char *aud = strtok(NULL, "\t\r\n");
+    if (!feat || !fmt || !src || !tak || !aud) continue;
+    rows++;
+
+    if (strcmp(feat, "ZeroFstDiagnostic") == 0) {
+      const char *dir_p = "build/test_v120_zero_fst";
+      tmt_rm_rf(dir_p);
+      assert(tmt_mkdir_p(dir_p));
+      char files[8][TMT_MAX_PATH];
+      uint32_t fcnt = 0;
+      bool ovf = false;
+      tmt_collect_stats st;
+      memset(&st, 0, sizeof(st));
+      if (strcmp(src, "FstiOnly") == 0) {
+        char fsti_p[TMT_MAX_PATH];
+        snprintf(fsti_p, sizeof(fsti_p), "%s/Api.fsti", dir_p);
+        assert(tmt_write_file(fsti_p, "module Api\nval f : int -> int\n", 30));
+        assert(tmt_collect_fst_files_ex(dir_p, files, &fcnt, 8, &ovf, &st));
+        assert(fcnt == 0 && st.fsti_count == 1 && st.explicit_fsti_targets == 0);
+        memset(&st, 0, sizeof(st));
+        assert(tmt_collect_fst_files_ex(fsti_p, files, &fcnt, 8, &ovf, &st));
+        assert(fcnt == 0 && st.fsti_count == 1 && st.explicit_fsti_targets == 1);
+      } else if (strcmp(src, "OtherFile") == 0) {
+        char c_p[TMT_MAX_PATH];
+        snprintf(c_p, sizeof(c_p), "%s/main.c", dir_p);
+        assert(tmt_write_file(c_p, "int main(void){return 0;}\n", 26));
+        assert(tmt_collect_fst_files_ex(c_p, files, &fcnt, 8, &ovf, &st));
+        assert(fcnt == 0 && st.fsti_count == 0 && st.explicit_non_fst_targets == 1);
+      } else if (strcmp(src, "SpecOnlyFst") == 0) {
+        const char *spec_src = "module SpecOnly\nval f (x: int) : Tot bool\n";
+        TmtPulseTypes_candidate cands[16];
+        uint32_t n = TmtPulseExtractor_extract_fst((uint8_t *)spec_src, (uint32_t)strlen(spec_src),
+                                                   cands, 16, false, false);
+        assert(n == 0);
+      }
+      tmt_rm_rf(dir_p);
+    } else if (strcmp(feat, "TestTimeoutClassification") == 0) {
+      tmt_trial_result item;
+      memset(&item, 0, sizeof(item));
+      snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-1200120012001200");
+      snprintf(item.mutant.file, sizeof(item.mutant.file), "Loop.fst");
+      snprintf(item.mutant.canonical_file, sizeof(item.mutant.canonical_file), "Loop.fst");
+      snprintf(item.mutant.enclosing_fn, sizeof(item.mutant.enclosing_fn), "wait_ready");
+      item.mutant.cand.edit.line = 12;
+      item.mutant.cand.edit.col = 9;
+      item.mutant.cand.rule_id = 2;
+      snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), "<");
+      snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), "<=");
+      snprintf(item.mutant.file_hash, sizeof(item.mutant.file_hash), "0123456789abcdef");
+
+      bool is_l2 = (strcmp(src, "Layer2Timeout") == 0);
+      bool as_killed = (strcmp(tak, "On") == 0);
+      bool audit_ign = (strcmp(aud, "On") == 0);
+
+      if (is_l2) {
+        item.proof_passed = true;
+        item.test_ran = true;
+        item.test_timed_out = true;
+        snprintf(item.detail, sizeof(item.detail),
+                 "Layer 2 --test-cmd timed out after 2s (setup 0.1s, exec 2.0s)");
+        if (audit_ign && as_killed) {
+          item.test_failed = true;
+          item.ignored_killable = true;
+          item.verdict = 8;
+        } else if (as_killed) {
+          item.test_failed = true;
+          item.verdict = 2;
+        } else {
+          item.test_failed = false;
+          item.verdict = 7;
+        }
+      } else {
+        /* Layer 1 F* timeout is ALWAYS verdict 7 even if --test-timeout-as-killed is set */
+        item.proof_passed = false;
+        item.test_ran = false;
+        item.test_timed_out = false;
+        item.verdict = 7;
+        snprintf(item.detail, sizeof(item.detail), "F* verification timed out after 2s (stage 1: --admit_except)");
+      }
+
+      tmt_config_init(cfg);
+      tmt_result_list rl = { &item, 1, 1 };
+      const char *out_p = "build/test_v120_out.txt";
+      if (strcmp(fmt, "Explain") == 0) {
+        cfg->format = TMT_FMT_JSON;
+        FILE *jf = fopen(out_p, "wb");
+        assert(jf != NULL);
+        tmt_report_emit_ex(cfg, &rl, NULL, jf);
+        fclose(jf);
+        size_t jlen = 0;
+        char *jbuf = tmt_read_file(out_p, &jlen);
+        assert(jbuf != NULL);
+        const char *exp_p = "build/test_v120_exp.txt";
+        cfg->format = TMT_FMT_TEXT;
+        FILE *ef = fopen(exp_p, "wb");
+        assert(ef != NULL);
+        assert(tmt_explain_from_json(cfg, jbuf, jlen, "tmt-1200120012001200", ef, stderr) == 0);
+        fclose(ef);
+        size_t elen = 0;
+        char *ebuf = tmt_read_file(exp_p, &elen);
+        assert(ebuf != NULL);
+        if (is_l2 && !as_killed) {
+          assert(strstr(ebuf, "testTimedOut=true") != NULL);
+          assert(strstr(ebuf, "--test-timeout-as-killed") != NULL);
+        } else if (is_l2 && as_killed && !audit_ign) {
+          assert(strstr(ebuf, "testTimedOut=true") != NULL);
+          assert(strstr(ebuf, "Layer 2 test timeout") != NULL);
+        } else if (is_l2 && as_killed && audit_ign) {
+          assert(strstr(ebuf, "testTimedOut=true") != NULL);
+          assert(strstr(ebuf, "audit-ignores") != NULL);
+        } else if (!is_l2) {
+          assert(strstr(ebuf, "F* verification timed out") != NULL);
+          assert(strstr(ebuf, "testTimedOut=true") == NULL);
+        }
+        free(ebuf);
+        free(jbuf);
+        remove(exp_p);
+        remove(out_p);
+      } else {
+        if (strcmp(fmt, "Json") == 0) cfg->format = TMT_FMT_JSON;
+        else if (strcmp(fmt, "Markdown") == 0) cfg->format = TMT_FMT_MARKDOWN;
+        else cfg->format = TMT_FMT_TEXT;
+        FILE *of = fopen(out_p, "wb");
+        assert(of != NULL);
+        tmt_report_emit_ex(cfg, &rl, NULL, of);
+        fclose(of);
+        size_t olen = 0;
+        char *obuf = tmt_read_file(out_p, &olen);
+        assert(obuf != NULL);
+        if (strcmp(fmt, "Json") == 0) {
+          if (is_l2) {
+            assert(strstr(obuf, "\"testTimedOut\":true") != NULL);
+            assert(strstr(obuf, "\"testTimeout\": 1") != NULL);
+          } else {
+            assert(strstr(obuf, "\"testTimedOut\":true") == NULL);
+            assert(strstr(obuf, "\"testTimeout\"") == NULL);
+          }
+          if (is_l2 && as_killed && !audit_ign) {
+            assert(strstr(obuf, "\"verdict\":\"spec_gap\"") != NULL);
+            assert(strstr(obuf, "\"testFailed\":true") != NULL);
+          } else if (is_l2 && as_killed && audit_ign) {
+            assert(strstr(obuf, "\"verdict\":\"ignored\"") != NULL);
+            assert(strstr(obuf, "\"ignoredKillable\":true") != NULL);
+          } else if (is_l2) {
+            assert(strstr(obuf, "\"verdict\":\"timeout\"") != NULL);
+          }
+        } else if (strcmp(fmt, "Markdown") == 0) {
+          if (is_l2) {
+            assert(strstr(obuf, "| Test timeout | 1 |") != NULL);
+            if (as_killed && !audit_ign) assert(strstr(obuf, "caught by Layer 2 test timeout") != NULL);
+          } else {
+            assert(strstr(obuf, "| Test timeout |") == NULL);
+          }
+        } else {
+          if (is_l2) {
+            assert(strstr(obuf, "1 test_timeout") != NULL);
+            if (as_killed && !audit_ign) assert(strstr(obuf, "caught by Layer 2 test timeout") != NULL);
+          } else {
+            assert(strstr(obuf, "test_timeout") == NULL);
+          }
+        }
+        free(obuf);
+        remove(out_p);
+      }
+    } else if (strcmp(feat, "SurvivedIgnoreHint") == 0) {
+      tmt_trial_result item;
+      memset(&item, 0, sizeof(item));
+      snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-5555666677778888");
+      snprintf(item.mutant.file, sizeof(item.mutant.file), "Surv.fst");
+      item.mutant.cand.edit.line = 7;
+      item.mutant.cand.edit.col = 11;
+      item.mutant.cand.rule_id = 2;
+      snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), ">=");
+      snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), ">");
+      item.proof_passed = true;
+      item.test_ran = true;
+      item.test_failed = false;
+      item.verdict = 5;
+
+      tmt_config_init(cfg);
+      cfg->format = (strcmp(fmt, "Markdown") == 0) ? TMT_FMT_MARKDOWN : TMT_FMT_TEXT;
+      tmt_result_list rl = { &item, 1, 1 };
+      const char *out_p = "build/test_v120_surv.txt";
+      FILE *of = fopen(out_p, "wb");
+      assert(of != NULL);
+      tmt_report_emit_ex(cfg, &rl, NULL, of);
+      fclose(of);
+      size_t olen = 0;
+      char *obuf = tmt_read_file(out_p, &olen);
+      assert(obuf != NULL);
+      assert(strstr(obuf, "// tmt:ignore[infix-cmp-boundary@11:>] equivalent") != NULL);
+      free(obuf);
+      remove(out_p);
+    }
+  }
+  fclose(fp);
+  assert(rows >= 15);
+
+  /* Config, CLI flag, typo suggestion, checkpoint round-trip, and prior-report testTimedOut */
+  tmt_config_init(cfg);
+  char perr[256] = "";
+  char *av_flag[] = { "targeted-mutation-fstar", "analyze", "--test-timeout-as-killed", "a.fst" };
+  assert(tmt_config_parse_args(cfg, 4, av_flag, perr, sizeof(perr)));
+  assert(cfg->test_timeout_as_killed);
+
+  const char *sugg = tmt_suggest_option_name("--test-timeout-as-kiled");
+  assert(sugg != NULL && strcmp(sugg, "--test-timeout-as-killed") == 0);
+
+  const char *cfg_p = "build/test_v120_cfg.json";
+  assert(tmt_write_file(cfg_p, "{\"testTimeoutAsKilled\": true}\n", 30));
+  tmt_config_init(cfg);
+  tmt_config_load_project_file(cfg, cfg_p);
+  assert(cfg->test_timeout_as_killed);
+  remove(cfg_p);
+
+  const char *cp_p = "build/test_v120_cp.jsonl";
+  remove(cp_p);
+  tmt_trial_result cp_in;
+  memset(&cp_in, 0, sizeof(cp_in));
+  snprintf(cp_in.mutant.finding_id, sizeof(cp_in.mutant.finding_id), "tmt-cp120");
+  cp_in.verdict = 2;
+  cp_in.proof_passed = true;
+  cp_in.test_ran = true;
+  cp_in.test_failed = true;
+  cp_in.test_timed_out = true;
+  assert(tmt_checkpoint_append_ex(cp_p, "ctx120", "pctx120", &cp_in));
+  tmt_result_list cp_loaded = {0};
+  size_t mis = 0;
+  assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &cp_loaded, &mis));
+  assert(cp_loaded.count == 1 && cp_loaded.items[0].test_timed_out && cp_loaded.items[0].verdict == 2);
+  free(cp_loaded.items);
+  remove(cp_p);
+
+  /* Legacy v0.11.0 checkpoint (no testTimedOut key): infer testTimedOut for Layer 2 timeout only */
+  const char *legacy_cp =
+    "{\"ctx\":\"ctx120\",\"id\":\"tmt-l1\",\"verdictCode\":7,\"verdict\":\"timeout\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false}\n"
+    "{\"ctx\":\"ctx120\",\"id\":\"tmt-l2\",\"verdictCode\":7,\"verdict\":\"timeout\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false}\n";
+  assert(tmt_write_file(cp_p, legacy_cp, strlen(legacy_cp)));
+  tmt_result_list leg_loaded = {0};
+  assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &leg_loaded, &mis));
+  assert(leg_loaded.count == 2);
+  assert(!leg_loaded.items[0].test_timed_out && leg_loaded.items[1].test_timed_out);
+  free(leg_loaded.items);
+  remove(cp_p);
+
+  /* explain with infraError=true + verdict=timeout + proofPassed=true + testRan=false must NOT say F* timed out */
+  const char *infra_json =
+    "{\"results\":[{\"id\":\"tmt-inf\",\"file\":\"A.fst\",\"line\":3,\"column\":5,\"rule\":\"infix-cmp-boundary/v1\","
+    "\"original\":\"<\",\"replacement\":\"<=\",\"verdict\":\"timeout\",\"proofPassed\":true,\"testRan\":false,"
+    "\"testFailed\":false,\"infraError\":true,\"detail\":\"failed to prepare isolated Layer 2 workspace\"}]}";
+  tmt_config_init(cfg);
+  cfg->format = TMT_FMT_TEXT;
+  const char *inf_out = "build/test_v120_inf.txt";
+  FILE *inf_fp = fopen(inf_out, "wb");
+  assert(inf_fp != NULL);
+  assert(tmt_explain_from_json(cfg, infra_json, strlen(infra_json), "tmt-inf", inf_fp, stderr) == 0);
+  fclose(inf_fp);
+  size_t ilen = 0;
+  char *ibuf = tmt_read_file(inf_out, &ilen);
+  assert(ibuf != NULL);
+  assert(strstr(ibuf, "Infrastructure or setup error") != NULL);
+  assert(strstr(ibuf, "F* verification timed out") == NULL);
+  assert(strstr(ibuf, "failed to prepare isolated Layer 2 workspace") != NULL);
+  free(ibuf);
+  remove(inf_out);
+
+  /* Text output sanitizes control chars (ESC, CR, LF) in detail (e.g. from external prior-report) */
+  tmt_trial_result ctrl_item;
+  memset(&ctrl_item, 0, sizeof(ctrl_item));
+  snprintf(ctrl_item.mutant.finding_id, sizeof(ctrl_item.mutant.finding_id), "tmt-ctrl");
+  snprintf(ctrl_item.mutant.file, sizeof(ctrl_item.mutant.file), "Ctrl.fst");
+  ctrl_item.mutant.cand.edit.line = 2;
+  ctrl_item.mutant.cand.edit.col = 4;
+  ctrl_item.mutant.cand.rule_id = 2;
+  snprintf(ctrl_item.mutant.original_text, sizeof(ctrl_item.mutant.original_text), "<");
+  snprintf(ctrl_item.mutant.replacement_text, sizeof(ctrl_item.mutant.replacement_text), "<=");
+  ctrl_item.verdict = 2;
+  ctrl_item.proof_passed = true;
+  ctrl_item.test_ran = true;
+  ctrl_item.test_failed = true;
+  ctrl_item.test_timed_out = true;
+  snprintf(ctrl_item.detail, sizeof(ctrl_item.detail), "ok\nFAKE_LINE\r\x1b[31mRED");
+  tmt_result_list ctrl_rl = { &ctrl_item, 1, 1 };
+  tmt_config_init(cfg);
+  cfg->format = TMT_FMT_TEXT;
+  FILE *cf = fopen(inf_out, "wb");
+  assert(cf != NULL);
+  tmt_report_emit_ex(cfg, &ctrl_rl, NULL, cf);
+  fclose(cf);
+  char *cbuf = tmt_read_file(inf_out, &ilen);
+  assert(cbuf != NULL);
+  assert(strchr(cbuf, '\x1b') == NULL);
+  assert(strstr(cbuf, "\\x1b[31mRED") != NULL);
+  assert(strstr(cbuf, "\nFAKE_LINE") == NULL);
+  free(cbuf);
+
+  /* Markdown output also sanitizes control chars (ESC, BS, CR, LF) in detail */
+  tmt_config_init(cfg);
+  cfg->format = TMT_FMT_MARKDOWN;
+  snprintf(ctrl_item.detail, sizeof(ctrl_item.detail), "ok\nFAKE\b\x1b[31mRED");
+  cf = fopen(inf_out, "wb");
+  assert(cf != NULL);
+  tmt_report_emit_ex(cfg, &ctrl_rl, NULL, cf);
+  fclose(cf);
+  cbuf = tmt_read_file(inf_out, &ilen);
+  assert(cbuf != NULL);
+  assert(strchr(cbuf, '\x1b') == NULL && strchr(cbuf, '\b') == NULL);
+  assert(strstr(cbuf, "\\\\x08\\\\x1b\\[31mRED") != NULL);
+  assert(strstr(cbuf, "\nFAKE") == NULL);
+  free(cbuf);
+  remove(inf_out);
+
+  free(cfg);
+  printf("PASS: PICT v120-dogfood (%d rows + zero-fst/.fsti + testTimedOut + --test-timeout-as-killed + survived ignore hint)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -2525,6 +2856,7 @@ int main(int argc, char **argv) {
   test_v090_dogfood_fixes(argc >= 10 ? argv[9] : "verification/pict/v090-dogfood.tsv");
   test_v100_dogfood_fixes(argc >= 11 ? argv[10] : "verification/pict/v100-dogfood.tsv");
   test_v110_dogfood_fixes(argc >= 12 ? argv[11] : "verification/pict/v110-dogfood.tsv");
+  test_v120_dogfood_fixes(argc >= 13 ? argv[12] : "verification/pict/v120-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

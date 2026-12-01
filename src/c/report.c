@@ -540,6 +540,12 @@ bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
     r->proof_passed = (strstr(line, "\"proofPassed\":true") != NULL);
     r->test_ran = (strstr(line, "\"testRan\":true") != NULL);
     r->test_failed = (strstr(line, "\"testFailed\":true") != NULL);
+    if (strstr(line, "\"testTimedOut\":true") != NULL) {
+      r->test_timed_out = true;
+    } else if (strstr(line, "\"testTimedOut\":false") == NULL &&
+               r->verdict == 7 && r->proof_passed && r->test_ran) {
+      r->test_timed_out = true;
+    }
     r->has_trace = (strstr(line, "\"hasTrace\":true") != NULL);
     r->reached = (strstr(line, "\"reached\":true") != NULL);
     r->diverged = (strstr(line, "\"diverged\":true") != NULL);
@@ -598,6 +604,9 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
           (long long)res->witness_val,
           (long long)res->synthesized_threshold,
           res->duration_ms);
+  if (res->test_timed_out) {
+    fprintf(fp, ",\"testTimedOut\":true");
+  }
   if (res->detail[0]) {
     fprintf(fp, ",\"detail\":");
     json_escape(fp, res->detail);
@@ -929,6 +938,10 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
                   if (strncmp(p, "true", 4) == 0) { r.test_failed = true; p += 4; }
                   else if (strncmp(p, "false", 5) == 0) { r.test_failed = false; p += 5; }
                   else break;
+                } else if (strcmp(ikey, "testTimedOut") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { r.test_timed_out = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { r.test_timed_out = false; p += 5; }
+                  else break;
                 } else if (strcmp(ikey, "infraError") == 0) {
                   if (strncmp(p, "true", 4) == 0) { r.infra_error = true; p += 4; }
                   else if (strncmp(p, "false", 5) == 0) { r.infra_error = false; p += 5; }
@@ -1153,18 +1166,20 @@ void tmt_md_code_span_cell(FILE *out, const char *s) {
 
 static void md_escape_text(FILE *out, const char *s) {
   if (!s) return;
-  for (const char *p = s; *p; p++) {
-    if (*p == '\n' || *p == '\r') fputc(' ', out);
-    else if (*p == '\\') fputs("\\\\", out);
-    else if (*p == '<') fputs("&lt;", out);
-    else if (*p == '>') fputs("&gt;", out);
-    else if (*p == '[') fputs("\\[", out);
-    else if (*p == ']') fputs("\\]", out);
-    else if (*p == '`') fputs("\\`", out);
-    else if (*p == '*') fputs("\\*", out);
-    else if (*p == '_') fputs("\\_", out);
-    else if (*p == '~') fputs("\\~", out);
-    else fputc(*p, out);
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    unsigned char c = *p;
+    if (c == '\n' || c == '\r' || c == '\t') fputc(' ', out);
+    else if (c < 0x20 || c == 0x7f) fprintf(out, "\\\\x%02x", (unsigned)c);
+    else if (c == '\\') fputs("\\\\", out);
+    else if (c == '<') fputs("&lt;", out);
+    else if (c == '>') fputs("&gt;", out);
+    else if (c == '[') fputs("\\[", out);
+    else if (c == ']') fputs("\\]", out);
+    else if (c == '`') fputs("\\`", out);
+    else if (c == '*') fputs("\\*", out);
+    else if (c == '_') fputs("\\_", out);
+    else if (c == '~') fputs("\\~", out);
+    else fputc((int)c, out);
   }
 }
 
@@ -1198,10 +1213,24 @@ static void md_code_span(FILE *out, const char *s) {
   for (size_t i = 0; i < fence; i++) fputc('`', out);
 }
 
+static void emit_sanitized_text(FILE *out, const char *s) {
+  if (!s) return;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    unsigned char c = *p;
+    if (c == '\n' || c == '\r' || c == '\t') {
+      fputc(' ', out);
+    } else if (c < 0x20 || c == 0x7f) {
+      fprintf(out, "\\x%02x", (unsigned)c);
+    } else {
+      fputc((int)c, out);
+    }
+  }
+}
+
 static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
                       const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
-  size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
+  size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
   bool verbose = (cfg && cfg->verbose);
 
@@ -1232,6 +1261,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
     evaluated++;
     if (r->grace_exited) grace_exited++;
     if (r->grace_escalated) grace_escalated++;
+    if (r->test_timed_out) test_timeouts++;
     if (r->ignored_killable) ignored_killable++;
     if (r->skipped_from_prior) skipped_prior++;
     if (r->suppressed_by_baseline) {
@@ -1287,7 +1317,13 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
                        ignore_hint, sizeof(ignore_hint));
     if (r->verdict == 2) {
       fprintf(out, "  F* proof accepted the mutated implementation%s\n",
-              r->test_failed ? " (caught by Layer 2 test)" : "");
+              r->test_timed_out ? " (caught by Layer 2 test timeout)"
+                                : (r->test_failed ? " (caught by Layer 2 test)" : ""));
+      if (r->test_timed_out && r->detail[0]) {
+        fputs("  ", out);
+        emit_sanitized_text(out, r->detail);
+        fputc('\n', out);
+      }
       fprintf(out, "  strengthen `ensures` / refinement contract (or suppress if equivalent: `%s`)\n",
               ignore_hint);
     } else if (r->verdict == 3 && r->has_witness) {
@@ -1297,10 +1333,17 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
     } else if (r->verdict == 4) {
       fprintf(out, "  F* proof accepted mutant and runtime trace diverged, yet tests passed\n");
       fprintf(out, "  suppress if equivalent: `%s`\n", ignore_hint);
+    } else if (r->verdict == 5) {
+      fprintf(out, "  F* proof and Layer 2 tests accepted mutant\n");
+      fprintf(out, "  suppress if equivalent: `%s`\n", ignore_hint);
     } else if (r->verdict == 7 && r->detail[0]) {
-      fprintf(out, "  %s\n", r->detail);
+      fputs("  ", out);
+      emit_sanitized_text(out, r->detail);
+      fputc('\n', out);
     } else if (r->verdict == 8 && r->ignored_killable && r->detail[0]) {
-      fprintf(out, "  %s\n", r->detail);
+      fputs("  ", out);
+      emit_sanitized_text(out, r->detail);
+      fputc('\n', out);
     }
   }
 
@@ -1342,6 +1385,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
   if (meta && meta->sampled_prior_killed > 0) fprintf(out, " | %zu sampled_prior_killed", meta->sampled_prior_killed);
   if (meta && meta->checkpoint_reused > 0) fprintf(out, " | reused %zu from checkpoint", meta->checkpoint_reused);
+  if (test_timeouts > 0) fprintf(out, " | %zu test_timeout", test_timeouts);
   if (grace_exited > 0) fprintf(out, " | %zu grace_exited", grace_exited);
   if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
@@ -1385,7 +1429,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   }
 
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
-  size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0, suppressed = 0;
+  size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
@@ -1393,6 +1437,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
     evaluated++;
     if (r->grace_exited) grace_exited++;
     if (r->grace_escalated) grace_escalated++;
+    if (r->test_timed_out) test_timeouts++;
     if (r->ignored_killable) ignored_killable++;
     if (r->skipped_from_prior) skipped_prior++;
     if (r->suppressed_by_baseline) { suppressed++; continue; }
@@ -1438,6 +1483,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out, "| Survived | %zu |\n", survived);
   fprintf(out, "| Unreached | %zu |\n", unreached);
   fprintf(out, "| Timeout | %zu |\n", timeouts);
+  if (test_timeouts > 0) fprintf(out, "| Test timeout | %zu |\n", test_timeouts);
   fprintf(out, "| Ignored | %zu |\n", ignored);
   if (ignored_killable > 0) fprintf(out, "| Ignored (killable) | %zu |\n", ignored_killable);
   if (skipped_prior > 0) fprintf(out, "| Skipped (prior report) | %zu |\n", skipped_prior);
@@ -1557,9 +1603,15 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
     if (!r->suppressed_by_baseline) {
       if (r->verdict == 2) {
         fprintf(out, "  - F* proof accepted mutant%s. Strengthen `ensures` / refinement or suppress with ",
-                r->test_failed ? " (caught by Layer 2 test)" : "");
+                r->test_timed_out ? " (caught by Layer 2 test timeout)"
+                                  : (r->test_failed ? " (caught by Layer 2 test)" : ""));
         md_code_span(out, ignore_hint);
         fputc('\n', out);
+        if (r->test_timed_out && r->detail[0]) {
+          fputs("  - Detail: ", out);
+          md_escape_text(out, r->detail);
+          fputc('\n', out);
+        }
       } else if (r->verdict == 3 && r->has_witness) {
         fprintf(out, "  - Missing witness input: `%lld` (suppress if equivalent: ",
                 (long long)r->witness_val);
@@ -1567,6 +1619,10 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
         fputs(")\n", out);
       } else if (r->verdict == 4) {
         fputs("  - Runtime trace diverged yet tests passed (suppress if equivalent: ", out);
+        md_code_span(out, ignore_hint);
+        fputs(")\n", out);
+      } else if (r->verdict == 5) {
+        fputs("  - F* proof and Layer 2 tests accepted mutant (suppress if equivalent: ", out);
         md_code_span(out, ignore_hint);
         fputs(")\n", out);
       } else if (r->detail[0]) {
@@ -1649,6 +1705,9 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
           r->test_failed ? "true" : "false",
           r->suppressed_by_baseline ? "true" : "false",
           r->duration_ms);
+  if (r->test_timed_out) {
+    fprintf(out, ",\"testTimedOut\":true");
+  }
   if (r->grace_exited) {
     fprintf(out, ",\"graceExited\":true");
   }
@@ -1680,13 +1739,14 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
 
 static void emit_json(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
-  size_t survived = 0, unreached = 0, timeouts = 0, ignored = 0;
+  size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
   for (size_t i = 0; i < results->count; i++) {
     if (results->items[i].unevaluated) { unevaluated++; continue; }
     evaluated++;
     if (results->items[i].grace_exited) grace_exited++;
     if (results->items[i].grace_escalated) grace_escalated++;
+    if (results->items[i].test_timed_out) test_timeouts++;
     if (results->items[i].ignored_killable) ignored_killable++;
     if (results->items[i].skipped_from_prior) skipped_prior++;
     switch (results->items[i].verdict) {
@@ -1761,6 +1821,9 @@ static void emit_json(const tmt_result_list *results, const tmt_report_meta *met
     evaluated, proof_killed, spec_gaps, input_gaps,
     assertion_gaps, survived, unreached, timeouts, ignored,
     grace_exited, grace_escalated);
+  if (test_timeouts > 0) {
+    fprintf(out, ", \"testTimeout\": %zu", test_timeouts);
+  }
   if ((meta && meta->audit_ignores) || ignored_killable > 0) {
     fprintf(out, ", \"ignoredKillable\": %zu", ignored_killable);
   }
@@ -1980,6 +2043,7 @@ typedef struct {
   bool proof_passed;
   bool test_ran;
   bool test_failed;
+  bool test_timed_out;
   bool suppressed;
   bool grace_exited;
   bool grace_escalated;
@@ -2178,6 +2242,10 @@ static bool parse_report_results_for_explain(const char *data, size_t len,
                   if (strncmp(p, "true", 4) == 0) { it.test_failed = true; p += 4; }
                   else if (strncmp(p, "false", 5) == 0) { it.test_failed = false; p += 5; }
                   else break;
+                } else if (strcmp(ikey, "testTimedOut") == 0) {
+                  if (strncmp(p, "true", 4) == 0) { it.test_timed_out = true; p += 4; }
+                  else if (strncmp(p, "false", 5) == 0) { it.test_timed_out = false; p += 5; }
+                  else break;
                 } else if (strcmp(ikey, "suppressed") == 0) {
                   if (strncmp(p, "true", 4) == 0) { it.suppressed = true; p += 4; }
                   else if (strncmp(p, "false", 5) == 0) { it.suppressed = false; p += 5; }
@@ -2261,10 +2329,16 @@ static bool parse_report_results_for_explain(const char *data, size_t len,
 }
 
 static const char *explain_guidance(const tmt_explain_item *it) {
+  if (it->infra_error) {
+    return "Infrastructure or setup error occurred during trial execution. Inspect `detail` and environment/workspace configuration.";
+  }
   if (strcmp(it->verdict, "proof_killed") == 0) {
     return "F* typechecker/SMT rejected this mutation; specification already protects this site.";
   }
   if (strcmp(it->verdict, "spec_gap") == 0) {
+    if (it->test_timed_out) {
+      return "F* proof accepted the mutant (caught by Layer 2 test timeout under --test-timeout-as-killed). Strengthen `ensures` / refinement types.";
+    }
     return it->test_failed
       ? "F* proof accepted the mutant (though Layer 2 tests caught it). Strengthen `ensures` / refinement types."
       : "F* proof accepted the mutant. Strengthen `ensures` / refinement types or add a Layer 2 test.";
@@ -2282,7 +2356,10 @@ static const char *explain_guidance(const tmt_explain_item *it) {
     return "No test executed this site during baseline tracing. Add test coverage or exclude unreachable code.";
   }
   if (strcmp(it->verdict, "timeout") == 0) {
-    return "Verification or test timed out. Increase `--timeout` / `--z3rlimit` or inspect solver/test performance.";
+    if (it->test_timed_out || (it->proof_passed && it->test_ran)) {
+      return "Layer 2 --test-cmd timed out after F* proof accepted the mutant (possible infinite loop or slow test). Increase `--timeout`, inspect the test, or pass `--test-timeout-as-killed` to classify Layer 2 timeouts as test-killed spec gaps.";
+    }
+    return "F* verification timed out. Increase `--timeout` / `--z3rlimit` or inspect solver performance.";
   }
   if (strcmp(it->verdict, "ignored") == 0) {
     return it->ignored_killable
@@ -2450,6 +2527,9 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
             it->test_failed ? "true" : "false",
             it->suppressed ? "true" : "false",
             it->duration_ms);
+    if (it->test_timed_out) {
+      fprintf(out, ",\n  \"testTimedOut\": true");
+    }
     if (it->evidence[0]) {
       fprintf(out, ",\n  \"evidence\": ");
       json_escape(out, it->evidence);
@@ -2495,10 +2575,11 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
       md_code_span(out, source_line);
       fputc('\n', out);
     }
-    fprintf(out, "- **Proof passed:** `%s` | **Test ran:** `%s` | **Test failed:** `%s` | **Duration:** %.1fms\n",
+    fprintf(out, "- **Proof passed:** `%s` | **Test ran:** `%s` | **Test failed:** `%s`%s | **Duration:** %.1fms\n",
             it->proof_passed ? "true" : "false",
             it->test_ran ? "true" : "false",
             it->test_failed ? "true" : "false",
+            it->test_timed_out ? " | **Test timed out:** `true`" : "",
             it->duration_ms);
     if (it->evidence[0]) {
       fputs("- **Evidence:** ", out);
@@ -2527,15 +2608,20 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
     if (source_line[0]) {
       fprintf(out, "Source:    %s\n", source_line);
     }
-    fprintf(out, "Oracle:    proofPassed=%s, testRan=%s, testFailed=%s (%.1fms)\n",
+    fprintf(out, "Oracle:    proofPassed=%s, testRan=%s, testFailed=%s%s (%.1fms)\n",
             it->proof_passed ? "true" : "false",
             it->test_ran ? "true" : "false",
             it->test_failed ? "true" : "false",
+            it->test_timed_out ? ", testTimedOut=true" : "",
             it->duration_ms);
     if (it->evidence[0]) fprintf(out, "Evidence:  %s\n", it->evidence);
     if (it->has_witness) fprintf(out, "Witness:   %lld\n", (long long)it->witness);
     if (it->has_threshold) fprintf(out, "Threshold: %lld\n", (long long)it->threshold);
-    if (it->detail[0]) fprintf(out, "Detail:    %s\n", it->detail);
+    if (it->detail[0]) {
+      fputs("Detail:    ", out);
+      emit_sanitized_text(out, it->detail);
+      fputc('\n', out);
+    }
     fprintf(out, "Guidance:  %s\n", guidance);
     fprintf(out, "Ignore:    %s\n", ignore_hint);
   }

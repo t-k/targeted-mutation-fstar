@@ -103,7 +103,7 @@ echo "=== CLI Test 4: v0.3.0 dogfood features (--exclude, scoped tmt:ignore, ric
 python3 -c '
 import json, os, subprocess, sys
 
-bin_path, scratch = sys.argv[1], sys.argv[2]
+bin_path, scratch = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 
 # 1. --exclude filters out matching files in list mode
 res = subprocess.run([bin_path, "list", "--format", "json", "--exclude", "*Demo.fst", "fixtures"],
@@ -163,7 +163,7 @@ echo "=== CLI Test 5: v0.4.0 dogfood fixes (list formats, selector validation, s
 python3 -c '
 import json, os, subprocess, sys
 
-bin_path, scratch = sys.argv[1], sys.argv[2]
+bin_path, scratch = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
 
 # 1. ISSUE-002: list --format jsonl emits valid JSONL; list --format sarif exits 1
 res = subprocess.run([bin_path, "list", "--format", "jsonl", "fixtures/ThresholdDemo.fst"],
@@ -1628,6 +1628,181 @@ assert "1 sampled-prior" in res_samp.stderr, res_samp.stderr
 assert os.path.exists(fstar_log) and len(open(fstar_log).read().splitlines()) >= 2, "sampled mutant must actually invoke fstar"
 
 print("PASS: v0.11.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
+echo "=== CLI Test 13: v0.12.0 dogfood fixes (zero-.fst/.fsti diagnostics, testTimedOut, --test-timeout-as-killed, SURVIVED ignore hint) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path, scratch = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+
+# 1. Zero-.fst diagnostics: .fsti file, .fsti-only dir, non-.fst file, empty dir, spec-only .fst
+d_fsti = os.path.join(scratch, "fsti_only_dir")
+os.makedirs(d_fsti, exist_ok=True)
+fsti_file = os.path.join(d_fsti, "Interface.fsti")
+with open(fsti_file, "w") as f:
+    f.write("module Interface\nval f : int -> int\n")
+
+res_fsti_file = subprocess.run([bin_path, "list", fsti_file], capture_output=True, text=True)
+assert res_fsti_file.returncode == 1
+assert ".fsti interface files are not mutated" in res_fsti_file.stderr, res_fsti_file.stderr
+
+res_fsti_dir = subprocess.run([bin_path, "list", d_fsti], capture_output=True, text=True)
+assert res_fsti_dir.returncode == 1
+assert "found 1 .fsti interface file" in res_fsti_dir.stderr, res_fsti_dir.stderr
+
+c_only = os.path.join(scratch, "only.c")
+with open(c_only, "w") as f:
+    f.write("int x = 1;\n")
+res_c = subprocess.run([bin_path, "list", c_only], capture_output=True, text=True)
+assert res_c.returncode == 1
+assert "only .fst implementation files are mutated" in res_c.stderr, res_c.stderr
+
+c_only2 = os.path.join(scratch, "other.h")
+with open(c_only2, "w") as f:
+    f.write("extern int x;\n")
+res_multi_nonfst = subprocess.run([bin_path, "list", c_only, c_only2], capture_output=True, text=True)
+assert res_multi_nonfst.returncode == 1
+assert "only.c" in res_multi_nonfst.stderr and "other.h" in res_multi_nonfst.stderr, res_multi_nonfst.stderr
+
+d_empty = os.path.join(scratch, "empty_dir_v120")
+os.makedirs(d_empty, exist_ok=True)
+res_empty = subprocess.run([bin_path, "list", d_empty], capture_output=True, text=True)
+assert res_empty.returncode == 1
+assert d_empty in res_empty.stderr, res_empty.stderr
+
+spec_fst = os.path.join(scratch, "SpecOnly.fst")
+with open(spec_fst, "w") as f:
+    f.write("module SpecOnly\nval f (x: int) : Tot bool\n")
+res_spec = subprocess.run([bin_path, "list", "--format", "text", spec_fst], capture_output=True, text=True)
+assert res_spec.returncode == 0
+assert "--include-specs" in res_spec.stderr, res_spec.stderr
+
+# 2. Layer 2 timeout: default vs --test-timeout-as-killed (and Layer 1 timeout must remain timeout!)
+ws_to = os.path.join(scratch, "ws_v120_to")
+os.makedirs(ws_to, exist_ok=True)
+demo_fst = os.path.join(ws_to, "Loop.fst")
+with open(demo_fst, "w") as f:
+    f.write("module Loop\nlet check (x: int) : bool = x < 10\n")
+
+ok_fstar = os.path.join(scratch, "ok_fstar_v120.sh")
+with open(ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(ok_fstar, 0o755)
+
+slow_fstar = os.path.join(scratch, "slow_fstar_v120.sh")
+with open(slow_fstar, "w") as f:
+    f.write("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in *cache*) ;; esac; done\nsleep 5\n")
+os.chmod(slow_fstar, 0o755)
+
+# Baseline succeeds fast, mutated file (containing "<=") sleeps 5s
+l2_test = os.path.join(scratch, "l2_timeout_v120.sh")
+with open(l2_test, "w") as f:
+    f.write("#!/bin/sh\nif grep -q \"<=\" \"$TMT_MUTANT_FILE\"; then sleep 5; fi\nexit 0\n")
+os.chmod(l2_test, 0o755)
+
+cp_to = os.path.join(ws_to, "cp_v120.jsonl")
+
+# 2a. Default mode: Layer 2 timeout -> verdict=timeout, testTimedOut=true, summary.testTimeout=1, --fail-on-timeout exit 2
+res_def = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", f"sh {l2_test} \"$TMT_MUTANT_FILE\"",
+    "--checkpoint", cp_to, "--fail-on-timeout", "Loop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_def.returncode == 2, (res_def.returncode, res_def.stderr)
+d_def = json.loads(res_def.stdout)
+assert d_def["summary"]["timeout"] == 1 and d_def["summary"]["testTimeout"] == 1, d_def
+assert d_def["results"][0]["verdict"] == "timeout" and d_def["results"][0].get("testTimedOut") is True, d_def["results"][0]
+
+# 2b. --test-timeout-as-killed: checkpoint ctx differs, Layer 2 timeout -> spec_gap, testFailed=true, testTimedOut=true,
+#     --fail-on-timeout + --min-completion-rate 100 PASS (exit 0), --fail-on-spec-gaps FAILS (exit 2)
+res_k = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", f"sh {l2_test} \"$TMT_MUTANT_FILE\"",
+    "--test-timeout-as-killed", "--checkpoint", cp_to,
+    "--fail-on-timeout", "--min-completion-rate", "100", "Loop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_k.returncode == 0, (res_k.returncode, res_k.stderr)
+d_k = json.loads(res_k.stdout)
+assert d_k["summary"]["timeout"] == 0 and d_k["summary"]["specGap"] == 1 and d_k["summary"]["testTimeout"] == 1, d_k
+assert d_k["results"][0]["verdict"] == "spec_gap" and d_k["results"][0]["testFailed"] is True and d_k["results"][0].get("testTimedOut") is True, d_k["results"][0]
+
+# 2c. --fail-on-spec-gaps catches it with exit 2 (reusing checkpoint!)
+res_sg = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--fstar", ok_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", f"sh {l2_test} \"$TMT_MUTANT_FILE\"",
+    "--test-timeout-as-killed", "--checkpoint", cp_to,
+    "--fail-on-spec-gaps", "Loop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_sg.returncode == 2, (res_sg.returncode, res_sg.stderr)
+assert "caught by Layer 2 test timeout" in res_sg.stdout and "1 test_timeout" in res_sg.stdout, res_sg.stdout
+
+# 2d. explain on default timeout report suggests --test-timeout-as-killed
+fid = d_def["results"][0]["id"]
+res_exp = subprocess.run([bin_path, "explain", fid], input=res_def.stdout, capture_output=True, text=True)
+assert res_exp.returncode == 0, res_exp.stderr
+assert "testTimedOut=true" in res_exp.stdout and "--test-timeout-as-killed" in res_exp.stdout, res_exp.stdout
+
+# 2e. Layer 1 F* timeout MUST remain verdict=timeout even when --test-timeout-as-killed is enabled
+slow_l1_fstar = os.path.join(scratch, "slow_l1_fstar_v120.sh")
+with open(slow_l1_fstar, "w") as f:
+    f.write("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --admit_except) sleep 5 ;; esac; done\nexit 0\n")
+os.chmod(slow_l1_fstar, 0o755)
+res_l1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", slow_l1_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "--test-timeout-as-killed", "--fail-on-timeout", "Loop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_l1.returncode == 2, (res_l1.returncode, res_l1.stderr)
+d_l1 = json.loads(res_l1.stdout)
+assert d_l1["summary"]["timeout"] == 1 and "testTimeout" not in d_l1["summary"], d_l1
+assert d_l1["results"][0]["verdict"] == "timeout" and not d_l1["results"][0].get("testTimedOut"), d_l1["results"][0]
+
+# 2f. --audit-ignores alone vs --audit-ignores --test-timeout-as-killed on a Layer 2 timeout
+ign_fst = os.path.join(ws_to, "IgnLoop.fst")
+with open(ign_fst, "w") as f:
+    f.write("module IgnLoop\nlet check (x: int) : bool = x < 10 // tmt:ignore[infix-cmp-boundary] test\n")
+
+res_aud_def = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "infix-cmp-boundary/v1", "--audit-ignores",
+    "--test-cmd", f"sh {l2_test} \"$TMT_MUTANT_FILE\"", "IgnLoop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_aud_def.returncode == 0, res_aud_def.stderr
+d_aud_def = json.loads(res_aud_def.stdout)
+assert d_aud_def["summary"]["timeout"] == 1 and d_aud_def["summary"]["testTimeout"] == 1, d_aud_def
+assert d_aud_def["results"][0]["verdict"] == "timeout" and not d_aud_def["results"][0].get("ignoredKillable"), d_aud_def["results"][0]
+
+res_aud_k = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--timeout", "1", "--kill-grace", "0",
+    "--only-rule", "infix-cmp-boundary/v1", "--audit-ignores", "--test-timeout-as-killed",
+    "--test-cmd", f"sh {l2_test} \"$TMT_MUTANT_FILE\"", "IgnLoop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_aud_k.returncode == 0, res_aud_k.stderr
+d_aud_k = json.loads(res_aud_k.stdout)
+assert d_aud_k["summary"]["ignored"] == 1 and d_aud_k["summary"]["ignoredKillable"] == 1 and d_aud_k["summary"]["testTimeout"] == 1, d_aud_k
+assert d_aud_k["results"][0]["verdict"] == "ignored" and d_aud_k["results"][0].get("ignoredKillable") is True and d_aud_k["results"][0].get("testTimedOut") is True, d_aud_k["results"][0]
+assert "killed by Layer 2 test timeout" in res_aud_k.stderr, res_aud_k.stderr
+
+# 3. SURVIVED finding shows copy-pastable tmt:ignore hint in text and markdown
+res_surv = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "Loop.fst"
+], cwd=ws_to, capture_output=True, text=True)
+assert res_surv.returncode == 0, res_surv.stderr
+assert "SURVIVED" in res_surv.stdout and "// tmt:ignore[infix-cmp-boundary@" in res_surv.stdout, res_surv.stdout
+
+print("PASS: v0.12.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
 echo "ALL CLI INTEGRATION TESTS PASSED"

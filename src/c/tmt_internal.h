@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.11.0"
+#define TMT_VERSION "0.12.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -69,6 +69,7 @@ typedef struct {
   bool audit_ignores;
   bool clean_created;
   bool markdown_summary;
+  bool test_timeout_as_killed;
 
   tmt_format format;
   uint32_t z3rlimit;
@@ -163,6 +164,7 @@ typedef struct {
   bool proof_passed;
   bool test_ran;
   bool test_failed;
+  bool test_timed_out;
   bool has_trace;
   bool reached;
   bool diverged;
@@ -342,8 +344,17 @@ uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
                                         const char *skip_path1,
                                         const char *skip_path2,
                                         const char *skip_path3);
+typedef struct {
+  uint32_t fsti_count;
+  uint32_t explicit_fsti_targets;
+  uint32_t explicit_non_fst_targets;
+} tmt_collect_stats;
+
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
                            uint32_t *count, uint32_t max_files, bool *overflowed);
+bool tmt_collect_fst_files_ex(const char *path, char files[][TMT_MAX_PATH],
+                              uint32_t *count, uint32_t max_files, bool *overflowed,
+                              tmt_collect_stats *stats);
 void tmt_json_escape(FILE *out, const char *s);
 
 typedef struct {

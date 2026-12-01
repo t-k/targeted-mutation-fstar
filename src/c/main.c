@@ -184,9 +184,14 @@ static void run_single_trial(const tmt_config *cfg,
     out->test_ran = true;
     out->test_failed = test_failed;
     if (test_to) {
-      timed_out = true;
+      out->test_timed_out = true;
       tmt_run_after_abnormal_exit(cfg, m->finding_id, "timeout");
       tmt_run_after_failed_trial(cfg, m->finding_id, "timeout");
+      if (cfg->test_timeout_as_killed) {
+        out->test_failed = true;
+      } else {
+        timed_out = true;
+      }
     } else if (test_abn_sig) {
       tmt_run_after_abnormal_exit(cfg, m->finding_id, "signal");
       tmt_run_after_failed_trial(cfg, m->finding_id, "signal");
@@ -205,9 +210,10 @@ static void run_single_trial(const tmt_config *cfg,
     }
     if (!out->proof_passed || out->test_failed) {
       out->ignored_killable = true;
+      const char *by = !out->proof_passed ? "F* proof"
+                                          : (out->test_timed_out ? "Layer 2 test timeout" : "Layer 2 test");
       snprintf(out->detail, sizeof(out->detail),
-               "tmt:ignore hides killable mutation (killed by %s)",
-               !out->proof_passed ? "F* proof" : "Layer 2 test");
+               "tmt:ignore hides killable mutation (killed by %s)", by);
     }
     out->verdict = 8;
     out->duration_ms = tmt_now_ms() - t0;
@@ -578,11 +584,13 @@ int main(int argc, char **argv) {
   }
   uint32_t file_count = 0;
   bool files_overflow = false;
+  tmt_collect_stats collect_stats;
+  memset(&collect_stats, 0, sizeof(collect_stats));
   if (cfg.target_count == 0) {
-    tmt_collect_fst_files(".", files, &file_count, TMT_MAX_FILES, &files_overflow);
+    tmt_collect_fst_files_ex(".", files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats);
   } else {
     for (uint32_t i = 0; i < cfg.target_count; i++) {
-      if (!tmt_collect_fst_files(cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow)) {
+      if (!tmt_collect_fst_files_ex(cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats)) {
         fprintf(stderr, "error: cannot access target '%s'\n", cfg.targets[i]);
         free(files);
         return 1;
@@ -595,7 +603,39 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (file_count == 0) {
-    fprintf(stderr, "error: no .fst files found\n");
+    bool explicit_fsti_only = (collect_stats.explicit_fsti_targets > 0 &&
+                               collect_stats.explicit_non_fst_targets == 0 &&
+                               cfg.target_count == collect_stats.explicit_fsti_targets);
+    if (explicit_fsti_only) {
+      fputs("error: no .fst files found in ", stderr);
+    } else if (collect_stats.fsti_count > 0) {
+      fputs("error: no .fst files found under ", stderr);
+    } else if (collect_stats.explicit_non_fst_targets > 0) {
+      fputs("error: no .fst files found in ", stderr);
+    } else {
+      fputs("error: no .fst files found under ", stderr);
+    }
+    if (cfg.target_count == 0) {
+      fputs("'.'", stderr);
+    } else {
+      uint32_t shown = cfg.target_count < 3 ? cfg.target_count : 3;
+      for (uint32_t i = 0; i < shown; i++) {
+        fprintf(stderr, "%s'%s'", i > 0 ? ", " : "", cfg.targets[i]);
+      }
+      if (cfg.target_count > shown) {
+        fprintf(stderr, " (+%u more)", cfg.target_count - shown);
+      }
+    }
+    if (explicit_fsti_only) {
+      fputs(" (.fsti interface files are not mutated; pass .fst implementation files)\n", stderr);
+    } else if (collect_stats.fsti_count > 0) {
+      fprintf(stderr, " (found %u .fsti interface file%s; only .fst implementation files are mutated)\n",
+              collect_stats.fsti_count, collect_stats.fsti_count == 1 ? "" : "s");
+    } else if (collect_stats.explicit_non_fst_targets > 0) {
+      fputs(" (only .fst implementation files are mutated)\n", stderr);
+    } else {
+      fputc('\n', stderr);
+    }
     free(files);
     return 1;
   }
@@ -840,8 +880,14 @@ int main(int argc, char **argv) {
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       return 1;
     }
-    if (!cfg.quiet && (cfg.fn_filter_count > 0 || cfg.has_line_scope || cfg.only_rule_count > 0)) {
-      fprintf(stderr, "note: target scope matched, but 0 mutation candidates matched active rules/filters\n");
+    if (!cfg.quiet) {
+      if (cfg.fn_filter_count > 0 || cfg.has_line_scope || cfg.only_rule_count > 0 ||
+          cfg.exclude_rule_count > 0 || cfg.shard_total > 0) {
+        fprintf(stderr, "note: target scope matched, but 0 mutation candidates matched active rules/filters\n");
+      } else if (!cfg.include_specs) {
+        fprintf(stderr, "note: 0 executable mutation candidates found across %u .fst file%s (specification/proof regions are skipped by default; pass --include-specs to include them)\n",
+                file_count, file_count == 1 ? "" : "s");
+      }
     }
   }
 
@@ -1093,6 +1139,9 @@ int main(int argc, char **argv) {
   int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "v5:%d:%d",
                      cfg.proof_only ? 1 : 0, cfg.timeout_explicit ? 1 : 0);
   if (cbl > 0) ch = tmt_fnv1a64_update(ch, cfg_bits, (size_t)cbl);
+  if (cfg.test_timeout_as_killed) {
+    ch = tmt_fnv1a64_update(ch, ":t2k=1", 6);
+  }
   char ctx_hex[32];
   snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
 
@@ -1849,7 +1898,8 @@ int main(int argc, char **argv) {
 
   for (size_t i = 0; i < results.count; i++) {
     if (!results.items[i].unevaluated && results.items[i].ignored_killable) {
-      const char *by = !results.items[i].proof_passed ? "F* proof" : "Layer 2 test";
+      const char *by = !results.items[i].proof_passed ? "F* proof"
+                                                      : (results.items[i].test_timed_out ? "Layer 2 test timeout" : "Layer 2 test");
       fprintf(stderr, "warning: tmt:ignore at %s:%u hides a killable mutation (%s: %s `%s` -> `%s`, killed by %s)\n",
               results.items[i].mutant.file, results.items[i].mutant.cand.edit.line,
               results.items[i].mutant.finding_id,

@@ -1,0 +1,10 @@
+# PICT model for v0.12.0 cross-language dogfooding fixes
+Feature: ZeroFstDiagnostic, TestTimeoutClassification, SurvivedIgnoreHint
+Format: Text, Json, Markdown, Explain
+SourceOrTimeout: FstiOnly, OtherFile, SpecOnlyFst, Layer1Timeout, Layer2Timeout, SurvivedGap
+TimeoutAsKilled: Off, On
+AuditIgnores: Off, On
+
+IF [Feature] = "ZeroFstDiagnostic" THEN [Format] = "Text" AND [SourceOrTimeout] IN {"FstiOnly", "OtherFile", "SpecOnlyFst"} AND [TimeoutAsKilled] = "Off" AND [AuditIgnores] = "Off";
+IF [Feature] = "TestTimeoutClassification" THEN [SourceOrTimeout] IN {"Layer1Timeout", "Layer2Timeout"};
+IF [Feature] = "SurvivedIgnoreHint" THEN [Format] IN {"Text", "Markdown"} AND [SourceOrTimeout] = "SurvivedGap" AND [TimeoutAsKilled] = "Off" AND [AuditIgnores] = "Off";

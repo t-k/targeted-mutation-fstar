@@ -246,6 +246,8 @@ python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["summary"]["timeout"] >= 1, d
+assert d["summary"].get("testTimeout", 0) >= 1, d
+assert d["results"][0].get("testTimedOut") is True, d["results"][0]
 det = d["results"][0].get("detail", "")
 assert "Layer 2 --test-cmd timed out" in det and "setup " in det and "exec " in det, det
 ' "$SCRATCH/to_out.json"

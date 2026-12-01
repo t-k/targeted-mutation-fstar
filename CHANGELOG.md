@@ -2,6 +2,17 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.12.0] - 2026-12-01
+
+### Added
+
+- **Layer 2 timeout visibility (`testTimedOut` / `testTimeout`) and `--test-timeout-as-killed` (config `testTimeoutAsKilled`)**: Distinguishes Layer 2 `--test-cmd` timeouts from Layer 1 F\* SMT timeouts across JSON/JSONL (`testTimedOut: true`, `summary.testTimeout`), text (`N test_timeout`), Markdown (`Test timeout`), JSONL checkpoints, and `explain` guidance. When `--test-timeout-as-killed` is enabled, Layer 2 `--test-cmd` timeouts (after F\* proof already accepted the mutant) are classified as test-killed `SPEC GAP` (`testFailed: true`, `testTimedOut: true`) so infinite-loop kills are not penalized by `--min-completion-rate` or `--fail-on-timeout` while still failing `--fail-on-spec-gaps` / `--fail-on-gaps` and flagging killable ignores under `--audit-ignores`. Layer 1 F\* SMT timeouts always remain `TIMEOUT`. Checkpoint fingerprints include `:t2k=1` when enabled so cached verdicts never collide across modes.
+
+### Improved
+
+- **Actionable zero-`.fst` / `.fsti` discovery diagnostics**: When no `.fst` files are found, `targeted-mutation-fstar` now names the searched target path(s) and explains when `.fsti` interface files or non-`.fst` files were encountered (only `.fst` implementation files are mutated). When `.fst` files exist but yield 0 executable candidates with no active filters, prints a stderr note pointing to `--include-specs`.
+- **Consistent `tmt:ignore` hints on `SURVIVED` findings**: Text and Markdown reports now emit copy-pastable `// tmt:ignore[<rule>@<col>:<replacement>] equivalent` hints on `SURVIVED` findings just like `SPEC GAP`, `INPUT GAP`, and `ASSERTION GAP`.
+
 ## [0.11.0] - 2026-12-01
 
 ### Added
