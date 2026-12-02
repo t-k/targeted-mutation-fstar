@@ -1142,6 +1142,175 @@ void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char
   out[n] = '\0';
 }
 
+void tmt_normalize_source_context(const char *src, char *out, size_t out_cap) {
+  if (!out || out_cap == 0) return;
+  out[0] = '\0';
+  if (!src) return;
+
+  size_t w = 0;
+  bool in_str = false;
+  bool pending_ws = false;
+  size_t i = 0;
+
+  while (src[i] == ' ' || src[i] == '\t' || src[i] == '\r' || src[i] == '\n') i++;
+
+  while (src[i] != '\0' && w + 1 < out_cap) {
+    char c = src[i];
+    if (in_str) {
+      out[w++] = c;
+      i++;
+      if (c == '\\' && src[i] != '\0' && w + 1 < out_cap) {
+        out[w++] = src[i++];
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (w > 0) pending_ws = true;
+      i++;
+      continue;
+    }
+
+    if (pending_ws) {
+      out[w++] = ' ';
+      pending_ws = false;
+      if (w + 1 >= out_cap) break;
+    }
+
+    if (c == '"') {
+      in_str = true;
+      out[w++] = c;
+      i++;
+      continue;
+    }
+
+    /* Preserve F* char literals ('x' or '\x') verbatim without mistaking type vars ('a) */
+    if (c == '\'') {
+      size_t clen = 0;
+      if (src[i + 1] == '\\' && src[i + 2] != '\0' && src[i + 3] == '\'') {
+        clen = 4;
+      } else if (src[i + 1] != '\0' && src[i + 1] != '\'' && src[i + 2] == '\'') {
+        clen = 3;
+      }
+      if (clen > 0) {
+        for (size_t k = 0; k < clen && w + 1 < out_cap; k++) {
+          out[w++] = src[i + k];
+        }
+        i += clen;
+        continue;
+      }
+    }
+
+    out[w++] = c;
+    i++;
+  }
+  out[w] = '\0';
+  tmt_utf8_truncate_inplace(out, out_cap - 1);
+}
+
+void tmt_hash_source_line_normalized(const tmt_file_index *idx, uint32_t line_no,
+                                     char *out, size_t out_cap) {
+  if (!out || out_cap == 0) return;
+  out[0] = '\0';
+  if (!idx || !idx->src || line_no == 0 || line_no > idx->line_count) return;
+  size_t line_start = idx->line_starts[line_no - 1];
+  size_t end = (line_no < idx->line_count) ? idx->line_starts[line_no] : idx->len;
+  while (end > line_start && (idx->src[end - 1] == '\n' || idx->src[end - 1] == '\r')) end--;
+
+  /* Determine whether line_start begins inside a multi-line string literal */
+  bool in_str = false;
+  int block_depth = 0;
+  bool in_line_comment = false;
+  for (size_t p = 0; p < line_start; p++) {
+    char c = idx->src[p];
+    if (in_line_comment) {
+      if (c == '\n') in_line_comment = false;
+      continue;
+    }
+    if (in_str) {
+      if (c == '\\' && p + 1 < line_start) { p++; continue; }
+      if (c == '"') in_str = false;
+      continue;
+    }
+    if (block_depth > 0) {
+      if (c == '(' && p + 1 < line_start && idx->src[p + 1] == '*') { block_depth++; p++; }
+      else if (c == '*' && p + 1 < line_start && idx->src[p + 1] == ')') { block_depth--; p++; }
+      continue;
+    }
+    if (c == '/' && p + 1 < line_start && idx->src[p + 1] == '/') {
+      in_line_comment = true;
+      p++;
+    } else if (c == '(' && p + 1 < line_start && idx->src[p + 1] == '*') {
+      block_depth = 1;
+      p++;
+    } else if (c == '"') {
+      in_str = true;
+    }
+  }
+
+  size_t i = line_start;
+  if (!in_str) {
+    while (i < end && (idx->src[i] == ' ' || idx->src[i] == '\t')) i++;
+  }
+
+  uint64_t h = tmt_fnv1a64_init();
+  bool pending_ws = false;
+  bool emitted_any = false;
+  while (i < end) {
+    char c = idx->src[i];
+    if (in_str) {
+      h = tmt_fnv1a64_update(h, &c, 1);
+      emitted_any = true;
+      i++;
+      if (c == '\\' && i < end) {
+        char esc = idx->src[i++];
+        h = tmt_fnv1a64_update(h, &esc, 1);
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+      if (emitted_any) pending_ws = true;
+      i++;
+      continue;
+    }
+    if (pending_ws) {
+      char sp = ' ';
+      h = tmt_fnv1a64_update(h, &sp, 1);
+      pending_ws = false;
+    }
+    if (c == '"') {
+      in_str = true;
+      h = tmt_fnv1a64_update(h, &c, 1);
+      emitted_any = true;
+      i++;
+      continue;
+    }
+    if (c == '\'') {
+      size_t clen = 0;
+      if (i + 3 < end && idx->src[i + 1] == '\\' && idx->src[i + 3] == '\'') {
+        clen = 4;
+      } else if (i + 2 < end && idx->src[i + 1] != '\'' && idx->src[i + 2] == '\'') {
+        clen = 3;
+      }
+      if (clen > 0) {
+        h = tmt_fnv1a64_update(h, idx->src + i, clen);
+        emitted_any = true;
+        i += clen;
+        continue;
+      }
+    }
+    h = tmt_fnv1a64_update(h, &c, 1);
+    emitted_any = true;
+    i++;
+  }
+  if (!emitted_any) return;
+  snprintf(out, out_cap, "%016llx", (unsigned long long)h);
+}
+
 const char *tmt_verdict_name(uint8_t verdict) {
   switch (verdict) {
     case 1: return "proof_killed";

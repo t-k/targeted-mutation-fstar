@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.12.0"
+#define TMT_VERSION "0.13.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -133,6 +133,7 @@ typedef struct {
   char module_name[128];
   char enclosing_fn[128];
   char source_line[160];
+  char source_line_hash[17];
   uint32_t index_in_file;
   TmtPulseTypes_candidate cand;
   char original_text[64];
@@ -175,6 +176,12 @@ typedef struct {
   bool ignored_killable;
   bool skipped_from_prior;
   bool sampled_prior_killed;
+  bool has_prior_killed;
+  uint8_t prior_verdict;
+  bool prior_proof_passed;
+  bool prior_test_ran;
+  bool prior_test_failed;
+  bool prior_disagreed;
   bool unevaluated;
   int64_t witness_val;
   int64_t synthesized_threshold;
@@ -189,8 +196,18 @@ typedef struct {
   char rule[64];
   char original[64];
   char replacement[64];
+  char enclosing_fn[128];
+  char source_line[160];
+  char source_line_hash[17];
+  bool malformed;
   char *reason;
 } tmt_baseline_entry;
+
+typedef enum {
+  TMT_BASELINE_NO_MATCH = 0,
+  TMT_BASELINE_MATCH = 1,
+  TMT_BASELINE_MISMATCH = 2
+} tmt_baseline_match_status;
 
 typedef struct {
   char path[TMT_MAX_PATH];
@@ -216,6 +233,8 @@ typedef struct {
   bool has_checkpoint;
   size_t checkpoint_reused;
   size_t sampled_prior_killed;
+  size_t sampled_prior_disagreed;
+  size_t baseline_mismatched;
   bool baseline_skipped;
   char baseline_skip_reason[32];
   bool trace_baseline_failed;
@@ -311,6 +330,9 @@ static inline bool tmt_shell_rc_is_signal_or_crash(int rc) {
 void tmt_extract_module_name(const char *src, size_t len, char *out, size_t cap);
 void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out, size_t cap);
 void tmt_extract_source_line(const char *src, size_t len, uint32_t line_no, char *out, size_t cap);
+void tmt_normalize_source_context(const char *src, char *out, size_t out_cap);
+void tmt_hash_source_line_normalized(const tmt_file_index *idx, uint32_t line_no,
+                                     char *out, size_t out_cap);
 bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
                              const char *src, size_t src_len,
                              char *orig_out, size_t orig_cap,
@@ -477,6 +499,9 @@ void tmt_c_enrich_with_trace(tmt_trial_result *res,
 /* report.c */
 bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *count, size_t max_entries);
 void tmt_baseline_free(tmt_baseline_entry *entries, size_t count);
+tmt_baseline_match_status tmt_baseline_match_mutant(const tmt_baseline_entry *entries, size_t count,
+                                                    const tmt_mutant *m,
+                                                    char *mismatch_detail, size_t detail_cap);
 bool tmt_baseline_save(const char *path, const tmt_result_list *results,
                        const tmt_baseline_entry *existing, size_t existing_count);
 bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,

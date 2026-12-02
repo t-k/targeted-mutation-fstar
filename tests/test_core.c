@@ -2834,6 +2834,434 @@ static void test_v120_dogfood_fixes(const char *tsv_path) {
   printf("PASS: PICT v120-dogfood (%d rows + zero-fst/.fsti + testTimedOut + --test-timeout-as-killed + survived ignore hint)\n", rows);
 }
 
+static void test_v130_dogfood_fixes(const char *pict_tsv) {
+  FILE *fp = fopen(pict_tsv, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  /* 1. tmt_normalize_source_context: collapses outside whitespace, preserves string & char literals and F* type vars */
+  char n1[160], n2[160], n3[160], n4[160];
+  tmt_normalize_source_context("   let   x  =  \"a  b\"   &&  y   >=  10  ", n1, sizeof(n1));
+  tmt_normalize_source_context("let x = \"a  b\" && y >= 10", n2, sizeof(n2));
+  tmt_normalize_source_context("let x = \"a b\" && y >= 10", n3, sizeof(n3));
+  assert(strcmp(n1, n2) == 0);
+  assert(strcmp(n1, n3) != 0);
+  tmt_normalize_source_context("  let f (#a:'a)  (c:char) =  c = ' '  &&  s = \"\\\"  \\\"\"  ", n4, sizeof(n4));
+  assert(strcmp(n4, "let f (#a:'a) (c:char) = c = ' ' && s = \"\\\"  \\\"\"") == 0);
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  const char *out_path = "build/test_v130_out.tmp";
+  const char *bl_path = "build/test_v130_bl.json";
+
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    size_t l = strlen(line);
+    while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+    if (l == 0) continue;
+    const char *bl_mode = strtok(line, "\t\r\n");
+    const char *sample_mode = strtok(NULL, "\t\r\n");
+    const char *fmt_mode = strtok(NULL, "\t\r\n");
+    const char *col_mode = strtok(NULL, "\t\r\n");
+    const char *err_mode = strtok(NULL, "\t\r\n");
+    assert(bl_mode && sample_mode && fmt_mode && col_mode && err_mode);
+
+    tmt_config_init(cfg);
+    if (strcmp(fmt_mode, "text") == 0) cfg->format = TMT_FMT_TEXT;
+    else if (strcmp(fmt_mode, "json") == 0) cfg->format = TMT_FMT_JSON;
+    else if (strcmp(fmt_mode, "markdown") == 0) cfg->format = TMT_FMT_MARKDOWN;
+    else if (strcmp(fmt_mode, "sarif") == 0) cfg->format = TMT_FMT_SARIF;
+    snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "true");
+    snprintf(cfg->c_file, sizeof(cfg->c_file), "demo.c");
+    snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "./demo");
+    cfg->check_dependents = (rows % 2 == 0);
+
+    tmt_trial_result item;
+    memset(&item, 0, sizeof(item));
+    snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-1300000000000001");
+    snprintf(item.mutant.file, sizeof(item.mutant.file), "src/Demo.fst");
+    snprintf(item.mutant.canonical_file, sizeof(item.mutant.canonical_file), "src/Demo.fst");
+    snprintf(item.mutant.enclosing_fn, sizeof(item.mutant.enclosing_fn), "check_limit");
+    snprintf(item.mutant.source_line, sizeof(item.mutant.source_line), "  if  label = \"a  b\" && x >= 18 then true");
+    item.mutant.cand.edit.line = 12;
+    item.mutant.cand.edit.col = (strcmp(col_mode, "present") == 0) ? 28 : 0;
+    item.mutant.cand.rule_id = 2; /* infix-cmp-boundary/v1 */
+    snprintf(item.mutant.original_text, sizeof(item.mutant.original_text), ">=");
+    snprintf(item.mutant.replacement_text, sizeof(item.mutant.replacement_text), ">");
+    item.verdict = 3; /* input_gap */
+    item.proof_passed = true;
+    item.test_ran = true;
+    item.test_failed = false;
+    item.has_witness = true;
+    item.witness_val = 18;
+    item.synthesized_threshold = 18;
+
+    tmt_report_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.check_dependents = cfg->check_dependents;
+
+    if (strcmp(err_mode, "infra_error") == 0 || strcmp(err_mode, "audit_ignore_infra") == 0) {
+      item.infra_error = true;
+      item.verdict = 7;
+      meta.incomplete = true;
+      if (strcmp(err_mode, "audit_ignore_infra") == 0) {
+        item.mutant.cand.ignored = true;
+        meta.audit_ignores = true;
+      }
+    } else if (strcmp(sample_mode, "agree_killed") == 0) {
+      item.verdict = 1;
+      item.proof_passed = false;
+      item.has_witness = false;
+      item.sampled_prior_killed = true;
+      item.has_prior_killed = true;
+      item.prior_verdict = 1;
+      item.prior_proof_passed = false;
+      meta.sampled_prior_killed = 1;
+    } else if (strcmp(sample_mode, "disagree_gap") == 0) {
+      item.sampled_prior_killed = true;
+      item.has_prior_killed = true;
+      item.prior_verdict = 1;
+      item.prior_proof_passed = false;
+      item.prior_disagreed = true;
+      meta.sampled_prior_killed = 1;
+      meta.sampled_prior_disagreed = 1;
+    }
+
+    /* Exercise baseline matching guard */
+    tmt_baseline_entry bl;
+    memset(&bl, 0, sizeof(bl));
+    snprintf(bl.id, sizeof(bl.id), "tmt-1300000000000001");
+    char mis_detail[256] = "";
+    if (strcmp(bl_mode, "exact") == 0) {
+      snprintf(bl.file, sizeof(bl.file), "src/Demo.fst");
+      bl.line = 12;
+      snprintf(bl.rule, sizeof(bl.rule), "infix-cmp-boundary/v1");
+      snprintf(bl.original, sizeof(bl.original), ">=");
+      snprintf(bl.replacement, sizeof(bl.replacement), ">");
+      snprintf(bl.enclosing_fn, sizeof(bl.enclosing_fn), "check_limit");
+      snprintf(bl.source_line, sizeof(bl.source_line), "if label = \"a  b\" && x >= 18 then true");
+      assert(tmt_baseline_match_mutant(&bl, 1, &item.mutant, mis_detail, sizeof(mis_detail)) == TMT_BASELINE_MATCH);
+      item.suppressed_by_baseline = true;
+    } else if (strcmp(bl_mode, "legacy_id_only") == 0) {
+      assert(tmt_baseline_match_mutant(&bl, 1, &item.mutant, mis_detail, sizeof(mis_detail)) == TMT_BASELINE_MATCH);
+      item.suppressed_by_baseline = true;
+    } else if (strcmp(bl_mode, "meta_mismatch") == 0) {
+      snprintf(bl.file, sizeof(bl.file), "src/Demo.fst");
+      bl.line = 12;
+      snprintf(bl.rule, sizeof(bl.rule), "infix-cmp-boundary/v1");
+      snprintf(bl.original, sizeof(bl.original), "<=");
+      snprintf(bl.replacement, sizeof(bl.replacement), "<");
+      assert(tmt_baseline_match_mutant(&bl, 1, &item.mutant, mis_detail, sizeof(mis_detail)) == TMT_BASELINE_MISMATCH);
+      assert(strstr(mis_detail, "original mismatch") != NULL);
+      meta.baseline_mismatched = 1;
+    } else if (strcmp(bl_mode, "source_ws_norm") == 0) {
+      snprintf(bl.file, sizeof(bl.file), "src/Demo.fst");
+      bl.line = 12;
+      snprintf(bl.source_line, sizeof(bl.source_line), "if   label = \"a  b\"   &&   x >= 18  then  true");
+      assert(tmt_baseline_match_mutant(&bl, 1, &item.mutant, mis_detail, sizeof(mis_detail)) == TMT_BASELINE_MATCH);
+      item.suppressed_by_baseline = true;
+    } else if (strcmp(bl_mode, "source_literal_diff") == 0) {
+      snprintf(bl.file, sizeof(bl.file), "src/Demo.fst");
+      bl.line = 12;
+      snprintf(bl.source_line, sizeof(bl.source_line), "if label = \"a b\" && x >= 18 then true");
+      assert(tmt_baseline_match_mutant(&bl, 1, &item.mutant, mis_detail, sizeof(mis_detail)) == TMT_BASELINE_MISMATCH);
+      assert(strstr(mis_detail, "sourceLine mismatch") != NULL);
+      meta.baseline_mismatched = 1;
+    }
+
+    tmt_result_list rl = { &item, 1, 1 };
+    FILE *of = fopen(out_path, "wb");
+    assert(of != NULL);
+    tmt_report_emit_ex(cfg, &rl, &meta, of);
+    fclose(of);
+
+    size_t olen = 0;
+    char *obuf = tmt_read_file(out_path, &olen);
+    assert(obuf != NULL);
+
+    if (strcmp(fmt_mode, "json") == 0) {
+      assert(strstr(obuf, "\"capabilities\":") != NULL);
+      assert(strstr(obuf, "\"runner\": \"fstar+layer2\"") != NULL);
+      assert(strstr(obuf, "\"operandRecording\": true") != NULL);
+      assert(strstr(obuf, "\"thresholdSynthesis\": true") != NULL);
+      assert(strstr(obuf, "\"reachability\": true") != NULL);
+      if (meta.incomplete) {
+        assert(strstr(obuf, "\"evaluation\": \"incomplete\"") != NULL);
+        assert(strstr(obuf, "\"incomplete\": true") != NULL);
+      }
+      if (meta.baseline_mismatched > 0) {
+        assert(strstr(obuf, "\"baselineMismatched\": 1") != NULL);
+      }
+      if (item.has_prior_killed) {
+        assert(strstr(obuf, "\"priorKilled\":{\"verdict\":\"proof_killed\"") != NULL);
+      }
+      if (item.prior_disagreed) {
+        assert(strstr(obuf, "\"priorDisagreed\":true") != NULL);
+        assert(strstr(obuf, "\"sampledPriorDisagreed\": 1") != NULL);
+      }
+    } else if (strcmp(fmt_mode, "sarif") == 0 && !item.suppressed_by_baseline && item.verdict == 3) {
+      assert(strstr(obuf, "Missing witness input = 18") != NULL);
+      assert(strstr(obuf, "synthesized threshold = 18") != NULL);
+      assert(strstr(obuf, "\"partialFingerprints\": {\"tmt/findingId/v1\": \"tmt-1300000000000001\"}") != NULL);
+      assert(strstr(obuf, "\"properties\": {") != NULL);
+      assert(strstr(obuf, "\"witness\": 18") != NULL);
+      assert(strstr(obuf, "\"ignoreSelector\":") != NULL);
+      if (strcmp(col_mode, "present") == 0) {
+        assert(strstr(obuf, "\"startColumn\": 28") != NULL);
+      } else {
+        assert(strstr(obuf, "\"startColumn\"") == NULL);
+      }
+      if (item.prior_disagreed) {
+        assert(strstr(obuf, "\"priorDisagreed\": true") != NULL);
+        assert(strstr(obuf, "disagreed with current runner") != NULL);
+      }
+    } else if (strcmp(fmt_mode, "text") == 0 && !item.suppressed_by_baseline && item.verdict == 3) {
+      if (strcmp(col_mode, "present") == 0) {
+        assert(strstr(obuf, "src/Demo.fst:12:28") != NULL);
+      } else {
+        assert(strstr(obuf, "src/Demo.fst:12 ") != NULL);
+        assert(strstr(obuf, "src/Demo.fst:12:0") == NULL);
+      }
+      if (item.prior_disagreed) {
+        assert(strstr(obuf, "prior report: killed (proof_killed) (disagreed with current runner)") != NULL);
+        assert(strstr(obuf, "1 sampled_prior_disagreed") != NULL);
+      }
+      if (meta.baseline_mismatched > 0) {
+        assert(strstr(obuf, "1 baseline_mismatched") != NULL);
+      }
+    } else if (strcmp(fmt_mode, "markdown") == 0 && !item.suppressed_by_baseline && item.verdict == 3) {
+      if (strcmp(col_mode, "present") == 0) {
+        assert(strstr(obuf, "`src/Demo.fst:12:28`") != NULL);
+      } else {
+        assert(strstr(obuf, "`src/Demo.fst:12`") != NULL);
+        assert(strstr(obuf, "src/Demo.fst:12:0") == NULL);
+      }
+      if (item.prior_disagreed) {
+        assert(strstr(obuf, "Prior report: killed (`proof_killed`) (disagreed with current runner)") != NULL);
+      }
+    }
+
+    free(obuf);
+    rows++;
+  }
+  fclose(fp);
+  assert(rows >= 37);
+
+  /* 2. Baseline save & load roundtrip preserves enclosingFn, normalized sourceLine, and guards reason inheritance */
+  tmt_trial_result save_item;
+  memset(&save_item, 0, sizeof(save_item));
+  snprintf(save_item.mutant.finding_id, sizeof(save_item.mutant.finding_id), "tmt-1300000000000002");
+  snprintf(save_item.mutant.file, sizeof(save_item.mutant.file), "src/Demo.fst");
+  snprintf(save_item.mutant.canonical_file, sizeof(save_item.mutant.canonical_file), "src/Demo.fst");
+  snprintf(save_item.mutant.enclosing_fn, sizeof(save_item.mutant.enclosing_fn), "fn_new");
+  snprintf(save_item.mutant.source_line, sizeof(save_item.mutant.source_line), "  delay   >=  30 ");
+  save_item.mutant.cand.edit.line = 5;
+  save_item.mutant.cand.edit.col = 9;
+  save_item.mutant.cand.rule_id = 2;
+  snprintf(save_item.mutant.original_text, sizeof(save_item.mutant.original_text), ">=");
+  snprintf(save_item.mutant.replacement_text, sizeof(save_item.mutant.replacement_text), ">");
+  save_item.verdict = 2;
+
+  tmt_baseline_entry stale_prior;
+  memset(&stale_prior, 0, sizeof(stale_prior));
+  snprintf(stale_prior.id, sizeof(stale_prior.id), "tmt-1300000000000002");
+  snprintf(stale_prior.file, sizeof(stale_prior.file), "src/Demo.fst");
+  stale_prior.line = 5;
+  snprintf(stale_prior.rule, sizeof(stale_prior.rule), "infix-cmp-boundary/v1");
+  snprintf(stale_prior.original, sizeof(stale_prior.original), ">=");
+  snprintf(stale_prior.replacement, sizeof(stale_prior.replacement), ">");
+  snprintf(stale_prior.enclosing_fn, sizeof(stale_prior.enclosing_fn), "fn_old");
+  snprintf(stale_prior.source_line, sizeof(stale_prior.source_line), "weight >= 2000");
+  stale_prior.reason = (char *)"should NOT inherit across mismatched expression";
+
+  remove(bl_path);
+  tmt_result_list save_rl = { &save_item, 1, 1 };
+  assert(tmt_baseline_save_ex(bl_path, &save_rl, &stale_prior, 1, false, NULL, NULL));
+
+  tmt_baseline_entry loaded_bl[4];
+  size_t loaded_cnt = 0;
+  assert(tmt_baseline_load(bl_path, loaded_bl, &loaded_cnt, 4));
+  assert(loaded_cnt == 1);
+  assert(strcmp(loaded_bl[0].enclosing_fn, "fn_new") == 0);
+  assert(strcmp(loaded_bl[0].source_line, "delay >= 30") == 0);
+  assert(loaded_bl[0].reason && loaded_bl[0].reason[0] == '\0');
+  tmt_baseline_free(loaded_bl, loaded_cnt);
+  remove(bl_path);
+
+  /* 3. Long source line (>160 bytes) differing only after byte 160 MUST NOT match via sourceLineHash */
+  const char *long_a = "module L\nlet f (x: int) : bool = x >= 18 && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && x < 100\n";
+  const char *long_b = "module L\nlet f (x: int) : bool = x >= 18 && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && x < 200\n";
+  tmt_file_index idx_a, idx_b;
+  assert(tmt_file_index_build(&idx_a, long_a, strlen(long_a)));
+  assert(tmt_file_index_build(&idx_b, long_b, strlen(long_b)));
+  tmt_mutant ma, mb;
+  memset(&ma, 0, sizeof(ma));
+  memset(&mb, 0, sizeof(mb));
+  snprintf(ma.finding_id, sizeof(ma.finding_id), "tmt-1300000000000003");
+  snprintf(mb.finding_id, sizeof(mb.finding_id), "tmt-1300000000000003");
+  tmt_file_index_source_line(&idx_a, 2, ma.source_line, sizeof(ma.source_line));
+  tmt_file_index_source_line(&idx_b, 2, mb.source_line, sizeof(mb.source_line));
+  tmt_hash_source_line_normalized(&idx_a, 2, ma.source_line_hash, sizeof(ma.source_line_hash));
+  tmt_hash_source_line_normalized(&idx_b, 2, mb.source_line_hash, sizeof(mb.source_line_hash));
+  assert(strcmp(ma.source_line, mb.source_line) == 0); /* truncated prefix is identical */
+  assert(strcmp(ma.source_line_hash, mb.source_line_hash) != 0); /* full-line normalized hash differs */
+  tmt_baseline_entry bl_long;
+  memset(&bl_long, 0, sizeof(bl_long));
+  snprintf(bl_long.id, sizeof(bl_long.id), "tmt-1300000000000003");
+  snprintf(bl_long.source_line, sizeof(bl_long.source_line), "%s", ma.source_line);
+  snprintf(bl_long.source_line_hash, sizeof(bl_long.source_line_hash), "%s", ma.source_line_hash);
+  char long_mis[256] = "";
+  assert(tmt_baseline_match_mutant(&bl_long, 1, &ma, long_mis, sizeof(long_mis)) == TMT_BASELINE_MATCH);
+  assert(tmt_baseline_match_mutant(&bl_long, 1, &mb, long_mis, sizeof(long_mis)) == TMT_BASELINE_MISMATCH);
+  assert(strstr(long_mis, "sourceLineHash mismatch") != NULL);
+  tmt_file_index_free(&idx_a);
+  tmt_file_index_free(&idx_b);
+
+  /* 4. Malformed baseline metadata (wrong type / out-of-range line / truncated JSON / NUL escape) fails closed and is never promoted on save */
+  const char *mal_bl = "build/test_v130_mal.json";
+  const char *mal_json = "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-1300000000000004\",\"line\":999999999999,\"sourceLine\":123}]}";
+  assert(tmt_write_file(mal_bl, mal_json, strlen(mal_json)));
+  tmt_baseline_entry mal_entries[4];
+  size_t mal_cnt = 0;
+  assert(tmt_baseline_load(mal_bl, mal_entries, &mal_cnt, 4));
+  assert(mal_cnt == 1 && mal_entries[0].malformed);
+  tmt_mutant m_mal;
+  memset(&m_mal, 0, sizeof(m_mal));
+  snprintf(m_mal.finding_id, sizeof(m_mal.finding_id), "tmt-1300000000000004");
+  assert(tmt_baseline_match_mutant(mal_entries, mal_cnt, &m_mal, long_mis, sizeof(long_mis)) == TMT_BASELINE_MISMATCH);
+  assert(strstr(long_mis, "malformed") != NULL);
+  /* Saving with merge_out_of_scope=true must NOT promote malformed entry into a valid entry */
+  tmt_result_list empty_save_rl = { NULL, 0, 0 };
+  size_t mal_pres = 0, mal_rem = 0;
+  assert(tmt_baseline_save_ex(mal_bl, &empty_save_rl, mal_entries, mal_cnt, true, &mal_pres, &mal_rem));
+  assert(mal_pres == 0 && mal_rem >= 1);
+  tmt_baseline_free(mal_entries, mal_cnt);
+  mal_cnt = 0;
+  assert(tmt_baseline_load(mal_bl, mal_entries, &mal_cnt, 4));
+  assert(mal_cnt == 0);
+  tmt_baseline_free(mal_entries, mal_cnt);
+
+  /* Truncated JSON object/array fails closed */
+  const char *trunc_json = "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-1300000000000004\"";
+  assert(tmt_write_file(mal_bl, trunc_json, strlen(trunc_json)));
+  mal_cnt = 0;
+  assert(tmt_baseline_load(mal_bl, mal_entries, &mal_cnt, 4));
+  assert(mal_cnt == 1 && mal_entries[0].malformed);
+  assert(tmt_baseline_match_mutant(mal_entries, mal_cnt, &m_mal, long_mis, sizeof(long_mis)) == TMT_BASELINE_MISMATCH);
+  tmt_baseline_free(mal_entries, mal_cnt);
+
+  /* Legacy line:0 entry remains valid across merge save/reload */
+  const char *leg0_json = "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-1300000000000004\",\"file\":\"\",\"line\":0,\"rule\":\"\",\"original\":\"\",\"replacement\":\"\",\"reason\":\"legacy\"}]}";
+  assert(tmt_write_file(mal_bl, leg0_json, strlen(leg0_json)));
+  mal_cnt = 0;
+  assert(tmt_baseline_load(mal_bl, mal_entries, &mal_cnt, 4));
+  assert(mal_cnt == 1 && !mal_entries[0].malformed);
+  assert(tmt_baseline_match_mutant(mal_entries, mal_cnt, &m_mal, long_mis, sizeof(long_mis)) == TMT_BASELINE_MATCH);
+  tmt_baseline_free(mal_entries, mal_cnt);
+  remove(mal_bl);
+
+  /* Multi-line string literal state is tracked across lines for sourceLineHash */
+  const char *mls_a = "module M\nlet s = \"hello\n  a  b c\" in x >= 1\n";
+  const char *mls_b = "module M\nlet s = \"hello\n  a b  c\" in x >= 1\n";
+  tmt_file_index midx_a, midx_b;
+  assert(tmt_file_index_build(&midx_a, mls_a, strlen(mls_a)));
+  assert(tmt_file_index_build(&midx_b, mls_b, strlen(mls_b)));
+  char mh_a[17], mh_b[17];
+  tmt_hash_source_line_normalized(&midx_a, 3, mh_a, sizeof(mh_a));
+  tmt_hash_source_line_normalized(&midx_b, 3, mh_b, sizeof(mh_b));
+  assert(strcmp(mh_a, mh_b) != 0);
+  tmt_file_index_free(&midx_a);
+  tmt_file_index_free(&midx_b);
+
+  /* 5. Same ID with different metadata across --baseline and disk file must NOT mix old reason into new entry */
+  const char *mix_bl = "build/test_v130_mix.json";
+  const char *disk_old = "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-1300000000000002\",\"file\":\"src/Demo.fst\",\"line\":5,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"enclosingFn\":\"fn_old\",\"sourceLine\":\"weight >= 2000\",\"reason\":\"OLD REASON\"}]}";
+  assert(tmt_write_file(mix_bl, disk_old, strlen(disk_old)));
+  tmt_baseline_entry new_no_reason;
+  memset(&new_no_reason, 0, sizeof(new_no_reason));
+  snprintf(new_no_reason.id, sizeof(new_no_reason.id), "tmt-1300000000000002");
+  snprintf(new_no_reason.file, sizeof(new_no_reason.file), "src/Demo.fst");
+  new_no_reason.line = 5;
+  snprintf(new_no_reason.rule, sizeof(new_no_reason.rule), "infix-cmp-boundary/v1");
+  snprintf(new_no_reason.original, sizeof(new_no_reason.original), ">=");
+  snprintf(new_no_reason.replacement, sizeof(new_no_reason.replacement), ">");
+  snprintf(new_no_reason.enclosing_fn, sizeof(new_no_reason.enclosing_fn), "fn_new");
+  snprintf(new_no_reason.source_line, sizeof(new_no_reason.source_line), "delay >= 30");
+  new_no_reason.reason = (char *)"";
+  assert(tmt_baseline_save_ex(mix_bl, &save_rl, &new_no_reason, 1, false, NULL, NULL));
+  tmt_baseline_entry mix_loaded[4];
+  size_t mix_cnt = 0;
+  assert(tmt_baseline_load(mix_bl, mix_loaded, &mix_cnt, 4));
+  assert(mix_cnt == 1);
+  assert(mix_loaded[0].reason && mix_loaded[0].reason[0] == '\0');
+  tmt_baseline_free(mix_loaded, mix_cnt);
+  remove(mix_bl);
+
+  /* 6. Missing current enclosingFn fails closed when baseline specifies enclosingFn */
+  tmt_baseline_entry bl_fn;
+  memset(&bl_fn, 0, sizeof(bl_fn));
+  snprintf(bl_fn.id, sizeof(bl_fn.id), "tmt-1300000000000005");
+  snprintf(bl_fn.enclosing_fn, sizeof(bl_fn.enclosing_fn), "expected_fn");
+  tmt_mutant m_nofn;
+  memset(&m_nofn, 0, sizeof(m_nofn));
+  snprintf(m_nofn.finding_id, sizeof(m_nofn.finding_id), "tmt-1300000000000005");
+  assert(tmt_baseline_match_mutant(&bl_fn, 1, &m_nofn, long_mis, sizeof(long_mis)) == TMT_BASELINE_MISMATCH);
+
+  /* 7. explain --format json preserves full priorKilled evidence fields */
+  const char *exp_pk_json =
+    "{\"results\":[{\"id\":\"tmt-pk1\",\"file\":\"A.fst\",\"line\":4,\"column\":5,\"rule\":\"infix-cmp-boundary/v1\","
+    "\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"spec_gap\",\"proofPassed\":true,\"testRan\":true,"
+    "\"testFailed\":false,\"priorKilled\":{\"verdict\":\"spec_gap\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":true},"
+    "\"priorDisagreed\":true}]}";
+  tmt_config_init(cfg);
+  cfg->format = TMT_FMT_JSON;
+  FILE *efp = fopen(out_path, "wb");
+  assert(efp != NULL);
+  assert(tmt_explain_from_json(cfg, exp_pk_json, strlen(exp_pk_json), "tmt-pk1", efp, stderr) == 0);
+  fclose(efp);
+  size_t elen = 0;
+  char *ebuf = tmt_read_file(out_path, &elen);
+  assert(ebuf != NULL);
+  assert(strstr(ebuf, "\"priorKilled\": {\"verdict\": \"spec_gap\", \"proofPassed\": true, \"testRan\": true, \"testFailed\": true}") != NULL);
+  assert(strstr(ebuf, "\"priorDisagreed\": true") != NULL);
+  free(ebuf);
+
+  /* 8. trace_baseline_failed disables trace capabilities in JSON; SARIF invocations reflects executionSuccessful */
+  tmt_config_init(cfg);
+  cfg->format = TMT_FMT_JSON;
+  snprintf(cfg->c_file, sizeof(cfg->c_file), "demo.c");
+  snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "./demo");
+  tmt_report_meta fail_meta;
+  memset(&fail_meta, 0, sizeof(fail_meta));
+  fail_meta.trace_baseline_failed = true;
+  tmt_result_list empty_rl = { NULL, 0, 0 };
+  efp = fopen(out_path, "wb");
+  assert(efp != NULL);
+  tmt_report_emit_ex(cfg, &empty_rl, &fail_meta, efp);
+  fclose(efp);
+  ebuf = tmt_read_file(out_path, &elen);
+  assert(ebuf != NULL);
+  assert(strstr(ebuf, "\"runner\": \"fstar-proof-only\"") != NULL);
+  assert(strstr(ebuf, "\"operandRecording\": false") != NULL);
+  free(ebuf);
+
+  cfg->format = TMT_FMT_SARIF;
+  fail_meta.incomplete = true;
+  efp = fopen(out_path, "wb");
+  assert(efp != NULL);
+  tmt_report_emit_ex(cfg, &empty_rl, &fail_meta, efp);
+  fclose(efp);
+  ebuf = tmt_read_file(out_path, &elen);
+  assert(ebuf != NULL);
+  assert(strstr(ebuf, "\"invocations\": [{\"executionSuccessful\": false}]") != NULL);
+  free(ebuf);
+
+  remove(out_path);
+  free(cfg);
+  printf("PASS: PICT v130-dogfood (%d rows + baseline metadata guard + priorKilled/disagreed + SARIF properties/startColumn + capabilities)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -2857,6 +3285,7 @@ int main(int argc, char **argv) {
   test_v100_dogfood_fixes(argc >= 11 ? argv[10] : "verification/pict/v100-dogfood.tsv");
   test_v110_dogfood_fixes(argc >= 12 ? argv[11] : "verification/pict/v110-dogfood.tsv");
   test_v120_dogfood_fixes(argc >= 13 ? argv[12] : "verification/pict/v120-dogfood.tsv");
+  test_v130_dogfood_fixes(argc >= 14 ? argv[13] : "verification/pict/v130-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

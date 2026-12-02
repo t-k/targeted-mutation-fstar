@@ -2,6 +2,20 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.13.0] - 2026-12-02
+
+### Added
+
+- **Baseline metadata guard & full-line normalized context hashing**: Structured baseline entries now record `enclosingFn`, normalized `sourceLine`, and full-line normalized `sourceLineHash` (preserving whitespace inside string/character literals, tracking multi-line string state, and normalizing only outside whitespace). Applying a baseline verifies all recorded metadata (`file`, `line`, `rule`, `original`, `replacement`, `enclosingFn`, `sourceLineHash`/`sourceLine`) and fails closed on mismatches or malformed/truncated baseline JSON rather than silently suppressing a different expression (`summary.baselineMismatched` in JSON, `N baseline_mismatched` in text, `Baseline mismatched` in Markdown, plus sanitized `stderr` warnings). Legacy ID-only entries and `"line": 0` entries remain fully backward compatible, and `--write-baseline` only inherits `reason` when metadata matches.
+- **Preserved `priorKilled` evidence and disagreement reporting for `--sample-prior-killed`**: Re-evaluated sampled mutants now preserve the original prior-report verdict (`priorKilled: { verdict, proofPassed, testRan, testFailed }`) independently of the current runner verdict. When the current runner reaches a conclusive non-kill verdict on the same verification layer, reports flag `"priorDisagreed": true` (`summary.sampledPriorDisagreed`, plus `prior report: killed (<verdict>) (disagreed with current runner)` in text, Markdown, SARIF, and `explain`). Inconclusive outcomes (timeouts, infrastructure errors, or unexecuted layers) never count as disagreements.
+- **Machine-readable `capabilities` in JSON reports**: Top-level JSON reports now include a unified `"capabilities"` object (`toolVersion`, `runner`, `operandRecording`, `thresholdSynthesis`, `reachability`, `dependentsCheck`) reflecting the active run configuration and trace availability.
+- **Minimal CI setup guide**: Added a copy-pastable Minimal CI Setup section to `README.md` covering `--markdown-summary`, `--baseline` / `--write-baseline`, `--require-candidates`, and `--fail-on-gaps`.
+
+### Improved
+
+- **Richer SARIF 2.1.0 output & schema compliance**: SARIF `message.text` now includes the enclosing function, normalized source line, verdict-specific details (including `INPUT GAP` witness input and synthesized threshold), and prior-report disagreement notes. Results now include `partialFingerprints` (`tmt/findingId/v1`), structured `properties`, and run-level `invocations` (`executionSuccessful`, emitted even on baseline failures). `startColumn` is omitted when column information is unavailable (`0`), and text/Markdown/`explain` fall back to `file:line` instead of printing `:0`.
+- **Consistent `incomplete` reporting on infrastructure errors and `--audit-ignores`**: Infrastructure failures now set `evaluation: "incomplete"` (`incomplete: true`) in JSON reports and `executionSuccessful: false` in SARIF, and unstarted worker slots remain marked `unevaluated`. Interrupted `--audit-ignores` runs also count unevaluated ignored candidates toward `incomplete_trials`.
+
 ## [0.12.0] - 2026-12-01
 
 ### Added

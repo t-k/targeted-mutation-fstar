@@ -1,0 +1,9 @@
+# PICT model for v0.13.0 cross-language dogfooding fixes (targeted-mutation-ts v0.11.3 horizontal rollout)
+BaselineMatch: none, exact, legacy_id_only, meta_mismatch, source_ws_norm, source_literal_diff
+SamplePrior: none, agree_killed, disagree_gap
+ReportFormat: text, json, markdown, sarif
+ColumnInfo: present, missing
+InfraOrAuditErr: none, infra_error, audit_ignore_infra
+
+IF [SamplePrior] = "disagree_gap" THEN [BaselineMatch] <> "legacy_id_only";
+IF [InfraOrAuditErr] <> "none" THEN [SamplePrior] = "none";

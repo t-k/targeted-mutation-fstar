@@ -1805,4 +1805,193 @@ assert "SURVIVED" in res_surv.stdout and "// tmt:ignore[infix-cmp-boundary@" in 
 print("PASS: v0.12.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 14: v0.13.0 dogfood fixes (baseline guard, sampled priorKilled/disagreed, SARIF properties/startColumn, infraError incomplete, capabilities) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path, scratch = os.path.abspath(sys.argv[1]), sys.argv[2]
+ws = os.path.join(scratch, "v130_ws")
+os.makedirs(ws, exist_ok=True)
+fst_path = os.path.join(ws, "GuardDemo.fst")
+with open(fst_path, "w") as f:
+    f.write("module GuardDemo\nlet check (x: int) : bool = x >= 18\n")
+
+ok_fstar = os.path.join(scratch, "ok_fstar_v130.sh")
+with open(ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(ok_fstar, 0o755)
+
+# 1. JSON capabilities + SARIF enriched message/properties/partialFingerprints
+res_j = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_j.returncode == 0, res_j.stderr
+dj = json.loads(res_j.stdout)
+assert dj["capabilities"]["runner"] == "fstar-proof-only", dj["capabilities"]
+assert dj["capabilities"]["operandRecording"] is False
+assert dj["capabilities"]["dependentsCheck"] is False
+assert len(dj["results"]) == 1
+fid = dj["results"][0]["id"]
+fhash = dj["results"][0]["fileHash"]
+
+res_s = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_s.returncode == 0, res_s.stderr
+ds = json.loads(res_s.stdout)
+sr = ds["runs"][0]["results"][0]
+assert sr["partialFingerprints"]["tmt/findingId/v1"] == fid, sr
+assert sr["properties"]["findingId"] == fid, sr["properties"]
+assert sr["properties"]["enclosingFn"] == "check", sr["properties"]
+assert "x >= 18" in sr["message"]["text"], sr["message"]
+assert "ignoreSelector" in sr["properties"], sr["properties"]
+
+# 2. Baseline metadata guard: mismatched sourceLine/enclosingFn must NOT suppress (exit 2 with --fail-on-gaps)
+bl_file = os.path.join(ws, "mismatched-baseline.json")
+with open(bl_file, "w") as f:
+    json.dump({
+        "schemaVersion": 1,
+        "findings": [{
+            "id": fid,
+            "file": "GuardDemo.fst",
+            "line": 2,
+            "rule": "infix-cmp-boundary/v1",
+            "original": ">=",
+            "replacement": ">",
+            "enclosingFn": "other_fn",
+            "sourceLine": "let other (y: int) : bool = y >= 999",
+            "reason": "stale entry"
+        }]
+    }, f)
+
+res_bl = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--baseline", bl_file, "--fail-on-gaps", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_bl.returncode == 2, (res_bl.returncode, res_bl.stderr)
+assert "not suppressing" in res_bl.stderr, res_bl.stderr
+dbl = json.loads(res_bl.stdout)
+assert dbl["summary"]["baselineMismatched"] == 1, dbl["summary"]
+assert dbl["results"][0]["suppressed"] is False, dbl["results"][0]
+
+# Matching baseline with whitespace-only formatting diff outside string literal MUST suppress (exit 0)
+bl_ok = os.path.join(ws, "matched-baseline.json")
+with open(bl_ok, "w") as f:
+    json.dump({
+        "schemaVersion": 1,
+        "findings": [{
+            "id": fid,
+            "file": "GuardDemo.fst",
+            "line": 2,
+            "rule": "infix-cmp-boundary/v1",
+            "original": ">=",
+            "replacement": ">",
+            "enclosingFn": "check",
+            "sourceLine": "  let   check  (x: int) : bool =  x  >=  18 ",
+            "reason": "accepted"
+        }]
+    }, f)
+res_bl_ok = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--baseline", bl_ok, "--fail-on-gaps", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_bl_ok.returncode == 0, (res_bl_ok.returncode, res_bl_ok.stderr)
+assert json.loads(res_bl_ok.stdout)["results"][0]["suppressed"] is True
+
+# 3. --sample-prior-killed disagreement preserves priorKilled and reports disagreement in JSON, text, markdown, explain
+prior_file = os.path.join(ws, "prior-killed.json")
+with open(prior_file, "w") as f:
+    json.dump({
+        "schemaVersion": 1,
+        "results": [{
+            "id": fid,
+            "file": "GuardDemo.fst",
+            "line": 2,
+            "column": 31,
+            "rule": "infix-cmp-boundary/v1",
+            "original": ">=",
+            "replacement": ">",
+            "fileHash": fhash,
+            "verdict": "proof_killed",
+            "proofPassed": False,
+            "testRan": False,
+            "testFailed": False
+        }]
+    }, f)
+
+res_sp_json = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", prior_file, "--sample-prior-killed", "1", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_sp_json.returncode == 0, res_sp_json.stderr
+dsp = json.loads(res_sp_json.stdout)
+assert dsp["summary"]["sampledPriorKilled"] == 1, dsp["summary"]
+assert dsp["summary"]["sampledPriorDisagreed"] == 1, dsp["summary"]
+item0 = dsp["results"][0]
+assert item0["verdict"] == "spec_gap", item0
+assert item0.get("evidence") != "prior-report", item0
+assert item0["sampledPriorKilled"] is True, item0
+assert item0["priorKilled"]["verdict"] == "proof_killed", item0
+assert item0["priorDisagreed"] is True, item0
+
+res_sp_txt = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "text", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", prior_file, "--sample-prior-killed", "1", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_sp_txt.returncode == 0, res_sp_txt.stderr
+assert "prior report: killed (proof_killed) (disagreed with current runner)" in res_sp_txt.stdout, res_sp_txt.stdout
+assert "1 sampled_prior_disagreed" in res_sp_txt.stdout, res_sp_txt.stdout
+
+res_exp = subprocess.run([bin_path, "explain", fid], input=res_sp_json.stdout, capture_output=True, text=True)
+assert res_exp.returncode == 0, res_exp.stderr
+assert "Prior:     killed (proof_killed) (disagreed with current runner)" in res_exp.stdout, res_exp.stdout
+
+# 4. Infrastructure error sets evaluation=incomplete in JSON (including with --audit-ignores)
+crash_fstar = os.path.join(scratch, "crash_fstar_v130.sh")
+with open(crash_fstar, "w") as f:
+    f.write("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --admit_except) kill -9 $$ ;; esac; done\nexit 0\n")
+os.chmod(crash_fstar, 0o755)
+ign_fst = os.path.join(ws, "GuardIgn.fst")
+with open(ign_fst, "w") as f:
+    f.write("module GuardIgn\nlet check (x: int) : bool = x >= 18 // tmt:ignore[infix-cmp-boundary] ok\n")
+res_inf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", crash_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--audit-ignores", "GuardIgn.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_inf.returncode == 1, (res_inf.returncode, res_inf.stderr)
+dinf = json.loads(res_inf.stdout)
+assert dinf["evaluation"] == "incomplete" and dinf.get("incomplete") is True, dinf
+assert dinf["results"][0].get("infraError") is True, dinf["results"][0]
+
+# 5. Sampled prior-killed timeout/infra_error MUST NOT count as priorDisagreed
+res_sp_inf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", crash_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--skip-killed-from", prior_file, "--sample-prior-killed", "1", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_sp_inf.returncode == 1, (res_sp_inf.returncode, res_sp_inf.stderr)
+dsp_inf = json.loads(res_sp_inf.stdout)
+assert dsp_inf["evaluation"] == "incomplete"
+assert dsp_inf["results"][0].get("priorKilled", {}).get("verdict") == "proof_killed", dsp_inf["results"][0]
+assert not dsp_inf["results"][0].get("priorDisagreed"), dsp_inf["results"][0]
+assert "sampledPriorDisagreed" not in dsp_inf["summary"], dsp_inf["summary"]
+
+# 6. SARIF invocations.executionSuccessful is false on infraError
+res_s_inf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", crash_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "GuardDemo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_s_inf.returncode == 1, res_s_inf.stderr
+ds_inf = json.loads(res_s_inf.stdout)
+assert ds_inf["runs"][0]["invocations"][0]["executionSuccessful"] is False, ds_inf["runs"][0]["invocations"]
+
+print("PASS: v0.13.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

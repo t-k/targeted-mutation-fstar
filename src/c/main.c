@@ -118,11 +118,71 @@ static bool select_sampled_prior_killed(const tmt_mutant *mutants, size_t mutant
   return true;
 }
 
-static bool is_in_baseline(const tmt_baseline_entry *entries, size_t count, const char *id) {
-  for (size_t i = 0; i < count; i++) {
-    if (strcmp(entries[i].id, id) == 0) return true;
+static bool trial_result_is_conclusive_non_kill(const tmt_trial_result *r) {
+  if (!r || r->unevaluated || r->infra_error) return false;
+  if (r->verdict == 1 || r->verdict == 7 || r->verdict == 8) return false;
+  if (r->verdict == 2) return !(r->test_ran && r->test_failed);
+  return r->verdict == 3 || r->verdict == 4 || r->verdict == 5 || r->verdict == 6;
+}
+
+static void annotate_sampled_prior(const tmt_result_list *prior_killed,
+                                   tmt_trial_result *res,
+                                   size_t *disagreed_counter) {
+  if (!res || res->unevaluated) return;
+  res->sampled_prior_killed = true;
+  const tmt_trial_result *orig_pk = find_prior_killed_result(
+    prior_killed, res->mutant.finding_id, res->mutant.file_hash);
+  if (orig_pk) {
+    res->has_prior_killed = true;
+    res->prior_verdict = orig_pk->verdict;
+    res->prior_proof_passed = orig_pk->proof_passed;
+    res->prior_test_ran = orig_pk->test_ran;
+    res->prior_test_failed = orig_pk->test_failed;
+    bool prior_was_l2_test_kill = (orig_pk->verdict == 2 && orig_pk->test_ran && orig_pk->test_failed);
+    bool layer_not_executed = (prior_was_l2_test_kill && res->verdict == 2 && !res->test_ran);
+    if (trial_result_is_conclusive_non_kill(res) && !layer_not_executed) {
+      res->prior_disagreed = true;
+      if (disagreed_counter) (*disagreed_counter)++;
+    }
   }
-  return false;
+}
+
+static void emit_stderr_sanitized(const char *s) {
+  if (!s) return;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    unsigned char c = *p;
+    if (c == '\n' || c == '\r' || c == '\t') {
+      fputc(' ', stderr);
+    } else if (c < 0x20 || c == 0x7f) {
+      fprintf(stderr, "\\x%02x", (unsigned)c);
+    } else {
+      fputc((int)c, stderr);
+    }
+  }
+}
+
+static void apply_baseline_guard(const tmt_baseline_entry *entries, size_t count,
+                                 tmt_trial_result *res,
+                                 size_t *mismatched_counter,
+                                 bool quiet) {
+  if (!entries || count == 0 || !res || res->unevaluated) return;
+  char detail[256] = "";
+  tmt_baseline_match_status st = tmt_baseline_match_mutant(entries, count, &res->mutant,
+                                                           detail, sizeof(detail));
+  if (st == TMT_BASELINE_MATCH) {
+    res->suppressed_by_baseline = true;
+  } else if (st == TMT_BASELINE_MISMATCH) {
+    if (mismatched_counter) (*mismatched_counter)++;
+    if (!quiet) {
+      fputs("warning: baseline entry '", stderr);
+      emit_stderr_sanitized(res->mutant.finding_id);
+      fputs("' did not match current finding at ", stderr);
+      emit_stderr_sanitized(res->mutant.file);
+      fprintf(stderr, ":%u (", res->mutant.cand.edit.line);
+      emit_stderr_sanitized(detail[0] ? detail : "metadata mismatch");
+      fputs(") — not suppressing\n", stderr);
+    }
+  }
 }
 
 static void run_single_trial(const tmt_config *cfg,
@@ -287,10 +347,8 @@ static void resolve_remaining_on_interrupt(const tmt_config *cfg,
       results->items[j].unevaluated = true;
       report_meta->unevaluated_count++;
     }
-    if (!results->items[j].unevaluated && baseline_entries &&
-        is_in_baseline(baseline_entries, baseline_count, mutants[j].finding_id)) {
-      results->items[j].suppressed_by_baseline = true;
-    }
+    apply_baseline_guard(baseline_entries, baseline_count, &results->items[j],
+                         &report_meta->baseline_mismatched, cfg ? cfg->quiet : false);
   }
   report_meta->incomplete = true;
 }
@@ -321,6 +379,8 @@ typedef struct {
   size_t evaluated_count;
   size_t checkpoint_reused;
   size_t sampled_prior_killed;
+  size_t sampled_prior_disagreed;
+  size_t baseline_mismatched;
   double start_ms;
   bool any_infra_error;
   CRITICAL_SECTION lock;
@@ -367,13 +427,16 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
       run_single_trial(p->config, &p->mutants[idx], p->loaded[fi].bytes, p->loaded[fi].len,
                        p->baseline_cache, wdir, p->dep_graph, p->trace_entries, p->trace_count,
                        retest_l2, &tr);
-      if (is_sampled) tr.sampled_prior_killed = true;
+      if (is_sampled) annotate_sampled_prior(p->prior_killed, &tr, NULL);
     }
 
     EnterCriticalSection(&p->lock);
     p->results->items[idx] = tr;
     if (used_cp) p->checkpoint_reused++;
-    if (is_sampled) p->sampled_prior_killed++;
+    if (is_sampled) {
+      p->sampled_prior_killed++;
+      if (tr.prior_disagreed) p->sampled_prior_disagreed++;
+    }
     if (tr.infra_error) {
       p->any_infra_error = true;
       fprintf(stderr, "\nerror: infrastructure failure on %s (%s:%u): %s\n",
@@ -383,9 +446,8 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
       tmt_checkpoint_append_ex(p->config->checkpoint_path, p->ctx_hex, p->proof_ctx_hex,
                                &p->results->items[idx]);
     }
-    if (is_in_baseline(p->baseline_entries, p->baseline_count, p->mutants[idx].finding_id)) {
-      p->results->items[idx].suppressed_by_baseline = true;
-    }
+    apply_baseline_guard(p->baseline_entries, p->baseline_count, &p->results->items[idx],
+                         &p->baseline_mismatched, p->config->quiet);
     p->completed++;
     p->evaluated_count++;
     if (!p->config->quiet) {
@@ -463,7 +525,7 @@ static void emit_baseline_failure_report(const tmt_config *cfg,
       }
     }
   }
-  if (cfg && (cfg->format == TMT_FMT_JSON || cfg->format == TMT_FMT_MARKDOWN)) {
+  if (cfg && (cfg->format == TMT_FMT_JSON || cfg->format == TMT_FMT_MARKDOWN || cfg->format == TMT_FMT_SARIF)) {
     tmt_result_list empty_res = {0};
     tmt_report_meta meta;
     memset(&meta, 0, sizeof(meta));
@@ -817,6 +879,7 @@ int main(int argc, char **argv) {
       snprintf(m->module_name, sizeof(m->module_name), "%s", mod_name);
       snprintf(m->enclosing_fn, sizeof(m->enclosing_fn), "%s", fn_name);
       tmt_file_index_source_line(&fidx, c->edit.line, m->source_line, sizeof(m->source_line));
+      tmt_hash_source_line_normalized(&fidx, c->edit.line, m->source_line_hash, sizeof(m->source_line_hash));
       m->index_in_file = ci;
       m->cand = *c;
       if (m->cand.ignored) {
@@ -1459,6 +1522,10 @@ int main(int argc, char **argv) {
   }
   results.count = mutant_count;
   results.capacity = mutant_count;
+  for (size_t i = 0; i < mutant_count; i++) {
+    results.items[i].mutant = mutants[i];
+    results.items[i].unevaluated = true;
+  }
 
   uint32_t workers = cfg.concurrency > 0 ? cfg.concurrency : 1;
   if (workers > mutant_count && mutant_count > 0) workers = (uint32_t)mutant_count;
@@ -1490,17 +1557,20 @@ int main(int argc, char **argv) {
         : NULL;
       const tmt_trial_result *prev = pk ? NULL : find_checkpoint_result(&checkpoint_done, mutants[i].finding_id);
       if (mutants[i].cand.ignored && !cfg.audit_ignores) {
+        memset(&results.items[i], 0, sizeof(results.items[i]));
         results.items[i].mutant = mutants[i];
         results.items[i].verdict = 8;
         evaluated_count++;
       } else if (pk) {
         results.items[i] = *pk;
         results.items[i].mutant = mutants[i];
+        results.items[i].unevaluated = false;
         results.items[i].skipped_from_prior = true;
         evaluated_count++;
       } else if (prev) {
         results.items[i] = *prev;
         results.items[i].mutant = mutants[i];
+        results.items[i].unevaluated = false;
         report_meta.checkpoint_reused++;
         evaluated_count++;
       } else {
@@ -1509,10 +1579,8 @@ int main(int argc, char **argv) {
         report_meta.unevaluated_count++;
         report_meta.incomplete = true;
       }
-      if (!results.items[i].unevaluated && baseline_entries &&
-          is_in_baseline(baseline_entries, baseline_count, mutants[i].finding_id)) {
-        results.items[i].suppressed_by_baseline = true;
-      }
+      apply_baseline_guard(baseline_entries, baseline_count, &results.items[i],
+                           &report_meta.baseline_mismatched, cfg.quiet);
     }
   } else {
     if (!cfg.quiet) {
@@ -1569,17 +1637,19 @@ int main(int argc, char **argv) {
                            baseline_cache, wdir, &dep_graph, trace_entries, trace_count,
                            retest_l2, &results.items[i]);
           if (is_sampled) {
-            results.items[i].sampled_prior_killed = true;
+            annotate_sampled_prior(&prior_killed, &results.items[i], &report_meta.sampled_prior_disagreed);
             report_meta.sampled_prior_killed++;
           }
 #ifndef _WIN32
           if (g_tmt_interrupted != 0) {
             interrupted_sig = (int)g_tmt_interrupted;
+            bool was_disagreed = results.items[i].prior_disagreed;
             memset(&results.items[i], 0, sizeof(results.items[i]));
             results.items[i].mutant = mutants[i];
             results.items[i].unevaluated = true;
             report_meta.unevaluated_count++;
             if (is_sampled && report_meta.sampled_prior_killed > 0) report_meta.sampled_prior_killed--;
+            if (was_disagreed && report_meta.sampled_prior_disagreed > 0) report_meta.sampled_prior_disagreed--;
             resolve_remaining_on_interrupt(&cfg, mutants, sampled_prior, i + 1, mutant_count,
                                            &prior_killed, &checkpoint_done,
                                            baseline_entries, baseline_count,
@@ -1597,9 +1667,8 @@ int main(int argc, char **argv) {
           }
         }
         evaluated_count++;
-        if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[i].finding_id)) {
-          results.items[i].suppressed_by_baseline = true;
-        }
+        apply_baseline_guard(baseline_entries, baseline_count, &results.items[i],
+                             &report_meta.baseline_mismatched, cfg.quiet);
         if (!cfg.quiet) {
           emit_progress(i + 1, mutant_count, tmt_verdict_name(results.items[i].verdict), eval_start_ms);
         }
@@ -1655,6 +1724,8 @@ int main(int argc, char **argv) {
       evaluated_count = pool.evaluated_count;
       report_meta.checkpoint_reused += pool.checkpoint_reused;
       report_meta.sampled_prior_killed += pool.sampled_prior_killed;
+      report_meta.sampled_prior_disagreed += pool.sampled_prior_disagreed;
+      report_meta.baseline_mismatched += pool.baseline_mismatched;
       if (!cfg.quiet && mutant_count > 0) fprintf(stderr, "\n");
 #else
       typedef struct {
@@ -1685,9 +1756,8 @@ int main(int argc, char **argv) {
               results.items[idx] = *pk;
               results.items[idx].mutant = mutants[idx];
               results.items[idx].skipped_from_prior = true;
-              if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[idx].finding_id)) {
-                results.items[idx].suppressed_by_baseline = true;
-              }
+              apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
+                                   &report_meta.baseline_mismatched, cfg.quiet);
               completed++;
               evaluated_count++;
               w--;
@@ -1700,9 +1770,8 @@ int main(int argc, char **argv) {
               results.items[idx] = *prev;
               results.items[idx].mutant = mutants[idx];
               report_meta.checkpoint_reused++;
-              if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[idx].finding_id)) {
-                results.items[idx].suppressed_by_baseline = true;
-              }
+              apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
+                                   &report_meta.baseline_mismatched, cfg.quiet);
               completed++;
               evaluated_count++;
               w--;
@@ -1729,7 +1798,7 @@ int main(int argc, char **argv) {
               run_single_trial(&cfg, &mutants[idx], loaded[fi].bytes, loaded[fi].len,
                                baseline_cache, slots[w].wdir, &dep_graph, trace_entries, trace_count,
                                retest_l2, &tr);
-              if (is_sampled) tr.sampled_prior_killed = true;
+              if (is_sampled) annotate_sampled_prior(&prior_killed, &tr, NULL);
               if (g_tmt_interrupted != 0) {
                 close(pfd[1]);
                 _exit(128 + (int)g_tmt_interrupted);
@@ -1777,6 +1846,7 @@ int main(int argc, char **argv) {
               if (rd == (ssize_t)sizeof(tr)) {
                 results.items[idx] = tr;
                 if (tr.sampled_prior_killed) report_meta.sampled_prior_killed++;
+                if (tr.prior_disagreed) report_meta.sampled_prior_disagreed++;
                 if (tr.infra_error) {
                   any_infra_error = true;
                   fprintf(stderr, "\nerror: infrastructure failure on %s (%s:%u): %s\n",
@@ -1784,6 +1854,7 @@ int main(int argc, char **argv) {
                           tr.detail[0] ? tr.detail : "unknown error");
                 }
               } else {
+                memset(&results.items[idx], 0, sizeof(results.items[idx]));
                 results.items[idx].mutant = mutants[idx];
                 results.items[idx].verdict = 7;
                 results.items[idx].infra_error = true;
@@ -1805,9 +1876,8 @@ int main(int argc, char **argv) {
               if (!results.items[idx].infra_error && allow_checkpoint_write && cfg.checkpoint_path[0]) {
                 tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx]);
               }
-              if (baseline_entries && is_in_baseline(baseline_entries, baseline_count, mutants[idx].finding_id)) {
-                results.items[idx].suppressed_by_baseline = true;
-              }
+              apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
+                                   &report_meta.baseline_mismatched, cfg.quiet);
               completed++;
               evaluated_count++;
               if (!cfg.quiet) {
@@ -1924,6 +1994,10 @@ int main(int argc, char **argv) {
   }
 #endif
 
+  if (any_infra_error || (!cfg.report_only && evaluated_count != mutant_count)) {
+    report_meta.incomplete = true;
+  }
+
   tmt_report_emit_ex(&cfg, &results, &report_meta, stdout);
   fflush(stdout);
 
@@ -1938,7 +2012,7 @@ int main(int argc, char **argv) {
     size_t active_trials = 0, incomplete_trials = 0;
     for (size_t i = 0; i < results.count; i++) {
       if (results.items[i].unevaluated) {
-        if (!results.items[i].mutant.cand.ignored) {
+        if (!results.items[i].mutant.cand.ignored || cfg.audit_ignores) {
           active_trials++;
           incomplete_trials++;
         }

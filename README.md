@@ -111,6 +111,27 @@ targeted-mutation-fstar analyze --checkpoint .tmt-checkpoint.jsonl --format json
 targeted-mutation-fstar analyze --checkpoint .tmt-checkpoint.jsonl --report-only --format json src/fstar
 ```
 
+### Minimal CI Setup
+
+Start by recording existing gaps in a baseline file once, then enforce zero new gaps on pull requests with a compact Markdown summary:
+
+```sh
+# 1. One-time baseline creation (commit tmt-baseline.json to your repo)
+targeted-mutation-fstar analyze --write-baseline tmt-baseline.json -I src/fstar src/fstar
+
+# 2. Pull-request CI gate: compact Markdown summary + strict failure on new gaps
+targeted-mutation-fstar analyze \
+  --since origin/main \
+  --baseline tmt-baseline.json \
+  --markdown-summary \
+  --fail-on-gaps \
+  -I src/fstar src/fstar
+
+# Optional: add --require-candidates on dedicated verification jobs where 0 candidates should fail CI.
+# Structured baselines guard against stale IDs by verifying file, line, rule, original, replacement,
+# enclosingFn, and normalized full-line sourceLineHash (preserving whitespace inside string literals).
+```
+
 ### Suppressing Equivalent Mutants (`tmt:ignore`)
 
 Place `// tmt:ignore` or `(* tmt:ignore ... *)` at the end of the target line or on the immediately preceding line. When multiple mutants share one line, narrow the directive by rule, 1-based column (`@col`), or replacement text (`:replacement`):
