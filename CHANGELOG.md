@@ -2,6 +2,21 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.14.0] - 2026-12-02
+
+### Added
+
+- **Expanded checkpoint fixture hashing & `--checkpoint-env KEY` (config `checkpointEnv`)**: Layer 2 workspace checkpoint fingerprints now hash common external test fixture/data extensions (`.txt`, `.csv`, `.tsv`, `.yaml`, `.yml`, `.toml`, `.xml`, `.sql`, `.dat`, `.in`, `.out`, `.expected`, `.golden`) using fixed-width length-prefixed per-file digests (preventing NUL-byte framing collisions and RSS spikes). `--checkpoint-env KEY` (repeatable; config `checkpointEnv` with full JSON string/Unicode unescaping) hashes behavior-relevant environment variables into both Layer 1 (`proofCtx`) and Layer 2 (`ctx`) fingerprints without storing plaintext values, while rejecting invalid `KEY=VALUE` inputs without leaking secret values to `stderr`. `--checkpoint-input PATH` now distinguishes missing, empty, and unreadable/non-regular paths (failing closed on directories or I/O errors using `O_NONBLOCK` + `fstat` on POSIX).
+- **Structured CI `gate` summary in JSON reports**: Top-level JSON reports now include `"gate": {"passed", "exitCode", "failOnGaps", "failOnSpecGaps", "failOnTimeout", "reasons", ...}` (plus `"minCompletionRate"` when configured) so CI decisions can be reconstructed directly from saved JSON artifacts.
+- **JSONL and cross-platform path support in `explain`**: `targeted-mutation-fstar explain` now accepts single-record or multi-line JSONL reports from `--format jsonl` (requiring newline separation between records) in addition to standard JSON reports, and resolves Windows/POSIX `\`/`/` path queries while prioritizing exact raw path matches.
+
+### Fixed
+
+- **`--since` resilience against `.gitattributes` and Git diff config**: `git diff` is now invoked with `-c diff.noprefix=false -c diff.mnemonicPrefix=false -c core.quotepath=false --text --no-ext-diff --no-textconv`, strips trailing tabs on spaced paths, decodes C-quoted paths, fails closed on binary/unparseable headers, and launches `git.exe` via `SearchPathA(PATH)` + `CreateProcessA` on Windows instead of invoking a shell.
+- **Narrowed & incomplete `--write-baseline` safety and 4096-entry boundary handling**: Narrowed runs (`--mutators targeted` without `--include-specs`, legacy `ids`, or incomplete/infra-error runs) now preserve out-of-scope baseline entries unless `--replace-baseline` is explicitly specified. Fixed an off-by-one boundary where a 4096-entry baseline could be marked malformed, and fail closed without overwriting existing baseline files on load failure, truncated arrays, or >4096 combined entries.
+- **Consistent `stdout` I/O error detection across all commands & formats**: `analyze`, `list`, `explain`, `--help`, `--list-rules`, and `--version` now ignore `SIGPIPE` during final output emission and verify `fflush(stdout)` / `ferror(stdout)`, returning exit code `1` with a diagnostic on `stderr` rather than silently succeeding on broken pipes or `/dev/full`.
+- **Diagnostic SARIF notifications, accurate empty/incomplete Markdown, mixed-target warnings, and multi-line baseline stderr excerpts**: SARIF `invocations[0]` now emits `toolExecutionNotifications` on `baseline-failed` (`tmt/baseline-failed`) and `incomplete` (`tmt/incomplete`) runs; Markdown no longer prints `No surviving mutation gaps.` when 0 candidates were evaluated or the run was incomplete; explicit `.fsti`/non-`.fst` targets mixed with `.fst` targets emit a `stderr` warning; and baseline failure stderr excerpts skip leading blank lines and preserve multi-line error context.
+
 ## [0.13.0] - 2026-12-02
 
 ### Added

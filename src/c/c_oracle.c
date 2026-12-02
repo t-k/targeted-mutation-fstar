@@ -242,13 +242,10 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
     if (abnormal_kind_out && rc != -1) {
       *abnormal_kind_out = tmt_shell_rc_is_signal_or_crash(rc) ? 2 : 3;
     }
-    char *nl = strchr(cmd_err, '\n');
-    if (nl) *nl = '\0';
-    size_t el = strlen(cmd_err);
-    while (el > 0 && (cmd_err[el - 1] == '\r' || cmd_err[el - 1] == ' ')) cmd_err[--el] = '\0';
-    tmt_utf8_truncate_inplace(cmd_err, 200);
-    if (cmd_err[0]) {
-      snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source: %s", rc, cmd_err);
+    char excerpt[208] = "";
+    tmt_extract_stderr_excerpt(cmd_err, excerpt, sizeof(excerpt));
+    if (excerpt[0]) {
+      snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source: %s", rc, excerpt);
     } else {
       snprintf(err, err_cap, "baseline --test-cmd failed (exit %d) on unmodified source", rc);
     }

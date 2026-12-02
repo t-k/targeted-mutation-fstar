@@ -79,7 +79,7 @@ targeted-mutation-fstar list --format jsonl --skip-killed-from unit-report.json 
 # Emit a compact PR-ready Markdown report with collapsible <details> sections
 targeted-mutation-fstar analyze --markdown-summary fixtures/ThresholdDemo.fst
 
-# Inspect a single finding from a JSON report (or pipe JSON on stdin)
+# Inspect a single finding from a JSON or JSONL report (or pipe on stdin)
 targeted-mutation-fstar explain tmt-ad3aea81ac00795a --from report.json
 targeted-mutation-fstar analyze --format json fixtures/ThresholdDemo.fst | targeted-mutation-fstar explain fixtures/ThresholdDemo.fst:10:7
 
@@ -210,7 +210,7 @@ targeted-mutation-fstar analyze --fn is_adult_weak \
 
 > **Note on output formats:** `analyze` supports `text`, `json`, `jsonl`, `sarif`, and `markdown`. `list` supports `text`, `json`, `jsonl`, and `markdown` (passing `--format sarif` to `list` exits with code `1`). `explain` supports `text`, `json`, and `markdown`. Pass `--verbose` to show baseline-suppressed findings and individual `UNREACHED` entries in text/markdown output.
 
-Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `testTimeoutAsKilled`, `afterAbnormalExit`, `afterFailedTrial`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `auditIgnores`, `cleanCreated`, `markdownSummary`, `samplePriorKilled`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointResetOnMismatch`, `skipKilledFrom`). Pass `--no-config` to ignore the project config file for a single invocation. Unknown keys emit a warning including the active `targeted-mutation-fstar` version.
+Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `testTimeoutAsKilled`, `afterAbnormalExit`, `afterFailedTrial`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `auditIgnores`, `cleanCreated`, `markdownSummary`, `samplePriorKilled`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointEnv`, `checkpointResetOnMismatch`, `skipKilledFrom`). Pass `--no-config` to ignore the project config file for a single invocation. Unknown keys emit a warning including the active `targeted-mutation-fstar` version.
 
 > **Note on Layer 2 `--test-cmd` / `--c-test-cmd`:** Standard `--test-cmd` runs in an isolated workspace copy, whereas `--c-test-cmd` and commands referencing `$TMT_MUTANT_FILE` run in your working directory (`work_root`). Because mutations can alter control flow or external endpoints, run Layer 2 tests only against isolated/local test environments, and make tests that mutate external persistent state (such as a database) idempotent across repeated runs — or pass `--after-failed-trial CMD` to reset state after failed trials.
 

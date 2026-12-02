@@ -490,6 +490,26 @@ static bool make_scratch_dir(char *out, size_t cap) {
 #endif
 }
 
+static void ignore_sigpipe_for_output(void) {
+#ifndef _WIN32
+  signal(SIGPIPE, SIG_IGN);
+#endif
+}
+
+static bool flush_stdout_checked(void) {
+  if (fflush(stdout) != 0 || ferror(stdout)) {
+    fprintf(stderr, "error: failed to write output to stdout: %s\n",
+            errno ? strerror(errno) : "I/O error");
+    return false;
+  }
+  return true;
+}
+
+static void add_gate_reason(tmt_report_meta *meta, const char *reason) {
+  if (!meta || !reason || !reason[0] || meta->gate_reason_count >= 6) return;
+  snprintf(meta->gate_reasons[meta->gate_reason_count++], 96, "%s", reason);
+}
+
 static void apply_wt_diff_to_meta(const tmt_wt_diff_report *wt_diff, tmt_report_meta *meta) {
   if (!wt_diff || !meta) return;
   meta->wt_changed_count = wt_diff->remaining_created + wt_diff->modified_count;
@@ -537,9 +557,19 @@ static void emit_baseline_failure_report(const tmt_config *cfg,
     snprintf(meta.baseline_error, sizeof(meta.baseline_error), "%s", err_msg ? err_msg : "baseline failed");
     meta.baseline_timings = timings;
     meta.baseline_timing_count = timing_count;
+    meta.has_gate = true;
+    meta.gate_passed = false;
+    meta.gate_exit_code = 1;
+    meta.gate_fail_on_gaps = cfg->fail_on_gaps;
+    meta.gate_fail_on_spec_gaps = cfg->fail_on_spec_gaps;
+    meta.gate_fail_on_timeout = cfg->fail_on_timeout;
+    meta.gate_has_min_completion_rate = cfg->has_min_completion_rate;
+    meta.gate_min_completion_rate = cfg->min_completion_rate;
+    add_gate_reason(&meta, "baseline_failed");
     apply_wt_diff_to_meta(&wt_diff, &meta);
+    ignore_sigpipe_for_output();
     tmt_report_emit_ex(cfg, &empty_res, &meta, stdout);
-    fflush(stdout);
+    (void)flush_stdout_checked();
   }
 }
 
@@ -557,6 +587,11 @@ int main(int argc, char **argv) {
     } else if (tmt_file_exists("targeted-mutation-pulse.json")) {
       tmt_config_load_project_file(&cfg, "targeted-mutation-pulse.json");
     }
+    if (cfg.config_load_failed) {
+      fprintf(stderr, "error: %s\n", cfg.config_load_error[0] ? cfg.config_load_error : "invalid project configuration");
+      free(cfg_ptr);
+      return 1;
+    }
   }
 
   char err[512] = "";
@@ -565,17 +600,25 @@ int main(int argc, char **argv) {
     return 1;
   }
   if (cfg.cmd_help) {
+    ignore_sigpipe_for_output();
     tmt_print_help(stdout);
-    return 0;
+    bool ok = flush_stdout_checked();
+    free(cfg_ptr);
+    return ok ? 0 : 1;
   }
   if (cfg.cmd_list_rules) {
+    ignore_sigpipe_for_output();
     tmt_print_rules(stdout);
-    return 0;
+    bool ok = flush_stdout_checked();
+    free(cfg_ptr);
+    return ok ? 0 : 1;
   }
   if (cfg.cmd_version) {
+    ignore_sigpipe_for_output();
     printf("targeted-mutation-fstar %s\n", TMT_VERSION);
+    bool ok = flush_stdout_checked();
     free(cfg_ptr);
-    return 0;
+    return ok ? 0 : 1;
   }
   tmt_config_autodiscover(&cfg);
 
@@ -626,7 +669,9 @@ int main(int argc, char **argv) {
         return 1;
       }
     }
+    ignore_sigpipe_for_output();
     int rc = tmt_explain_from_json(&cfg, report_data, report_len, cfg.explain_query, stdout, stderr);
+    if (!flush_stdout_checked() && rc == 0) rc = 1;
     free(report_data);
     free(cfg_ptr);
     return rc;
@@ -652,10 +697,25 @@ int main(int argc, char **argv) {
     tmt_collect_fst_files_ex(".", files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats);
   } else {
     for (uint32_t i = 0; i < cfg.target_count; i++) {
-      if (!tmt_collect_fst_files_ex(cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats)) {
+      uint32_t before_cnt = file_count;
+      tmt_collect_stats ts;
+      memset(&ts, 0, sizeof(ts));
+      if (!tmt_collect_fst_files_ex(cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow, &ts)) {
         fprintf(stderr, "error: cannot access target '%s'\n", cfg.targets[i]);
         free(files);
         return 1;
+      }
+      collect_stats.fsti_count += ts.fsti_count;
+      collect_stats.explicit_fsti_targets += ts.explicit_fsti_targets;
+      collect_stats.explicit_non_fst_targets += ts.explicit_non_fst_targets;
+      if (file_count == before_cnt && !files_overflow && cfg.target_count > 1) {
+        if (ts.explicit_fsti_targets > 0) {
+          fprintf(stderr, "warning: target '%s' skipped (.fsti interface files are not mutated; pass .fst implementation files)\n",
+                  cfg.targets[i]);
+        } else if (ts.explicit_non_fst_targets > 0) {
+          fprintf(stderr, "warning: target '%s' skipped (only .fst implementation files are mutated)\n",
+                  cfg.targets[i]);
+        }
       }
     }
   }
@@ -1006,6 +1066,7 @@ int main(int argc, char **argv) {
         prior_killed_hits++;
       }
     }
+    ignore_sigpipe_for_output();
     if (cfg.format == TMT_FMT_JSON) {
       printf("{\"schemaVersion\":%d,\"count\":%zu", TMT_SCHEMA_VERSION, mutant_count);
       if (cfg.skip_killed_from_count > 0) {
@@ -1133,12 +1194,13 @@ int main(int argc, char **argv) {
         printf("Total: %zu candidates across %u files\n", mutant_count, file_count);
       }
     }
+    bool list_io_ok = flush_stdout_checked();
     free(sampled_prior);
     free(prior_killed.items);
     for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
     free(files); free(loaded); free(mutants); free(mutant_file_idx);
     free(cfg_ptr);
-    return 0;
+    return list_io_ok ? 0 : 1;
   }
 
   /* Compute Layer 1 proof context fingerprint (`proof_ctx_hex`) and full context fingerprint (`ctx_hex`) */
@@ -1151,13 +1213,25 @@ int main(int argc, char **argv) {
   }
   ph = tmt_fnv1a64_update(ph, cfg.fstar_args, strlen(cfg.fstar_args));
   for (uint32_t ci = 0; ci < cfg.checkpoint_input_count; ci++) {
-    ph = tmt_fnv1a64_update(ph, cfg.checkpoint_inputs[ci], strlen(cfg.checkpoint_inputs[ci]));
-    size_t ilen = 0;
-    char *ibytes = tmt_read_file(cfg.checkpoint_inputs[ci], &ilen);
-    if (ibytes) {
-      ph = tmt_fnv1a64_update(ph, ibytes, ilen);
-      free(ibytes);
+    const char *ipath = cfg.checkpoint_inputs[ci];
+    uint64_t fdigest = 0, fsize = 0;
+    tmt_hash_file_status st = tmt_hash_file_digest(ipath, &fdigest, &fsize);
+    if (st == TMT_HASH_ERROR) {
+      fprintf(stderr, "error: cannot read --checkpoint-input '%s' (must be a readable regular file)\n", ipath);
+      free(sampled_prior);
+      free(prior_killed.items);
+      for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
+      free(files); free(loaded); free(mutants); free(mutant_file_idx);
+      free(cfg_ptr);
+      return 1;
     }
+    char ihdr[96];
+    int ihl = snprintf(ihdr, sizeof(ihdr), "CI:%zu:%llu:%016llx:%d:",
+                       strlen(ipath), (unsigned long long)fsize,
+                       (unsigned long long)fdigest, (int)st);
+    if (ihl > 0) ph = tmt_fnv1a64_update(ph, ihdr, (size_t)ihl);
+    ph = tmt_fnv1a64_update(ph, ipath, strlen(ipath));
+    ph = tmt_fnv1a64_update(ph, "\0", 1);
   }
   char pcfg_bits[96];
   int pcbl = snprintf(pcfg_bits, sizeof(pcfg_bits),
@@ -1178,6 +1252,23 @@ int main(int argc, char **argv) {
     if (hl > 0) ph = tmt_fnv1a64_update(ph, hdr, (size_t)hl);
     ph = tmt_fnv1a64_update(ph, raw_inc, ilen);
     ph = tmt_fnv1a64_update(ph, "\0", 1);
+  }
+  for (uint32_t ei = 0; ei < cfg.checkpoint_env_count; ei++) {
+    const char *ekey = cfg.checkpoint_envs[ei];
+    const char *eval = getenv(ekey);
+    char ehdr[64];
+    int ehl = snprintf(ehdr, sizeof(ehdr), ":env[%zu]:", strlen(ekey));
+    if (ehl > 0) ph = tmt_fnv1a64_update(ph, ehdr, (size_t)ehl);
+    ph = tmt_fnv1a64_update(ph, ekey, strlen(ekey));
+    if (eval) {
+      char vhdr[64];
+      int vhl = snprintf(vhdr, sizeof(vhdr), "=1[%zu]:", strlen(eval));
+      if (vhl > 0) ph = tmt_fnv1a64_update(ph, vhdr, (size_t)vhl);
+      ph = tmt_fnv1a64_update(ph, eval, strlen(eval));
+      ph = tmt_fnv1a64_update(ph, "\0", 1);
+    } else {
+      ph = tmt_fnv1a64_update(ph, "=0\0", 3);
+    }
   }
   char proof_ctx_hex[32];
   snprintf(proof_ctx_hex, sizeof(proof_ctx_hex), "%016llx", (unsigned long long)ph);
@@ -1508,8 +1599,21 @@ int main(int argc, char **argv) {
 
   tmt_baseline_entry *baseline_entries = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
   size_t baseline_count = 0;
-  if (baseline_entries && cfg.baseline_in[0]) {
-    tmt_baseline_load(cfg.baseline_in, baseline_entries, &baseline_count, 4096);
+  if (cfg.baseline_in[0] && tmt_file_exists(cfg.baseline_in)) {
+    if (!baseline_entries || !tmt_baseline_load(cfg.baseline_in, baseline_entries, &baseline_count, 4096)) {
+      fprintf(stderr, "error: failed to load baseline file '%s' (exceeded 4096 entries or unreadable)\n",
+              cfg.baseline_in);
+      tmt_baseline_free(baseline_entries, baseline_count);
+      free(baseline_entries);
+      free(trace_entries);
+      tmt_wt_snapshot_free(&wt_snap);
+      tmt_dep_graph_free(&dep_graph);
+      if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
+      for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
+      free(files); free(loaded); free(mutants); free(mutant_file_idx);
+      free(checkpoint_done.items); free(prior_killed.items); free(sampled_prior); free(cfg_ptr);
+      return 1;
+    }
   }
 
   tmt_result_list results = {0};
@@ -1953,11 +2057,15 @@ int main(int argc, char **argv) {
                              cfg.since_rev[0] || cfg.shard_total > 0 ||
                              cfg.only_rule_count > 0 || cfg.exclude_rule_count > 0 ||
                              cfg.exclude_pattern_count > 0 || cfg.target_count > 0 ||
+                             !cfg.full_mutators || !cfg.include_specs ||
                              mutant_count == 0;
-    bool merge_out_of_scope = is_filtered_scope && !cfg.replace_baseline;
+    bool run_incomplete = any_infra_error || report_meta.incomplete ||
+                          (!cfg.report_only && evaluated_count != mutant_count);
+    bool merge_out_of_scope = (is_filtered_scope && !cfg.replace_baseline) || run_incomplete;
+    bool preserve_full_only = !cfg.full_mutators && !cfg.replace_baseline;
     size_t preserved = 0, removed = 0;
-    if (!tmt_baseline_save_ex(cfg.baseline_out, &results, baseline_entries, baseline_count,
-                              merge_out_of_scope, &preserved, &removed)) {
+    if (!tmt_baseline_save_scoped(cfg.baseline_out, &results, baseline_entries, baseline_count,
+                                  merge_out_of_scope, preserve_full_only, &preserved, &removed)) {
       fprintf(stderr, "error: failed to write baseline file '%s'\n", cfg.baseline_out);
       any_infra_error = true;
     } else if (!cfg.quiet && (preserved > 0 || removed > 0)) {
@@ -1998,18 +2106,24 @@ int main(int argc, char **argv) {
     report_meta.incomplete = true;
   }
 
-  tmt_report_emit_ex(&cfg, &results, &report_meta, stdout);
-  fflush(stdout);
-
   int exit_code = 0;
+  report_meta.has_gate = true;
+  report_meta.gate_fail_on_gaps = cfg.fail_on_gaps;
+  report_meta.gate_fail_on_spec_gaps = cfg.fail_on_spec_gaps;
+  report_meta.gate_fail_on_timeout = cfg.fail_on_timeout;
+  report_meta.gate_has_min_completion_rate = cfg.has_min_completion_rate;
+  report_meta.gate_min_completion_rate = cfg.min_completion_rate;
   if (interrupted_sig != 0) {
     exit_code = 128 + interrupted_sig;
+    add_gate_reason(&report_meta, "interrupted");
   } else if (any_infra_error || (!cfg.report_only && evaluated_count != mutant_count)) {
     fprintf(stderr, "error: %zu/%zu mutant(s) completed with infrastructure errors\n",
             evaluated_count, mutant_count);
     exit_code = 1;
+    add_gate_reason(&report_meta, "infra_error");
   } else {
     size_t active_trials = 0, incomplete_trials = 0;
+    bool hit_timeout = false, hit_spec_gap = false, hit_gap = false;
     for (size_t i = 0; i < results.count; i++) {
       if (results.items[i].unevaluated) {
         if (!results.items[i].mutant.cand.ignored || cfg.audit_ignores) {
@@ -2022,12 +2136,15 @@ int main(int argc, char **argv) {
       if (v != 8) active_trials++;
       if (v == 7) {
         incomplete_trials++;
-        if (cfg.fail_on_timeout) exit_code = 2;
+        if (cfg.fail_on_timeout) { exit_code = 2; hit_timeout = true; }
       }
       if (results.items[i].suppressed_by_baseline) continue;
-      if (cfg.fail_on_spec_gaps && v == 2) exit_code = 2;
-      if (cfg.fail_on_gaps && (v == 2 || v == 3 || v == 4 || v == 5)) exit_code = 2;
+      if (cfg.fail_on_spec_gaps && v == 2) { exit_code = 2; hit_spec_gap = true; }
+      if (cfg.fail_on_gaps && (v == 2 || v == 3 || v == 4 || v == 5)) { exit_code = 2; hit_gap = true; }
     }
+    if (hit_gap) add_gate_reason(&report_meta, "unsuppressed_gaps");
+    if (hit_spec_gap) add_gate_reason(&report_meta, "unsuppressed_spec_gaps");
+    if (hit_timeout) add_gate_reason(&report_meta, "timeout");
     if (cfg.has_min_completion_rate && active_trials > 0) {
       size_t completed_ok = active_trials - incomplete_trials;
       if (completed_ok * 100 < active_trials * (size_t)cfg.min_completion_rate) {
@@ -2036,8 +2153,17 @@ int main(int argc, char **argv) {
                 (double)completed_ok * 100.0 / (double)active_trials,
                 cfg.min_completion_rate);
         exit_code = 2;
+        add_gate_reason(&report_meta, "min_completion_rate");
       }
     }
+  }
+  report_meta.gate_passed = (exit_code == 0);
+  report_meta.gate_exit_code = exit_code;
+
+  ignore_sigpipe_for_output();
+  tmt_report_emit_ex(&cfg, &results, &report_meta, stdout);
+  if (!flush_stdout_checked() && interrupted_sig == 0) {
+    exit_code = 1;
   }
 
   tmt_wt_snapshot_free(&wt_snap);

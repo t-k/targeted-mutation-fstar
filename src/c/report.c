@@ -201,13 +201,13 @@ static bool baseline_entries_same_identity(const tmt_baseline_entry *a,
   return true;
 }
 
-static void add_baseline_entry(tmt_baseline_entry *entries, size_t *count, size_t max_entries,
+static bool add_baseline_entry(tmt_baseline_entry *entries, size_t *count, size_t max_entries,
                                const char *id, const char *file, uint32_t line,
                                const char *rule, const char *orig, const char *repl,
                                const char *enclosing_fn, const char *source_line,
                                const char *source_line_hash, bool malformed,
                                const char *reason) {
-  if (!id || !id[0]) return;
+  if (!id || !id[0]) return true;
   char norm_src[160] = "";
   if (source_line && source_line[0]) {
     tmt_normalize_source_context(source_line, norm_src, sizeof(norm_src));
@@ -220,10 +220,10 @@ static void add_baseline_entry(tmt_baseline_entry *entries, size_t *count, size_
         free(entries[i].reason);
         entries[i].reason = dup_str(reason);
       }
-      return;
+      return true;
     }
   }
-  if (*count >= max_entries) return;
+  if (*count >= max_entries) return false;
   tmt_baseline_entry *e = &entries[*count];
   memset(e, 0, sizeof(*e));
   snprintf(e->id, sizeof(e->id), "%s", id);
@@ -240,6 +240,7 @@ static void add_baseline_entry(tmt_baseline_entry *entries, size_t *count, size_
   e->malformed = malformed;
   e->reason = dup_str(reason ? reason : "");
   (*count)++;
+  return true;
 }
 
 static bool read_json_quoted_strict(const char **pp, char *out, size_t cap, bool reject_truncation);
@@ -264,8 +265,10 @@ static bool read_baseline_string_field(const char **pp, char *dst, size_t dst_ca
   return true;
 }
 
-bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *count, size_t max_entries) {
+static bool baseline_load_internal(const char *path, tmt_baseline_entry *entries, size_t *count,
+                                   size_t max_entries, bool *truncated_array_out) {
   *count = 0;
+  if (truncated_array_out) *truncated_array_out = false;
   size_t len = 0;
   char *data = tmt_read_file(path, &len);
   if (!data) return false;
@@ -412,12 +415,29 @@ bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *co
     }
   }
   if (in_array && !arr_closed) {
+    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
+    if (*p == ']') {
+      arr_closed = true;
+    } else if (*count >= max_entries && (*p == '{' || *p == '"')) {
+      /* Exceeded max_entries: fail closed rather than silently truncating or marking valid entries malformed */
+      tmt_baseline_free(entries, *count);
+      *count = 0;
+      free(data);
+      return false;
+    }
+  }
+  if (in_array && !arr_closed) {
+    if (truncated_array_out) *truncated_array_out = true;
     for (size_t i = 0; i < *count; i++) {
       entries[i].malformed = true;
     }
   }
   free(data);
   return true;
+}
+
+bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *count, size_t max_entries) {
+  return baseline_load_internal(path, entries, count, max_entries, NULL);
 }
 
 static bool baseline_entry_matches_metadata(const tmt_baseline_entry *e, const tmt_mutant *m,
@@ -589,42 +609,62 @@ static void emit_baseline_entry_json(FILE *fp, const char *id, const char *file,
   fprintf(fp, "}");
 }
 
-bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
-                          const tmt_baseline_entry *existing, size_t existing_count,
-                          bool merge_out_of_scope,
-                          size_t *preserved_out, size_t *removed_out) {
+bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
+                              const tmt_baseline_entry *existing, size_t existing_count,
+                              bool merge_out_of_scope, bool preserve_full_only_rules,
+                              size_t *preserved_out, size_t *removed_out) {
   if (preserved_out) *preserved_out = 0;
   if (removed_out) *removed_out = 0;
 
   /* Collect combined prior entries from --baseline and destination file on disk */
-  tmt_baseline_entry *prior = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
+  const size_t max_baseline = 4096;
+  tmt_baseline_entry *prior = (tmt_baseline_entry *)calloc(max_baseline, sizeof(tmt_baseline_entry));
+  if (!prior) return false;
   size_t prior_count = 0;
-  if (prior) {
-    for (size_t i = 0; i < existing_count && prior_count < 4096; i++) {
-      add_baseline_entry(prior, &prior_count, 4096,
-                         existing[i].id, existing[i].file, existing[i].line,
-                         existing[i].rule, existing[i].original, existing[i].replacement,
-                         existing[i].enclosing_fn, existing[i].source_line,
-                         existing[i].source_line_hash, existing[i].malformed,
-                         existing[i].reason ? existing[i].reason : "");
+  for (size_t i = 0; i < existing_count; i++) {
+    if (!add_baseline_entry(prior, &prior_count, max_baseline,
+                            existing[i].id, existing[i].file, existing[i].line,
+                            existing[i].rule, existing[i].original, existing[i].replacement,
+                            existing[i].enclosing_fn, existing[i].source_line,
+                            existing[i].source_line_hash, existing[i].malformed,
+                            existing[i].reason ? existing[i].reason : "")) {
+      tmt_baseline_free(prior, prior_count);
+      free(prior);
+      return false;
     }
-    if (tmt_file_exists(path)) {
-      tmt_baseline_entry *disk = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
-      size_t disk_count = 0;
-      if (disk) {
-        tmt_baseline_load(path, disk, &disk_count, 4096);
-        for (size_t i = 0; i < disk_count && prior_count < 4096; i++) {
-          add_baseline_entry(prior, &prior_count, 4096,
-                             disk[i].id, disk[i].file, disk[i].line,
-                             disk[i].rule, disk[i].original, disk[i].replacement,
-                             disk[i].enclosing_fn, disk[i].source_line,
-                             disk[i].source_line_hash, disk[i].malformed,
-                             disk[i].reason ? disk[i].reason : "");
-        }
+  }
+  if (tmt_file_exists(path)) {
+    tmt_baseline_entry *disk = (tmt_baseline_entry *)calloc(max_baseline, sizeof(tmt_baseline_entry));
+    size_t disk_count = 0;
+    bool disk_truncated = false;
+    if (!disk) {
+      tmt_baseline_free(prior, prior_count);
+      free(prior);
+      return false;
+    }
+    if (!baseline_load_internal(path, disk, &disk_count, max_baseline, &disk_truncated) || disk_truncated) {
+      tmt_baseline_free(disk, disk_count);
+      free(disk);
+      tmt_baseline_free(prior, prior_count);
+      free(prior);
+      return false;
+    }
+    for (size_t i = 0; i < disk_count; i++) {
+      if (!add_baseline_entry(prior, &prior_count, max_baseline,
+                              disk[i].id, disk[i].file, disk[i].line,
+                              disk[i].rule, disk[i].original, disk[i].replacement,
+                              disk[i].enclosing_fn, disk[i].source_line,
+                              disk[i].source_line_hash, disk[i].malformed,
+                              disk[i].reason ? disk[i].reason : "")) {
         tmt_baseline_free(disk, disk_count);
         free(disk);
+        tmt_baseline_free(prior, prior_count);
+        free(prior);
+        return false;
       }
     }
+    tmt_baseline_free(disk, disk_count);
+    free(disk);
   }
 
   char tmp_path[TMT_MAX_PATH];
@@ -637,9 +677,17 @@ bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
   }
   fprintf(fp, "{\n  \"schemaVersion\": %d,\n  \"findings\": [\n", TMT_SCHEMA_VERSION);
   bool first = true;
+  size_t written_count = 0;
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
-    if (!is_gap_verdict(r->verdict)) continue;
+    if (r->unevaluated || !is_gap_verdict(r->verdict)) continue;
+    if (++written_count > max_baseline) {
+      fclose(fp);
+      remove(tmp_path);
+      tmt_baseline_free(prior, prior_count);
+      free(prior);
+      return false;
+    }
     if (!first) fprintf(fp, ",\n");
     first = false;
     const char *reason = lookup_baseline_reason(prior, prior_count, &r->mutant);
@@ -664,7 +712,15 @@ bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
     }
     bool in_results = results_contain_id(results, prior[i].id);
     if (!in_results) {
-      if (merge_out_of_scope) {
+      if (merge_out_of_scope ||
+          (preserve_full_only_rules && tmt_rule_is_full_only_name(prior[i].rule))) {
+        if (++written_count > max_baseline) {
+          fclose(fp);
+          remove(tmp_path);
+          tmt_baseline_free(prior, prior_count);
+          free(prior);
+          return false;
+        }
         if (!first) fprintf(fp, ",\n");
         first = false;
         emit_baseline_entry_json(fp, prior[i].id, prior[i].file, prior[i].line,
@@ -688,6 +744,13 @@ bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
         }
       }
       if (!still_gap && inconclusive) {
+        if (++written_count > max_baseline) {
+          fclose(fp);
+          remove(tmp_path);
+          tmt_baseline_free(prior, prior_count);
+          free(prior);
+          return false;
+        }
         if (!first) fprintf(fp, ",\n");
         first = false;
         emit_baseline_entry_json(fp, prior[i].id, prior[i].file, prior[i].line,
@@ -720,6 +783,15 @@ bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
   if (preserved_out) *preserved_out = preserved;
   if (removed_out) *removed_out = removed;
   return true;
+}
+
+bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
+                          const tmt_baseline_entry *existing, size_t existing_count,
+                          bool merge_out_of_scope,
+                          size_t *preserved_out, size_t *removed_out) {
+  return tmt_baseline_save_scoped(path, results, existing, existing_count,
+                                  merge_out_of_scope, false,
+                                  preserved_out, removed_out);
 }
 
 bool tmt_baseline_save(const char *path, const tmt_result_list *results,
@@ -1957,7 +2029,15 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   }
 
   if (rendered_findings == 0 && !any_unreached_agg && total_gaps == 0) {
-    fprintf(out, "\nNo surviving mutation gaps.\n");
+    if (is_incomplete) {
+      if (evaluated == 0) {
+        fprintf(out, "\nNo mutants were evaluated (incomplete run).\n");
+      }
+    } else if (evaluated == 0) {
+      fprintf(out, "\nNo mutation candidates were evaluated.\n");
+    } else {
+      fprintf(out, "\nNo surviving mutation gaps.\n");
+    }
   }
 
   free(file_sums);
@@ -2081,6 +2161,24 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
     has_trace_caps ? "true" : "false",
     has_trace_caps ? "true" : "false",
     has_deps_cap ? "true" : "false");
+  if (meta && meta->has_gate) {
+    fprintf(out,
+      "  \"gate\": {\"passed\": %s, \"exitCode\": %d, \"failOnGaps\": %s, \"failOnSpecGaps\": %s, \"failOnTimeout\": %s",
+      meta->gate_passed ? "true" : "false",
+      meta->gate_exit_code,
+      meta->gate_fail_on_gaps ? "true" : "false",
+      meta->gate_fail_on_spec_gaps ? "true" : "false",
+      meta->gate_fail_on_timeout ? "true" : "false");
+    if (meta->gate_has_min_completion_rate) {
+      fprintf(out, ", \"minCompletionRate\": %u", meta->gate_min_completion_rate);
+    }
+    fprintf(out, ", \"reasons\": [");
+    for (size_t gi = 0; gi < meta->gate_reason_count && gi < 6; gi++) {
+      if (gi > 0) fprintf(out, ", ");
+      json_escape(out, meta->gate_reasons[gi]);
+    }
+    fprintf(out, "]},\n");
+  }
   if (baseline_failed) {
     fprintf(out, "  \"baselineStage\": ");
     json_escape(out, meta->baseline_stage[0] ? meta->baseline_stage : "unknown");
@@ -2299,9 +2397,34 @@ static void emit_sarif(const tmt_result_list *results, const tmt_report_meta *me
     "        \"informationUri\": \"https://github.com/t-k/targeted-mutation-fstar\"\n"
     "      }\n"
     "    },\n"
-    "    \"invocations\": [{\"executionSuccessful\": %s}],\n"
-    "    \"results\": [\n",
+    "    \"invocations\": [{\"executionSuccessful\": %s",
     TMT_VERSION, exec_ok ? "true" : "false");
+  if (meta && meta->baseline_failed) {
+    char notif[768];
+    snprintf(notif, sizeof(notif), "Baseline failed (%s): %s",
+             meta->baseline_stage[0] ? meta->baseline_stage : "unknown",
+             meta->baseline_error[0] ? meta->baseline_error : "baseline failed");
+    tmt_utf8_truncate_inplace(notif, sizeof(notif) - 1);
+    fprintf(out, ", \"toolExecutionNotifications\": [{\"descriptor\": {\"id\": \"tmt/baseline-failed\"}, \"level\": \"error\", \"message\": {\"text\": ");
+    json_escape(out, notif);
+    fprintf(out, "}}]");
+  } else if (!exec_ok) {
+    size_t item_uneval = 0;
+    for (size_t i = 0; i < results->count; i++) {
+      if (results->items[i].unevaluated) item_uneval++;
+    }
+    size_t uneval = (meta && meta->unevaluated_count > item_uneval) ? meta->unevaluated_count : item_uneval;
+    char notif[256];
+    if (uneval > 0) {
+      snprintf(notif, sizeof(notif), "Evaluation incomplete (%zu unevaluated mutant(s)).", uneval);
+    } else {
+      snprintf(notif, sizeof(notif), "Evaluation incomplete due to infrastructure error(s).");
+    }
+    fprintf(out, ", \"toolExecutionNotifications\": [{\"descriptor\": {\"id\": \"tmt/incomplete\"}, \"level\": \"warning\", \"message\": {\"text\": ");
+    json_escape(out, notif);
+    fprintf(out, "}}]");
+  }
+  fprintf(out, "}],\n    \"results\": [\n");
 
   bool first = true;
   for (size_t i = 0; i < results->count; i++) {
@@ -2556,6 +2679,211 @@ static bool parse_json_double_strict(const char **pp, double *out) {
   return true;
 }
 
+static bool parse_explain_item_object(const char **pp, tmt_explain_item *out) {
+  const char *p = *pp;
+  skip_json_ws(&p);
+  if (*p != '{') return false;
+  p++;
+  tmt_explain_item it;
+  memset(&it, 0, sizeof(it));
+  bool obj_ok = false;
+  skip_json_ws(&p);
+  if (*p == '}') {
+    p++;
+    obj_ok = true;
+  } else {
+    for (;;) {
+      skip_json_ws(&p);
+      if (*p != '"') break;
+      char ikey[64] = "";
+      if (!read_json_quoted_strict(&p, ikey, sizeof(ikey), false)) break;
+      skip_json_ws(&p);
+      if (*p != ':') break;
+      p++;
+      skip_json_ws(&p);
+      if (strcmp(ikey, "id") == 0) {
+        if (!read_json_quoted_strict(&p, it.id, sizeof(it.id), true)) break;
+      } else if (strcmp(ikey, "file") == 0) {
+        if (!read_json_quoted_strict(&p, it.file, sizeof(it.file), true)) break;
+      } else if (strcmp(ikey, "rule") == 0) {
+        if (!read_json_quoted_strict(&p, it.rule, sizeof(it.rule), false)) break;
+      } else if (strcmp(ikey, "original") == 0) {
+        if (!read_json_quoted_strict(&p, it.original, sizeof(it.original), false)) break;
+      } else if (strcmp(ikey, "replacement") == 0) {
+        if (!read_json_quoted_strict(&p, it.replacement, sizeof(it.replacement), false)) break;
+      } else if (strcmp(ikey, "enclosingFn") == 0) {
+        if (!read_json_quoted_strict(&p, it.enclosing_fn, sizeof(it.enclosing_fn), false)) break;
+      } else if (strcmp(ikey, "sourceLine") == 0) {
+        if (!read_json_quoted_strict(&p, it.source_line, sizeof(it.source_line), false)) break;
+      } else if (strcmp(ikey, "verdict") == 0) {
+        if (!read_json_quoted_strict(&p, it.verdict, sizeof(it.verdict), false)) break;
+      } else if (strcmp(ikey, "evidence") == 0) {
+        if (!read_json_quoted_strict(&p, it.evidence, sizeof(it.evidence), false)) break;
+      } else if (strcmp(ikey, "detail") == 0) {
+        if (!read_json_quoted_strict(&p, it.detail, sizeof(it.detail), false)) break;
+      } else if (strcmp(ikey, "line") == 0) {
+        int64_t v = 0;
+        if (!parse_json_int64_strict(&p, &v) || v < 1 || v > 4294967295LL) break;
+        it.line = (uint32_t)v;
+      } else if (strcmp(ikey, "column") == 0) {
+        int64_t v = 0;
+        if (!parse_json_int64_strict(&p, &v) || v < 1 || v > 4294967295LL) break;
+        it.column = (uint32_t)v;
+      } else if (strcmp(ikey, "witness") == 0) {
+        if (!parse_json_int64_strict(&p, &it.witness)) break;
+        it.has_witness = true;
+      } else if (strcmp(ikey, "synthesizedThreshold") == 0) {
+        if (!parse_json_int64_strict(&p, &it.threshold)) break;
+        it.has_threshold = true;
+      } else if (strcmp(ikey, "durationMs") == 0) {
+        if (!parse_json_double_strict(&p, &it.duration_ms) || it.duration_ms < 0.0) break;
+      } else if (strcmp(ikey, "proofPassed") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.proof_passed = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.proof_passed = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "testRan") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.test_ran = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.test_ran = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "testFailed") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.test_failed = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.test_failed = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "testTimedOut") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.test_timed_out = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.test_timed_out = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "suppressed") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.suppressed = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.suppressed = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "graceExited") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.grace_exited = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.grace_exited = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "graceEscalated") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.grace_escalated = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.grace_escalated = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "ignoredKillable") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.ignored_killable = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.ignored_killable = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "infraError") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.infra_error = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.infra_error = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "priorDisagreed") == 0) {
+        if (strncmp(p, "true", 4) == 0) { it.prior_disagreed = true; p += 4; }
+        else if (strncmp(p, "false", 5) == 0) { it.prior_disagreed = false; p += 5; }
+        else break;
+      } else if (strcmp(ikey, "priorKilled") == 0 && *p == '{') {
+        p++;
+        bool pk_ok = false;
+        skip_json_ws(&p);
+        if (*p == '}') {
+          p++;
+          pk_ok = true;
+        } else {
+          for (;;) {
+            skip_json_ws(&p);
+            if (*p != '"') break;
+            char pkey[32] = "";
+            if (!read_json_quoted_strict(&p, pkey, sizeof(pkey), false)) break;
+            skip_json_ws(&p);
+            if (*p != ':') break;
+            p++;
+            skip_json_ws(&p);
+            if (strcmp(pkey, "verdict") == 0) {
+              if (!read_json_quoted_strict(&p, it.prior_verdict, sizeof(it.prior_verdict), false)) break;
+              it.has_prior_killed = true;
+            } else if (strcmp(pkey, "proofPassed") == 0) {
+              if (strncmp(p, "true", 4) == 0) { it.prior_proof_passed = true; it.has_prior_proof_passed = true; p += 4; }
+              else if (strncmp(p, "false", 5) == 0) { it.prior_proof_passed = false; it.has_prior_proof_passed = true; p += 5; }
+              else break;
+            } else if (strcmp(pkey, "testRan") == 0) {
+              if (strncmp(p, "true", 4) == 0) { it.prior_test_ran = true; it.has_prior_test_ran = true; p += 4; }
+              else if (strncmp(p, "false", 5) == 0) { it.prior_test_ran = false; it.has_prior_test_ran = true; p += 5; }
+              else break;
+            } else if (strcmp(pkey, "testFailed") == 0) {
+              if (strncmp(p, "true", 4) == 0) { it.prior_test_failed = true; it.has_prior_test_failed = true; p += 4; }
+              else if (strncmp(p, "false", 5) == 0) { it.prior_test_failed = false; it.has_prior_test_failed = true; p += 5; }
+              else break;
+            } else {
+              if (!skip_json_value(&p)) break;
+            }
+            skip_json_ws(&p);
+            if (*p == '}') { p++; pk_ok = true; break; }
+            if (*p != ',') break;
+            p++;
+          }
+        }
+        if (!pk_ok) break;
+      } else {
+        if (!skip_json_value(&p)) break;
+      }
+      skip_json_ws(&p);
+      if (*p == '}') { p++; obj_ok = true; break; }
+      if (*p != ',') break;
+      p++;
+    }
+  }
+  if (!obj_ok) return false;
+  *out = it;
+  *pp = p;
+  return true;
+}
+
+static bool try_parse_jsonl_for_explain(const char *data,
+                                        tmt_explain_item **out_items, size_t *out_count,
+                                        bool *limit_exceeded_out, bool *oom_out) {
+  if (limit_exceeded_out) *limit_exceeded_out = false;
+  if (oom_out) *oom_out = false;
+  const char *p = data;
+  tmt_explain_item *items = NULL;
+  size_t count = 0, cap = 0;
+  for (;;) {
+    if (count > 0) {
+      /* Require at least one newline between consecutive JSONL records */
+      bool saw_nl = false;
+      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+        if (*p == '\n') saw_nl = true;
+        p++;
+      }
+      if (*p == '\0') break;
+      if (!saw_nl) { free(items); return false; }
+    } else {
+      skip_json_ws(&p);
+      if (*p == '\0') break;
+    }
+    if (*p != '{') { free(items); return false; }
+    tmt_explain_item it;
+    if (!parse_explain_item_object(&p, &it)) { free(items); return false; }
+    if (!it.id[0] || !it.verdict[0]) { free(items); return false; }
+    if (count >= 65536) {
+      if (limit_exceeded_out) *limit_exceeded_out = true;
+      free(items);
+      return false;
+    }
+    if (count >= cap) {
+      size_t ncap = cap ? cap * 2 : 16;
+      tmt_explain_item *ni = (tmt_explain_item *)realloc(items, ncap * sizeof(*ni));
+      if (!ni) {
+        if (oom_out) *oom_out = true;
+        free(items);
+        return false;
+      }
+      items = ni;
+      cap = ncap;
+    }
+    items[count++] = it;
+  }
+  if (count == 0) { free(items); return false; }
+  *out_items = items;
+  *out_count = count;
+  return true;
+}
+
 static bool parse_report_results_for_explain(const char *data, size_t len,
                                              tmt_explain_item **out_items, size_t *out_count,
                                              char *err, size_t err_cap) {
@@ -2611,154 +2939,8 @@ static bool parse_report_results_for_explain(const char *data, size_t len,
           arr_ok = true;
         } else {
           for (;;) {
-            skip_json_ws(&p);
-            if (*p != '{') break;
-            p++;
             tmt_explain_item it;
-            memset(&it, 0, sizeof(it));
-            bool obj_ok = false;
-            skip_json_ws(&p);
-            if (*p == '}') {
-              p++;
-              obj_ok = true;
-            } else {
-              for (;;) {
-                skip_json_ws(&p);
-                if (*p != '"') break;
-                char ikey[64] = "";
-                if (!read_json_quoted_strict(&p, ikey, sizeof(ikey), false)) break;
-                skip_json_ws(&p);
-                if (*p != ':') break;
-                p++;
-                skip_json_ws(&p);
-                if (strcmp(ikey, "id") == 0) {
-                  if (!read_json_quoted_strict(&p, it.id, sizeof(it.id), true)) break;
-                } else if (strcmp(ikey, "file") == 0) {
-                  if (!read_json_quoted_strict(&p, it.file, sizeof(it.file), true)) break;
-                } else if (strcmp(ikey, "rule") == 0) {
-                  if (!read_json_quoted_strict(&p, it.rule, sizeof(it.rule), false)) break;
-                } else if (strcmp(ikey, "original") == 0) {
-                  if (!read_json_quoted_strict(&p, it.original, sizeof(it.original), false)) break;
-                } else if (strcmp(ikey, "replacement") == 0) {
-                  if (!read_json_quoted_strict(&p, it.replacement, sizeof(it.replacement), false)) break;
-                } else if (strcmp(ikey, "enclosingFn") == 0) {
-                  if (!read_json_quoted_strict(&p, it.enclosing_fn, sizeof(it.enclosing_fn), false)) break;
-                } else if (strcmp(ikey, "sourceLine") == 0) {
-                  if (!read_json_quoted_strict(&p, it.source_line, sizeof(it.source_line), false)) break;
-                } else if (strcmp(ikey, "verdict") == 0) {
-                  if (!read_json_quoted_strict(&p, it.verdict, sizeof(it.verdict), false)) break;
-                } else if (strcmp(ikey, "evidence") == 0) {
-                  if (!read_json_quoted_strict(&p, it.evidence, sizeof(it.evidence), false)) break;
-                } else if (strcmp(ikey, "detail") == 0) {
-                  if (!read_json_quoted_strict(&p, it.detail, sizeof(it.detail), false)) break;
-                } else if (strcmp(ikey, "line") == 0) {
-                  int64_t v = 0;
-                  if (!parse_json_int64_strict(&p, &v) || v < 1 || v > 4294967295LL) break;
-                  it.line = (uint32_t)v;
-                } else if (strcmp(ikey, "column") == 0) {
-                  int64_t v = 0;
-                  if (!parse_json_int64_strict(&p, &v) || v < 1 || v > 4294967295LL) break;
-                  it.column = (uint32_t)v;
-                } else if (strcmp(ikey, "witness") == 0) {
-                  if (!parse_json_int64_strict(&p, &it.witness)) break;
-                  it.has_witness = true;
-                } else if (strcmp(ikey, "synthesizedThreshold") == 0) {
-                  if (!parse_json_int64_strict(&p, &it.threshold)) break;
-                  it.has_threshold = true;
-                } else if (strcmp(ikey, "durationMs") == 0) {
-                  if (!parse_json_double_strict(&p, &it.duration_ms) || it.duration_ms < 0.0) break;
-                } else if (strcmp(ikey, "proofPassed") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.proof_passed = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.proof_passed = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "testRan") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.test_ran = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.test_ran = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "testFailed") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.test_failed = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.test_failed = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "testTimedOut") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.test_timed_out = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.test_timed_out = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "suppressed") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.suppressed = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.suppressed = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "graceExited") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.grace_exited = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.grace_exited = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "graceEscalated") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.grace_escalated = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.grace_escalated = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "ignoredKillable") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.ignored_killable = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.ignored_killable = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "infraError") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.infra_error = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.infra_error = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "priorDisagreed") == 0) {
-                  if (strncmp(p, "true", 4) == 0) { it.prior_disagreed = true; p += 4; }
-                  else if (strncmp(p, "false", 5) == 0) { it.prior_disagreed = false; p += 5; }
-                  else break;
-                } else if (strcmp(ikey, "priorKilled") == 0 && *p == '{') {
-                  p++;
-                  bool pk_ok = false;
-                  skip_json_ws(&p);
-                  if (*p == '}') {
-                    p++;
-                    pk_ok = true;
-                  } else {
-                    for (;;) {
-                      skip_json_ws(&p);
-                      if (*p != '"') break;
-                      char pkey[32] = "";
-                      if (!read_json_quoted_strict(&p, pkey, sizeof(pkey), false)) break;
-                      skip_json_ws(&p);
-                      if (*p != ':') break;
-                      p++;
-                      skip_json_ws(&p);
-                      if (strcmp(pkey, "verdict") == 0) {
-                        if (!read_json_quoted_strict(&p, it.prior_verdict, sizeof(it.prior_verdict), false)) break;
-                        it.has_prior_killed = true;
-                      } else if (strcmp(pkey, "proofPassed") == 0) {
-                        if (strncmp(p, "true", 4) == 0) { it.prior_proof_passed = true; it.has_prior_proof_passed = true; p += 4; }
-                        else if (strncmp(p, "false", 5) == 0) { it.prior_proof_passed = false; it.has_prior_proof_passed = true; p += 5; }
-                        else break;
-                      } else if (strcmp(pkey, "testRan") == 0) {
-                        if (strncmp(p, "true", 4) == 0) { it.prior_test_ran = true; it.has_prior_test_ran = true; p += 4; }
-                        else if (strncmp(p, "false", 5) == 0) { it.prior_test_ran = false; it.has_prior_test_ran = true; p += 5; }
-                        else break;
-                      } else if (strcmp(pkey, "testFailed") == 0) {
-                        if (strncmp(p, "true", 4) == 0) { it.prior_test_failed = true; it.has_prior_test_failed = true; p += 4; }
-                        else if (strncmp(p, "false", 5) == 0) { it.prior_test_failed = false; it.has_prior_test_failed = true; p += 5; }
-                        else break;
-                      } else {
-                        if (!skip_json_value(&p)) break;
-                      }
-                      skip_json_ws(&p);
-                      if (*p == '}') { p++; pk_ok = true; break; }
-                      if (*p != ',') break;
-                      p++;
-                    }
-                  }
-                  if (!pk_ok) break;
-                } else {
-                  if (!skip_json_value(&p)) break;
-                }
-                skip_json_ws(&p);
-                if (*p == '}') { p++; obj_ok = true; break; }
-                if (*p != ',') break;
-                p++;
-              }
-            }
-            if (!obj_ok) break;
+            if (!parse_explain_item_object(&p, &it)) break;
             if (count >= 65536) {
               snprintf(err, err_cap, "JSON report exceeds 65536 results limit");
               free(items);
@@ -2796,19 +2978,35 @@ static bool parse_report_results_for_explain(const char *data, size_t len,
     skip_json_ws(&p);
     if (*p != '\0') syntax_ok = false;
   }
+  if (syntax_ok && found_results) {
+    *out_items = items;
+    *out_count = count;
+    return true;
+  }
+  free(items);
+  items = NULL;
+  count = 0;
+  /* Fallback: accept single-object or multi-line JSONL output from --format jsonl */
+  if (!found_results) {
+    bool lim = false, oom = false;
+    if (try_parse_jsonl_for_explain(data, out_items, out_count, &lim, &oom)) {
+      return true;
+    }
+    if (lim) {
+      snprintf(err, err_cap, "JSON report exceeds 65536 results limit");
+      return false;
+    }
+    if (oom) {
+      snprintf(err, err_cap, "out of memory parsing JSON report");
+      return false;
+    }
+  }
   if (!syntax_ok) {
     snprintf(err, err_cap, "invalid JSON report (malformed JSON)");
-    free(items);
     return false;
   }
-  if (!found_results) {
-    snprintf(err, err_cap, "invalid JSON report (missing \"results\" array)");
-    free(items);
-    return false;
-  }
-  *out_items = items;
-  *out_count = count;
-  return true;
+  snprintf(err, err_cap, "invalid JSON report (missing \"results\" array)");
+  return false;
 }
 
 static const char *explain_guidance(const tmt_explain_item *it) {
@@ -2884,14 +3082,31 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
     }
   }
 
-  /* 2. Exact file:line:col match */
+  char norm_query[TMT_MAX_PATH + 32];
+  snprintf(norm_query, sizeof(norm_query), "%s", query);
+  for (char *qp = norm_query; *qp; qp++) { if (*qp == '\\') *qp = '/'; }
+
+  /* 2. Exact file:line:col match (raw exact match takes priority over slash-normalized match) */
   if (match_count == 0) {
+    bool use_norm = false;
     for (size_t i = 0; i < count; i++) {
       char site_col[TMT_MAX_PATH + 32];
       snprintf(site_col, sizeof(site_col), "%s:%u:%u", items[i].file, items[i].line, items[i].column);
       if (strcmp(site_col, query) == 0) {
         if (match_count == 0) matched_idx = i;
         match_count++;
+      }
+    }
+    if (match_count == 0) {
+      use_norm = true;
+      for (size_t i = 0; i < count; i++) {
+        char site_col[TMT_MAX_PATH + 32];
+        snprintf(site_col, sizeof(site_col), "%s:%u:%u", items[i].file, items[i].line, items[i].column);
+        for (char *sp = site_col; *sp; sp++) { if (*sp == '\\') *sp = '/'; }
+        if (strcmp(site_col, norm_query) == 0) {
+          if (match_count == 0) matched_idx = i;
+          match_count++;
+        }
       }
     }
     if (match_count > 1) {
@@ -2901,7 +3116,10 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
         for (size_t i = 0; i < count && shown < 5; i++) {
           char site_col[TMT_MAX_PATH + 32];
           snprintf(site_col, sizeof(site_col), "%s:%u:%u", items[i].file, items[i].line, items[i].column);
-          if (strcmp(site_col, query) == 0) {
+          if (use_norm) {
+            for (char *sp = site_col; *sp; sp++) { if (*sp == '\\') *sp = '/'; }
+          }
+          if (strcmp(site_col, use_norm ? norm_query : query) == 0) {
             fprintf(err_out, "  %s  %s  `%s` -> `%s` (%s)\n",
                     items[i].id, items[i].rule, items[i].original, items[i].replacement, items[i].verdict);
             shown++;
@@ -2913,14 +3131,27 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
     }
   }
 
-  /* 3. Exact file:line match */
+  /* 3. Exact file:line match (raw exact match takes priority over slash-normalized match) */
   if (match_count == 0) {
+    bool use_norm = false;
     for (size_t i = 0; i < count; i++) {
       char site_line[TMT_MAX_PATH + 32];
       snprintf(site_line, sizeof(site_line), "%s:%u", items[i].file, items[i].line);
       if (strcmp(site_line, query) == 0) {
         if (match_count == 0) matched_idx = i;
         match_count++;
+      }
+    }
+    if (match_count == 0) {
+      use_norm = true;
+      for (size_t i = 0; i < count; i++) {
+        char site_line[TMT_MAX_PATH + 32];
+        snprintf(site_line, sizeof(site_line), "%s:%u", items[i].file, items[i].line);
+        for (char *sp = site_line; *sp; sp++) { if (*sp == '\\') *sp = '/'; }
+        if (strcmp(site_line, norm_query) == 0) {
+          if (match_count == 0) matched_idx = i;
+          match_count++;
+        }
       }
     }
     if (match_count > 1) {
@@ -2931,7 +3162,10 @@ int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t j
         for (size_t i = 0; i < count && shown < 5; i++) {
           char site_line[TMT_MAX_PATH + 32];
           snprintf(site_line, sizeof(site_line), "%s:%u", items[i].file, items[i].line);
-          if (strcmp(site_line, query) == 0) {
+          if (use_norm) {
+            for (char *sp = site_line; *sp; sp++) { if (*sp == '\\') *sp = '/'; }
+          }
+          if (strcmp(site_line, use_norm ? norm_query : query) == 0) {
             fprintf(err_out, "  %s  %s:%u:%u  %s  `%s` -> `%s` (%s)\n",
                     items[i].id, items[i].file, items[i].line, items[i].column,
                     items[i].rule, items[i].original, items[i].replacement, items[i].verdict);

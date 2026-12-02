@@ -186,11 +186,177 @@ static void find_json_string_list(const char *json, const char *key,
   }
 }
 
+static bool valid_env_key_name(const char *k) {
+  if (!k || !k[0]) return false;
+  size_t n = strlen(k);
+  if (n >= 128) return false;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)k[i];
+    if (c <= 0x20 || c == 0x7f || c == '=') return false;
+  }
+  return true;
+}
+
+static int cfg_hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static bool cfg_read_json_string(const char **pp, char *out, size_t cap, bool *overflow_out) {
+  if (overflow_out) *overflow_out = false;
+  const char *p = *pp;
+  if (*p != '"') return false;
+  p++;
+  size_t i = 0;
+  while (*p && *p != '"') {
+    unsigned char ch = (unsigned char)*p++;
+    if (ch < 0x20) return false;
+    if (ch == '\\') {
+      if (!*p) return false;
+      char esc = *p++;
+      if (esc == 'u') {
+        int h0 = p[0] ? cfg_hex_val(p[0]) : -1;
+        int h1 = p[1] ? cfg_hex_val(p[1]) : -1;
+        int h2 = p[2] ? cfg_hex_val(p[2]) : -1;
+        int h3 = p[3] ? cfg_hex_val(p[3]) : -1;
+        if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return false;
+        p += 4;
+        uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
+        if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
+        if (cp <= 0x7F) {
+          if (out && cap > 0) {
+            if (i + 1 < cap) out[i++] = (char)cp;
+            else if (overflow_out) *overflow_out = true;
+          }
+        } else {
+          /* Non-ASCII env key: store UTF-8 bytes */
+          char ubuf[3];
+          size_t un = 0;
+          if (cp <= 0x7FF) {
+            ubuf[un++] = (char)(0xC0 | (cp >> 6));
+            ubuf[un++] = (char)(0x80 | (cp & 0x3F));
+          } else {
+            ubuf[un++] = (char)(0xE0 | (cp >> 12));
+            ubuf[un++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            ubuf[un++] = (char)(0x80 | (cp & 0x3F));
+          }
+          if (out && cap > 0) {
+            if (i + un < cap) { memcpy(out + i, ubuf, un); i += un; }
+            else if (overflow_out) *overflow_out = true;
+          }
+        }
+        continue;
+      }
+      char dec = 0;
+      switch (esc) {
+        case '"':  dec = '"'; break;
+        case '\\': dec = '\\'; break;
+        case '/':  dec = '/'; break;
+        case 'b':  dec = '\b'; break;
+        case 'f':  dec = '\f'; break;
+        case 'n':  dec = '\n'; break;
+        case 'r':  dec = '\r'; break;
+        case 't':  dec = '\t'; break;
+        default:   return false;
+      }
+      if (out && cap > 0) {
+        if (i + 1 < cap) out[i++] = dec;
+        else if (overflow_out) *overflow_out = true;
+      }
+      continue;
+    }
+    if (out && cap > 0) {
+      if (i + 1 < cap) out[i++] = (char)ch;
+      else if (overflow_out) *overflow_out = true;
+    }
+  }
+  if (*p != '"') return false;
+  p++;
+  if (out && cap > 0) out[i] = '\0';
+  *pp = p;
+  return true;
+}
+
+static void find_json_env_list(const char *json, const char *key,
+                               const char *path, tmt_config *cfg) {
+  const char *p = json;
+  int obj_depth = 0;
+  int arr_depth = 0;
+  while (*p) {
+    if (*p == '{') { obj_depth++; p++; continue; }
+    if (*p == '}') { if (obj_depth > 0) obj_depth--; p++; continue; }
+    if (*p == '[') { arr_depth++; p++; continue; }
+    if (*p == ']') { if (arr_depth > 0) arr_depth--; p++; continue; }
+    if (*p == '"') {
+      char kbuf[128] = "";
+      bool kov = false;
+      if (!cfg_read_json_string(&p, kbuf, sizeof(kbuf), &kov)) return;
+      if (obj_depth == 1 && arr_depth == 0 && !kov && strcmp(kbuf, key) == 0) {
+        const char *q = p;
+        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+        if (*q == ':') {
+          q++;
+          while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+          if (*q == '"') {
+            char tmp[128] = "";
+            bool ov = false;
+            if (!cfg_read_json_string(&q, tmp, sizeof(tmp), &ov) || ov || !valid_env_key_name(tmp)) {
+              cfg->config_load_failed = true;
+              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
+                       "invalid checkpointEnv entry in '%s' (expected variable name without '=', whitespace, or control chars)", path);
+              return;
+            }
+            if (cfg->checkpoint_env_count >= TMT_MAX_CHECKPOINT_ENVS) {
+              cfg->config_load_failed = true;
+              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
+                       "too many checkpointEnv entries in '%s' (max %d)", path, TMT_MAX_CHECKPOINT_ENVS);
+              return;
+            }
+            snprintf(cfg->checkpoint_envs[cfg->checkpoint_env_count++], 128, "%s", tmp);
+            return;
+          }
+          if (*q != '[') {
+            cfg->config_load_failed = true;
+            snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
+                     "invalid checkpointEnv in '%s' (expected string or array of strings)", path);
+            return;
+          }
+          q++;
+          while (*q && *q != ']') {
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n' || *q == ',') q++;
+            if (*q == ']') break;
+            char tmp[128] = "";
+            bool ov = false;
+            if (*q != '"' || !cfg_read_json_string(&q, tmp, sizeof(tmp), &ov) || ov || !valid_env_key_name(tmp)) {
+              cfg->config_load_failed = true;
+              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
+                       "invalid checkpointEnv entry in '%s' (expected variable name without '=', whitespace, or control chars)", path);
+              return;
+            }
+            if (cfg->checkpoint_env_count >= TMT_MAX_CHECKPOINT_ENVS) {
+              cfg->config_load_failed = true;
+              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
+                       "too many checkpointEnv entries in '%s' (max %d)", path, TMT_MAX_CHECKPOINT_ENVS);
+              return;
+            }
+            snprintf(cfg->checkpoint_envs[cfg->checkpoint_env_count++], 128, "%s", tmp);
+          }
+          return;
+        }
+      }
+      continue;
+    }
+    p++;
+  }
+}
+
 static bool is_known_config_key(const char *key) {
   static const char *const known[] = {
     "$schema", "fstar", "krml", "fstarArgs", "testCmd", "afterAbnormalExit", "afterFailedTrial",
     "cFile", "cTestCmd",
-    "baseline", "include", "exclude", "checkpointInputs", "skipKilledFrom",
+    "baseline", "include", "exclude", "checkpointInputs", "checkpointEnv", "skipKilledFrom",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
     "proofOnly", "auditIgnores", "cleanCreated", "markdownSummary", "testTimeoutAsKilled", "samplePriorKilled",
     "failOnGaps", "failOnSpecGaps", "failOnTimeout",
@@ -258,6 +424,7 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   find_json_string_list(json, "include", cfg->includes, &cfg->include_count, TMT_MAX_INCLUDES);
   find_json_string_list(json, "exclude", cfg->exclude_patterns, &cfg->exclude_pattern_count, TMT_MAX_EXCLUDES);
   find_json_string_list(json, "checkpointInputs", cfg->checkpoint_inputs, &cfg->checkpoint_input_count, TMT_MAX_CHECKPOINT_INPUTS);
+  find_json_env_list(json, "checkpointEnv", path, cfg);
   find_json_string_list(json, "skipKilledFrom", cfg->skip_killed_from, &cfg->skip_killed_from_count, TMT_MAX_PRIOR_REPORTS);
   find_json_uint(json, "z3rlimit", &cfg->z3rlimit);
   if (find_json_uint(json, "timeout", &cfg->timeout_sec)) {
@@ -331,7 +498,7 @@ static bool parse_line_filter(const char *arg, tmt_line_filter *out) {
 
 static bool option_takes_value(const char *a) {
   static const char *const opts[] = {
-    "--min-completion-rate", "--checkpoint-input", "--fstar", "--krml",
+    "--min-completion-rate", "--checkpoint-input", "--checkpoint-env", "--fstar", "--krml",
     "-I", "--include", "--cache-dir", "--fstar-args", "--test-cmd",
     "--after-abnormal-exit", "--after-failed-trial", "--c-file", "--c-test-cmd",
     "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
@@ -451,6 +618,19 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         snprintf(cfg->checkpoint_inputs[cfg->checkpoint_input_count++], TMT_MAX_PATH, "%s", argv[++i]);
       } else {
         snprintf(err, err_cap, "too many --checkpoint-input paths (max %d)", TMT_MAX_CHECKPOINT_INPUTS);
+        return false;
+      }
+    } else if (strcmp(a, "--checkpoint-env") == 0 && i + 1 < argc) {
+      const char *k = argv[++i];
+      if (!valid_env_key_name(k)) {
+        snprintf(err, err_cap,
+                 "invalid --checkpoint-env key (expected variable name without '=', whitespace, or control characters)");
+        return false;
+      }
+      if (cfg->checkpoint_env_count < TMT_MAX_CHECKPOINT_ENVS) {
+        snprintf(cfg->checkpoint_envs[cfg->checkpoint_env_count++], 128, "%s", k);
+      } else {
+        snprintf(err, err_cap, "too many --checkpoint-env keys (max %d)", TMT_MAX_CHECKPOINT_ENVS);
         return false;
       }
     } else if (strcmp(a, "--undo-changes") == 0) {
@@ -648,7 +828,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         return false;
       }
     } else if (a[0] == '-') {
-      if (option_takes_value(a)) {
+      if (strncmp(a, "--checkpoint-env=", 17) == 0) {
+        snprintf(err, err_cap,
+                 "option '--checkpoint-env' requires a separate argument (use '--checkpoint-env KEY', without '=VALUE')");
+      } else if (option_takes_value(a)) {
         snprintf(err, err_cap, "option '%s' requires a value", a);
       } else {
         const char *sugg = tmt_suggest_option_name(a);
@@ -764,6 +947,7 @@ void tmt_print_help(FILE *out) {
     "  --replace-baseline      Replace entire baseline file on --write-baseline even for filtered scopes\n"
     "  --checkpoint FILE       JSONL checkpoint for crash-safe resume\n"
     "  --checkpoint-input PATH Extra file to include in checkpoint fingerprint (repeatable)\n"
+    "  --checkpoint-env KEY    Environment variable name to hash into checkpoint fingerprint (repeatable)\n"
     "  --checkpoint-reset-on-mismatch  Reset stale checkpoint file when context fingerprint changes\n"
     "  --skip-killed-from FILE Skip mutants already killed in a prior JSON report (repeatable)\n"
     "  --sample-prior-killed N Deterministically re-run N prior-killed mutants (bypasses prior & checkpoint)\n"
@@ -899,10 +1083,64 @@ static bool valid_git_rev(const char *rev) {
   for (const char *p = rev; *p; p++) {
     unsigned char c = (unsigned char)*p;
     if (c <= 0x20 || c == 0x7f || c == ';' || c == '|' || c == '&' ||
-        c == '$' || c == '`' || c == '(' || c == ')' || c == '<' || c == '>' || c == '\\') {
+        c == '$' || c == '`' || c == '(' || c == ')' || c == '<' || c == '>' ||
+        c == '\\' || c == '%' || c == '"' || c == '\'' ||
+        c == '*' || c == '?' || c == '[' || c == ']') {
       return false;
     }
   }
+  return true;
+}
+
+static bool parse_git_diff_plus_header(const char *line, char *out, size_t cap, bool *is_devnull) {
+  if (is_devnull) *is_devnull = false;
+  if (strncmp(line, "+++ ", 4) != 0) return false;
+  const char *p = line + 4;
+  if (strncmp(p, "/dev/null", 9) == 0 && (p[9] == '\0' || p[9] == '\n' || p[9] == '\r' || p[9] == '\t')) {
+    if (is_devnull) *is_devnull = true;
+    out[0] = '\0';
+    return true;
+  }
+  if (*p == '"') {
+    /* Git C-quoted path: "b/..." (may occur when path contains tabs/quotes/control chars) */
+    p++;
+    char raw[TMT_MAX_PATH];
+    size_t ri = 0;
+    while (*p && *p != '"' && ri + 1 < sizeof(raw)) {
+      if (*p == '\\' && p[1]) {
+        p++;
+        if (*p >= '0' && *p <= '7' && p[1] >= '0' && p[1] <= '7' && p[2] >= '0' && p[2] <= '7') {
+          unsigned val = (unsigned)((p[0] - '0') * 64 + (p[1] - '0') * 8 + (p[2] - '0'));
+          raw[ri++] = (char)val;
+          p += 3;
+        } else {
+          switch (*p) {
+            case 't': raw[ri++] = '\t'; break;
+            case 'n': raw[ri++] = '\n'; break;
+            case 'r': raw[ri++] = '\r'; break;
+            case '\\': raw[ri++] = '\\'; break;
+            case '"': raw[ri++] = '"'; break;
+            default: raw[ri++] = *p; break;
+          }
+          p++;
+        }
+      } else {
+        raw[ri++] = *p++;
+      }
+    }
+    raw[ri] = '\0';
+    if (*p != '"' || strncmp(raw, "b/", 2) != 0) return false;
+    snprintf(out, cap, "%s", raw + 2);
+    return out[0] != '\0';
+  }
+  if (strncmp(p, "b/", 2) != 0) return false;
+  p += 2;
+  size_t n = strlen(p);
+  while (n > 0 && (p[n - 1] == '\n' || p[n - 1] == '\r' || p[n - 1] == '\t')) n--;
+  if (n == 0) return false;
+  if (n >= cap) n = cap - 1;
+  memcpy(out, p, n);
+  out[n] = '\0';
   return true;
 }
 
@@ -914,11 +1152,55 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
   cfg->has_line_scope = true;
 
 #ifdef _WIN32
-  char cmd[512];
-  snprintf(cmd, sizeof(cmd), "git diff --unified=0 --no-color %s -- *.fst", rev);
-  FILE *fp = _popen(cmd, "r");
-  if (!fp) {
+  char git_exe[TMT_MAX_PATH];
+  const char *path_env = getenv("PATH");
+  if (!path_env || !SearchPathA(path_env, "git.exe", NULL, (DWORD)sizeof(git_exe), git_exe, NULL)) {
+    snprintf(err, err_cap, "git.exe not found in PATH");
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+  HANDLE out_r = NULL, out_w = NULL;
+  if (!CreatePipe(&out_r, &out_w, &sa, 0)) {
+    snprintf(err, err_cap, "failed to create pipe for git diff");
+    return false;
+  }
+  SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+  char cmdline[512];
+  snprintf(cmdline, sizeof(cmdline),
+           "git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c core.quotepath=false diff --text --no-ext-diff --no-textconv --unified=0 --no-color %s -- *.fst",
+           rev);
+  STARTUPINFOA si;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = out_w;
+  si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  PROCESS_INFORMATION pi;
+  memset(&pi, 0, sizeof(pi));
+  if (!CreateProcessA(git_exe, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    CloseHandle(out_r);
+    CloseHandle(out_w);
     snprintf(err, err_cap, "failed to launch git diff");
+    return false;
+  }
+  CloseHandle(out_w);
+  int fd = _open_osfhandle((intptr_t)out_r, 0);
+  if (fd < 0) {
+    CloseHandle(out_r);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    snprintf(err, err_cap, "failed to read git diff output");
+    return false;
+  }
+  FILE *fp = _fdopen(fd, "r");
+  if (!fp) {
+    _close(fd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    snprintf(err, err_cap, "failed to read git diff output");
     return false;
   }
 #else
@@ -937,7 +1219,10 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
     close(pfd[0]);
     dup2(pfd[1], STDOUT_FILENO);
     close(pfd[1]);
-    char *const argv[] = {"git", "diff", "--unified=0", "--no-color", (char *)rev, "--", "*.fst", NULL};
+    char *const argv[] = {"git", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
+                          "-c", "core.quotepath=false",
+                          "diff", "--text", "--no-ext-diff", "--no-textconv",
+                          "--unified=0", "--no-color", (char *)rev, "--", "*.fst", NULL};
     execvp("git", argv);
     _exit(127);
   }
@@ -954,14 +1239,24 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
   char line[1024];
   char cur_file[TMT_MAX_PATH] = "";
   bool overflow = false;
+  bool saw_binary_diff = false;
+  bool saw_unparsed_header = false;
   while (fgets(line, sizeof(line), fp)) {
-    if (strncmp(line, "+++ b/", 6) == 0) {
-      size_t n = strlen(line + 6);
-      while (n > 0 && (line[6 + n - 1] == '\n' || line[6 + n - 1] == '\r')) n--;
-      if (n >= sizeof(cur_file)) n = sizeof(cur_file) - 1;
-      memcpy(cur_file, line + 6, n);
-      cur_file[n] = '\0';
-    } else if (strncmp(line, "@@ ", 3) == 0 && cur_file[0]) {
+    if (strncmp(line, "Binary files ", 13) == 0 && strstr(line, ".fst") != NULL) {
+      saw_binary_diff = true;
+    } else if (strncmp(line, "+++ ", 4) == 0) {
+      bool is_devnull = false;
+      if (!parse_git_diff_plus_header(line, cur_file, sizeof(cur_file), &is_devnull)) {
+        cur_file[0] = '\0';
+        saw_unparsed_header = true;
+      } else if (is_devnull) {
+        cur_file[0] = '\0';
+      }
+    } else if (strncmp(line, "@@ ", 3) == 0) {
+      if (!cur_file[0]) {
+        if (saw_unparsed_header) continue;
+        continue;
+      }
       const char *plus = strchr(line, '+');
       if (plus) {
         uint32_t start = (uint32_t)strtoul(plus + 1, NULL, 10);
@@ -985,8 +1280,13 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
     }
   }
 #ifdef _WIN32
-  int rc = _pclose(fp);
-  if (rc != 0) {
+  fclose(fp);
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD exit_code = 1;
+  GetExitCodeProcess(pi.hProcess, &exit_code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if (exit_code != 0) {
     snprintf(err, err_cap, "git diff failed for revision '%s'", rev);
     return false;
   }
@@ -999,6 +1299,14 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
     return false;
   }
 #endif
+  if (saw_binary_diff) {
+    snprintf(err, err_cap, "git diff reported binary diff for .fst file(s); cannot determine changed lines reliably");
+    return false;
+  }
+  if (saw_unparsed_header) {
+    snprintf(err, err_cap, "git diff emitted an unparseable file header for .fst file(s)");
+    return false;
+  }
   if (overflow) {
     snprintf(err, err_cap, "git diff exceeded maximum supported hunks (%d)", TMT_MAX_LINE_FILTERS);
     return false;

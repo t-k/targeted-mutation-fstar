@@ -1,0 +1,10 @@
+# PICT model for v0.14.0 cross-language dogfooding fixes (Rust v0.23.0, TS v0.11.3, Go v0.9.x Astra reviews)
+CheckpointInput: none, fixture_txt_csv, checkpoint_env, missing_input
+BaselineNarrowing: none, full_to_targeted, incomplete_run, replace_explicit
+GitDiffAttr: normal, binary_attr, ext_diff
+ReportDiag: complete_gaps, complete_empty, incomplete_empty, baseline_failed_sarif
+ExplainSource: json_report, jsonl_multi, jsonl_single, win_posix_path
+GatePolicy: none, fail_on_gaps, fail_on_timeout, min_completion
+
+IF [ReportDiag] = "baseline_failed_sarif" THEN [GatePolicy] = "none";
+IF [BaselineNarrowing] = "incomplete_run" THEN [ReportDiag] = "incomplete_empty";

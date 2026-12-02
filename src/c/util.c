@@ -38,7 +38,12 @@ char *tmt_read_file(const char *path, size_t *out_len) {
   char *buf = (char *)malloc((size_t)sz + 1);
   if (!buf) { fclose(fp); return NULL; }
   size_t n = fread(buf, 1, (size_t)sz, fp);
+  bool read_err = ferror(fp) != 0;
   fclose(fp);
+  if (read_err || n != (size_t)sz) {
+    free(buf);
+    return NULL;
+  }
   buf[n] = '\0';
   if (out_len) *out_len = n;
   return buf;
@@ -261,6 +266,14 @@ bool tmt_is_valid_rule_name(const char *name) {
   return false;
 }
 
+bool tmt_rule_is_full_only_name(const char *name) {
+  if (!name || !name[0]) return false;
+  for (uint32_t r = 13; r <= 18; r++) {
+    if (strcmp(name, tmt_rule_name(r)) == 0) return true;
+  }
+  return false;
+}
+
 static size_t levenshtein_small(const char *a, const char *b) {
   size_t la = strlen(a), lb = strlen(b);
   if (la > 63) la = 63;
@@ -322,7 +335,7 @@ const char *tmt_suggest_option_name(const char *input) {
     "--include-specs", "--fail-on-gaps", "--fail-on-spec-gaps",
     "--fail-on-timeout", "--min-completion-rate", "--require-candidates",
     "--check-dependents", "--retest", "--report-only", "--replace-baseline",
-    "--checkpoint-input", "--undo-changes", "--fstar", "--krml",
+    "--checkpoint-input", "--checkpoint-env", "--undo-changes", "--fstar", "--krml",
     "--cache-dir", "--fstar-args", "--test-cmd",
     "--after-abnormal-exit", "--after-failed-trial",
     "--c-file", "--c-test-cmd", "--z3rlimit", "--timeout",
@@ -1899,6 +1912,37 @@ void tmt_utf8_truncate_inplace(char *s, size_t max_bytes) {
   }
 }
 
+void tmt_extract_stderr_excerpt(const char *raw, char *out, size_t out_cap) {
+  if (!out || out_cap == 0) return;
+  out[0] = '\0';
+  if (!raw || !raw[0]) return;
+  const char *p = raw;
+  size_t used = 0;
+  int lines = 0;
+  while (*p && lines < 3 && used + 1 < out_cap) {
+    const char *ls = p;
+    while (*p && *p != '\n') p++;
+    const char *le = p;
+    if (*p == '\n') p++;
+    while (ls < le && (*ls == ' ' || *ls == '\t' || *ls == '\r')) ls++;
+    while (le > ls && (le[-1] == ' ' || le[-1] == '\t' || le[-1] == '\r')) le--;
+    if (ls == le) continue;
+    if (lines > 0) {
+      if (used + 4 >= out_cap) break;
+      out[used++] = ' ';
+      out[used++] = '|';
+      out[used++] = ' ';
+    }
+    size_t n = (size_t)(le - ls);
+    if (n >= out_cap - used) n = out_cap - 1 - used;
+    memcpy(out + used, ls, n);
+    used += n;
+    out[used] = '\0';
+    lines++;
+  }
+  tmt_utf8_truncate_inplace(out, out_cap - 1);
+}
+
 #ifdef _WIN32
 static char *build_win_env_block(const char *k1, const char *v1, const char *k2, const char *v2) {
   LPCH cur = GetEnvironmentStringsA();
@@ -2051,7 +2095,13 @@ static bool is_test_input_filename(const char *name) {
   return ends_with(name, ".c") || ends_with(name, ".h") ||
          ends_with(name, ".sh") || ends_with(name, ".py") ||
          ends_with(name, ".mk") || ends_with(name, ".fsti") ||
-         ends_with(name, ".json") ||
+         ends_with(name, ".json") || ends_with(name, ".txt") ||
+         ends_with(name, ".csv") || ends_with(name, ".tsv") ||
+         ends_with(name, ".yaml") || ends_with(name, ".yml") ||
+         ends_with(name, ".toml") || ends_with(name, ".xml") ||
+         ends_with(name, ".sql") || ends_with(name, ".dat") ||
+         ends_with(name, ".in") || ends_with(name, ".out") ||
+         ends_with(name, ".expected") || ends_with(name, ".golden") ||
          strcmp(name, "Makefile") == 0 || strcmp(name, "makefile") == 0 ||
          strcmp(name, "GNUmakefile") == 0 || strcmp(name, "CMakeLists.txt") == 0;
 }
@@ -2148,16 +2198,52 @@ static int cmp_str_ptr(const void *a, const void *b) {
   return strcmp(sa, sb);
 }
 
-static uint64_t hash_file_streaming(uint64_t h, const char *path) {
+tmt_hash_file_status tmt_hash_file_digest(const char *path, uint64_t *digest_out, uint64_t *size_out) {
+  if (digest_out) *digest_out = tmt_fnv1a64_init();
+  if (size_out) *size_out = 0;
+  if (!path || !path[0]) return TMT_HASH_ERROR;
+#ifdef _WIN32
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return (errno == ENOENT) ? TMT_HASH_MISSING : TMT_HASH_ERROR;
+  }
+  if (!S_ISREG(st.st_mode)) {
+    return TMT_HASH_ERROR;
+  }
   FILE *fp = fopen(path, "rb");
-  if (!fp) return h;
+  if (!fp) {
+    return (errno == ENOENT) ? TMT_HASH_MISSING : TMT_HASH_ERROR;
+  }
+#else
+  int fd = open(path, O_RDONLY | O_NONBLOCK);
+  if (fd < 0) {
+    return (errno == ENOENT) ? TMT_HASH_MISSING : TMT_HASH_ERROR;
+  }
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return TMT_HASH_ERROR;
+  }
+  FILE *fp = fdopen(fd, "rb");
+  if (!fp) {
+    close(fd);
+    return TMT_HASH_ERROR;
+  }
+#endif
+  uint64_t h = tmt_fnv1a64_init();
+  uint64_t total = 0;
   char buf[4096];
   size_t n;
   while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
     h = tmt_fnv1a64_update(h, buf, n);
+    total += (uint64_t)n;
   }
+  bool read_err = ferror(fp) != 0;
   fclose(fp);
-  return h;
+  if (read_err) return TMT_HASH_ERROR;
+  if (digest_out) *digest_out = h;
+  if (size_out) *size_out = total;
+  return TMT_HASH_OK;
 }
 
 uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
@@ -2176,8 +2262,15 @@ uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
   for (size_t i = 0; i < vec.count; i++) {
     char norm[TMT_MAX_PATH];
     tmt_normalize_display_path(work_root, vec.items[i], norm, sizeof(norm));
+    uint64_t fdigest = 0, fsize = 0;
+    tmt_hash_file_status st = tmt_hash_file_digest(vec.items[i], &fdigest, &fsize);
+    char hdr[96];
+    int hl = snprintf(hdr, sizeof(hdr), "F:%zu:%llu:%016llx:%d:",
+                      strlen(norm), (unsigned long long)fsize,
+                      (unsigned long long)fdigest, (int)st);
+    if (hl > 0) h = tmt_fnv1a64_update(h, hdr, (size_t)hl);
     h = tmt_fnv1a64_update(h, norm, strlen(norm));
-    h = hash_file_streaming(h, vec.items[i]);
+    h = tmt_fnv1a64_update(h, "\0", 1);
     free(vec.items[i]);
   }
   free(vec.items);

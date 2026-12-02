@@ -1994,4 +1994,269 @@ assert ds_inf["runs"][0]["invocations"][0]["executionSuccessful"] is False, ds_i
 print("PASS: v0.13.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 15: v0.14.0 dogfood fixes (fixture/env checkpoint, git binary attr --since, baseline narrowing, explain JSONL/slash, SARIF notif, MD empty, JSON gate, mixed target warn, stdout I/O) ==="
+python3 -c '
+import json, os, subprocess, sys
+
+bin_path, scratch = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+ws = os.path.join(scratch, "ws_v140")
+os.makedirs(ws, exist_ok=True)
+
+ok_fstar = os.path.join(scratch, "ok_fstar_v140.sh")
+with open(ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(ok_fstar, 0o755)
+
+demo_fst = os.path.join(ws, "Demo.fst")
+with open(demo_fst, "w") as f:
+    f.write("module Demo\nlet check (x: int) : bool = x >= 18\n")
+
+# 1. Checkpoint invalidation on .txt fixture edit (prevents false-green CI gate)
+os.makedirs(os.path.join(ws, "testdata"), exist_ok=True)
+ages_txt = os.path.join(ws, "testdata", "ages.txt")
+with open(ages_txt, "w") as f:
+    f.write("17\n18\n21\n")
+
+# Test command kills mutant (`>`) only when "18" is in testdata/ages.txt
+l2_fix_cmd = "python3 -c \"import sys; s=open(\x27Demo.fst\x27).read(); ages=open(\x27testdata/ages.txt\x27).read().split(); sys.exit(1 if (\x27>=\x27 not in s and \x2718\x27 in ages) else 0)\""
+cp_fix = os.path.join(scratch, "cp_v140_fix.jsonl")
+if os.path.exists(cp_fix):
+    os.remove(cp_fix)
+
+res_f1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", l2_fix_cmd, "--checkpoint", cp_fix, "--fail-on-spec-gaps", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+# Mutant is caught by Layer 2 test (spec_gap with testFailed=True)
+assert res_f1.returncode == 2, (res_f1.returncode, res_f1.stderr)
+d_f1 = json.loads(res_f1.stdout)
+assert d_f1["results"][0]["verdict"] == "spec_gap" and d_f1["results"][0]["testFailed"] is True, d_f1
+assert d_f1["gate"]["passed"] is False and d_f1["gate"]["exitCode"] == 2, d_f1["gate"]
+assert "unsuppressed_spec_gaps" in d_f1["gate"]["reasons"], d_f1["gate"]
+
+# Now remove "18" from ages.txt -> fresh run sees survived (testFailed=False); resumed checkpoint MUST invalidate!
+with open(ages_txt, "w") as f:
+    f.write("21\n")
+res_f2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", l2_fix_cmd, "--checkpoint", cp_fix, "--fail-on-gaps", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_f2.returncode == 2, (res_f2.returncode, res_f2.stderr)
+d_f2 = json.loads(res_f2.stdout)
+assert d_f2["summary"]["reusedFromCheckpoint"] == 0, d_f2["summary"]
+assert d_f2["results"][0]["verdict"] == "survived" and d_f2["results"][0]["testFailed"] is False, d_f2
+
+# 2. --checkpoint-env invalidates checkpoint on env change and never stores env value in plaintext
+cp_env = os.path.join(scratch, "cp_v140_env.jsonl")
+if os.path.exists(cp_env):
+    os.remove(cp_env)
+env_secret = "SUPER_SECRET_ENV_VALUE_999"
+env1 = dict(os.environ, TMT_TEST_STRICT=env_secret)
+res_e1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "--checkpoint", cp_env, "--checkpoint-env", "TMT_TEST_STRICT", "Demo.fst"
+], cwd=ws, env=env1, capture_output=True, text=True)
+assert res_e1.returncode == 0, res_e1.stderr
+assert env_secret not in open(cp_env).read(), "env value must not be stored in plaintext in checkpoint"
+
+# Same env -> reused
+res_e2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "--checkpoint", cp_env, "--checkpoint-env", "TMT_TEST_STRICT", "Demo.fst"
+], cwd=ws, env=env1, capture_output=True, text=True)
+assert res_e2.returncode == 0
+assert json.loads(res_e2.stdout)["summary"]["reusedFromCheckpoint"] == 1
+
+# Changed env -> invalidated
+env2 = dict(os.environ, TMT_TEST_STRICT="DIFFERENT_VALUE")
+res_e3 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "--checkpoint", cp_env, "--checkpoint-env", "TMT_TEST_STRICT", "Demo.fst"
+], cwd=ws, env=env2, capture_output=True, text=True)
+assert res_e3.returncode == 0
+assert json.loads(res_e3.stdout)["summary"]["reusedFromCheckpoint"] == 0
+
+# 3. Git --since with .gitattributes marking *.fst binary still extracts changed lines
+git_ws = os.path.join(scratch, "git_binary_v140")
+os.makedirs(git_ws, exist_ok=True)
+subprocess.run(["git", "init", "-q"], cwd=git_ws, check=True)
+subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=git_ws, check=True)
+subprocess.run(["git", "config", "user.name", "Test"], cwd=git_ws, check=True)
+subprocess.run(["git", "config", "commit.gpgsign", "false"], cwd=git_ws, check=True)
+with open(os.path.join(git_ws, ".gitattributes"), "w") as f:
+    f.write("*.fst binary\n")
+with open(os.path.join(git_ws, "Gate.fst"), "w") as f:
+    f.write("module Gate\nlet ok (x: int) : bool = x >= 10\n")
+subprocess.run(["git", "add", ".gitattributes", "Gate.fst"], cwd=git_ws, check=True)
+subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=git_ws, check=True)
+with open(os.path.join(git_ws, "Gate.fst"), "w") as f:
+    f.write("module Gate\nlet ok (x: int) : bool = x >= 20\n")
+res_git = subprocess.run([
+    bin_path, "list", "--format", "json", "--since", "HEAD", "Gate.fst"
+], cwd=git_ws, capture_output=True, text=True)
+assert res_git.returncode == 0, res_git.stderr
+d_git = json.loads(res_git.stdout)
+assert d_git["count"] >= 1, f"expected candidates despite *.fst binary .gitattributes, got {d_git}"
+
+# 4. Baseline narrowing: --mutators full -> --mutators targeted preserves full-only rules unless --replace-baseline
+bl_narrow = os.path.join(scratch, "bl_v140_narrow.json")
+if os.path.exists(bl_narrow):
+    os.remove(bl_narrow)
+res_bl_full = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--mutators", "full", "--write-baseline", bl_narrow
+], cwd=ws, capture_output=True, text=True)
+assert res_bl_full.returncode == 0, res_bl_full.stderr
+bl1 = json.load(open(bl_narrow))
+full_only_before = [f for f in bl1["findings"] if f["rule"] in ("cmp-negation/v1", "int-literal-zero/v1")]
+assert len(full_only_before) >= 1, bl1
+
+res_bl_tgt = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--mutators", "targeted", "--baseline", bl_narrow, "--write-baseline", bl_narrow
+], cwd=ws, capture_output=True, text=True)
+assert res_bl_tgt.returncode == 0, res_bl_tgt.stderr
+bl2 = json.load(open(bl_narrow))
+full_only_after = [f for f in bl2["findings"] if f["rule"] in ("cmp-negation/v1", "int-literal-zero/v1")]
+assert len(full_only_after) == len(full_only_before), (full_only_before, full_only_after)
+
+res_bl_rep = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "-j", "1", "--mutators", "targeted", "--replace-baseline", "--baseline", bl_narrow, "--write-baseline", bl_narrow
+], cwd=ws, capture_output=True, text=True)
+assert res_bl_rep.returncode == 0, res_bl_rep.stderr
+bl3 = json.load(open(bl_narrow))
+full_only_rep = [f for f in bl3["findings"] if f["rule"] in ("cmp-negation/v1", "int-literal-zero/v1")]
+assert len(full_only_rep) == 0, bl3
+
+# 5. explain on JSONL (multi-line & single-line) and Windows backslash path query
+res_jsonl = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "jsonl", "--fstar", ok_fstar,
+    "-j", "1", "--mutators", "full", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_jsonl.returncode == 0, res_jsonl.stderr
+jlines = [l for l in res_jsonl.stdout.splitlines() if l.strip()]
+assert len(jlines) >= 2, jlines
+first_rec = json.loads(jlines[0])
+res_exp_multi = subprocess.run([bin_path, "explain", first_rec["id"]], input=res_jsonl.stdout, capture_output=True, text=True)
+assert res_exp_multi.returncode == 0 and first_rec["id"] in res_exp_multi.stdout, res_exp_multi.stderr
+res_exp_single = subprocess.run([bin_path, "explain", first_rec["id"]], input=jlines[0] + "\n", capture_output=True, text=True)
+assert res_exp_single.returncode == 0 and first_rec["id"] in res_exp_single.stdout, res_exp_single.stderr
+
+# 6. SARIF baseline-failed toolExecutionNotifications + Markdown empty evaluation message
+bad_fstar = os.path.join(scratch, "bad_fstar_v140.sh")
+with open(bad_fstar, "w") as f:
+    f.write("#!/bin/sh\necho \"\" >&2\necho \"FStar baseline error line\" >&2\nexit 1\n")
+os.chmod(bad_fstar, 0o755)
+res_sarif_bf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", bad_fstar, "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_sarif_bf.returncode == 1
+ds_bf = json.loads(res_sarif_bf.stdout)
+inv0 = ds_bf["runs"][0]["invocations"][0]
+assert inv0["executionSuccessful"] is False
+assert inv0["toolExecutionNotifications"][0]["descriptor"]["id"] == "tmt/baseline-failed", inv0
+
+spec_only = os.path.join(ws, "EmptySpec.fst")
+with open(spec_only, "w") as f:
+    f.write("module EmptySpec\nval g (x: int) : Tot bool\n")
+res_md_empty = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "markdown", "--fstar", ok_fstar, "EmptySpec.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_md_empty.returncode == 0
+assert "No mutation candidates were evaluated." in res_md_empty.stdout, res_md_empty.stdout
+assert "No surviving mutation gaps." not in res_md_empty.stdout, res_md_empty.stdout
+
+# 7. Mixed explicit .fst + .fsti target warns on stderr
+dummy_fsti = os.path.join(ws, "Dummy.fsti")
+with open(dummy_fsti, "w") as f:
+    f.write("module Dummy\nval f : int -> int\n")
+res_mix = subprocess.run([bin_path, "list", "Demo.fst", "Dummy.fsti"], cwd=ws, capture_output=True, text=True)
+assert res_mix.returncode == 0, res_mix.stderr
+assert "warning: target \x27Dummy.fsti\x27 skipped" in res_mix.stderr, res_mix.stderr
+
+# 8. Broken stdout pipe returns exit code 1 with diagnostic on stderr (never exit 0), including --version
+for cmd in ([bin_path, "list", "--format", "json", "Demo.fst"], [bin_path, "--version"]):
+    p = subprocess.Popen(cmd, cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    p.stdout.close()
+    _, err_bytes = p.communicate(timeout=10)
+    err_text = err_bytes.decode("utf-8", errors="replace")
+    assert p.returncode == 1, (cmd, p.returncode, err_text)
+    assert "failed to write output to stdout" in err_text, (cmd, err_text)
+
+# 9. --retest + --checkpoint-env invalidates Layer 1 proof when monitored env var changes
+cp_retest_env = os.path.join(scratch, "cp_v140_retest_env.jsonl")
+if os.path.exists(cp_retest_env):
+    os.remove(cp_retest_env)
+env_fstar = os.path.join(scratch, "env_fstar_v140.sh")
+with open(env_fstar, "w") as f:
+    f.write("#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in --admit_except) if [ \"$TMT_PROOF_STRICT\" = \"1\" ]; then exit 1; else exit 0; fi ;; esac; done\nexit 0\n")
+os.chmod(env_fstar, 0o755)
+
+res_re1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", env_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "--checkpoint", cp_retest_env, "--checkpoint-env", "TMT_PROOF_STRICT",
+    "--fail-on-gaps", "Demo.fst"
+], cwd=ws, env=dict(os.environ, TMT_PROOF_STRICT="1"), capture_output=True, text=True)
+assert res_re1.returncode == 0, res_re1.stderr
+assert json.loads(res_re1.stdout)["results"][0]["verdict"] == "proof_killed"
+
+res_re2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", env_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
+    "--test-cmd", "true", "--checkpoint", cp_retest_env, "--checkpoint-env", "TMT_PROOF_STRICT",
+    "--retest", "--fail-on-gaps", "Demo.fst"
+], cwd=ws, env=dict(os.environ, TMT_PROOF_STRICT="0"), capture_output=True, text=True)
+assert res_re2.returncode == 2, (res_re2.returncode, res_re2.stderr)
+d_re2 = json.loads(res_re2.stdout)
+assert d_re2["results"][0]["verdict"] == "survived" and d_re2["summary"]["reusedFromCheckpoint"] == 0, d_re2
+
+# 10. --checkpoint-env KEY=SECRET and --checkpoint-env=KEY=SECRET do not leak value; --checkpoint-input directory fails closed
+res_bad_env = subprocess.run([bin_path, "list", "--checkpoint-env", "K=TOPSECRET99", "Demo.fst"], cwd=ws, capture_output=True, text=True)
+assert res_bad_env.returncode == 1 and "TOPSECRET99" not in res_bad_env.stderr, res_bad_env.stderr
+res_eq_env = subprocess.run([bin_path, "list", "--checkpoint-env=K=TOPSECRET88", "Demo.fst"], cwd=ws, capture_output=True, text=True)
+assert res_eq_env.returncode == 1 and "TOPSECRET88" not in res_eq_env.stderr, res_eq_env.stderr
+
+res_dir_in = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
+    "--checkpoint-input", os.path.join(ws, "testdata"), "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_dir_in.returncode == 1 and "must be a readable regular file" in res_dir_in.stderr, res_dir_in.stderr
+
+# 11. --since with diff.noprefix=true, diff.mnemonicPrefix=true, space-in-filename, and diff.external stub
+ext_marker = os.path.join(scratch, "ext_diff_called.txt")
+if os.path.exists(ext_marker):
+    os.remove(ext_marker)
+ext_stub = os.path.join(scratch, "ext_diff_stub.sh")
+with open(ext_stub, "w") as f:
+    f.write(f"#!/bin/sh\necho called > \"{ext_marker}\"\nexit 0\n")
+os.chmod(ext_stub, 0o755)
+space_fst = os.path.join(git_ws, "My Gate.fst")
+with open(space_fst, "w") as f:
+    f.write("module MyGate\nlet ok2 (x: int) : bool = x >= 5\n")
+subprocess.run(["git", "add", "My Gate.fst"], cwd=git_ws, check=True)
+subprocess.run(["git", "commit", "-q", "-m", "add spaced"], cwd=git_ws, check=True)
+with open(space_fst, "w") as f:
+    f.write("module MyGate\nlet ok2 (x: int) : bool = x >= 15\n")
+subprocess.run(["git", "config", "diff.noprefix", "true"], cwd=git_ws, check=True)
+subprocess.run(["git", "config", "diff.mnemonicPrefix", "true"], cwd=git_ws, check=True)
+subprocess.run(["git", "config", "diff.external", ext_stub], cwd=git_ws, check=True)
+res_git2 = subprocess.run([
+    bin_path, "list", "--format", "json", "--since", "HEAD", "Gate.fst", "My Gate.fst"
+], cwd=git_ws, capture_output=True, text=True)
+assert res_git2.returncode == 0, res_git2.stderr
+d_git2 = json.loads(res_git2.stdout)
+matched_files = {(c["file"], c["line"]) for c in d_git2["candidates"]}
+assert ("Gate.fst", 2) in matched_files and ("My Gate.fst", 2) in matched_files, matched_files
+assert not os.path.exists(ext_marker), "git external diff must be suppressed by --no-ext-diff"
+
+print("PASS: v0.14.0 cross-language dogfood CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

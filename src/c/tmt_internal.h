@@ -12,13 +12,14 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.13.0"
+#define TMT_VERSION "0.14.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
 #define TMT_MAX_RULES 24
 #define TMT_MAX_EXCLUDES 64
 #define TMT_MAX_CHECKPOINT_INPUTS 64
+#define TMT_MAX_CHECKPOINT_ENVS 64
 #define TMT_MAX_PRIOR_REPORTS 32
 #define TMT_MAX_FILES 1024
 #define TMT_MAX_LINE_FILTERS 1024
@@ -112,6 +113,11 @@ typedef struct {
 
   char checkpoint_inputs[TMT_MAX_CHECKPOINT_INPUTS][TMT_MAX_PATH];
   uint32_t checkpoint_input_count;
+
+  char checkpoint_envs[TMT_MAX_CHECKPOINT_ENVS][128];
+  uint32_t checkpoint_env_count;
+  bool config_load_failed;
+  char config_load_error[256];
 
   char skip_killed_from[TMT_MAX_PRIOR_REPORTS][TMT_MAX_PATH];
   uint32_t skip_killed_from_count;
@@ -250,6 +256,16 @@ typedef struct {
   size_t wt_cleaned_count;
   char wt_changed_files[20][TMT_MAX_PATH];
   size_t wt_changed_file_count;
+  bool has_gate;
+  bool gate_passed;
+  int gate_exit_code;
+  bool gate_fail_on_gaps;
+  bool gate_fail_on_spec_gaps;
+  bool gate_fail_on_timeout;
+  bool gate_has_min_completion_rate;
+  uint32_t gate_min_completion_rate;
+  char gate_reasons[6][96];
+  size_t gate_reason_count;
 } tmt_report_meta;
 
 typedef struct {
@@ -273,6 +289,7 @@ uint64_t tmt_fnv1a64(const char *data, size_t len);
 const char *tmt_rule_name(uint32_t rule_id);
 void tmt_short_rule_name(const char *rule_name, char *out, size_t cap);
 bool tmt_is_valid_rule_name(const char *name);
+bool tmt_rule_is_full_only_name(const char *name);
 const char *tmt_suggest_rule_name(const char *input);
 const char *tmt_suggest_option_name(const char *input);
 void tmt_print_rules(FILE *out);
@@ -310,6 +327,7 @@ size_t tmt_warn_unused_ignore_directives(const tmt_file_index *idx,
 void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, const char *reason);
 void tmt_run_after_failed_trial(const tmt_config *cfg, const char *mutant_id, const char *outcome);
 void tmt_utf8_truncate_inplace(char *s, size_t max_bytes);
+void tmt_extract_stderr_excerpt(const char *raw, char *out, size_t out_cap);
 
 static inline bool tmt_rc_is_signal_or_crash(int rc) {
 #ifdef _WIN32
@@ -362,6 +380,13 @@ int tmt_run_shell_timeout(const char *cmd, const char *cwd,
                           const char *extra_env_key, const char *extra_env_val,
                           uint32_t timeout_sec, uint32_t kill_grace_sec,
                           bool *timed_out);
+typedef enum {
+  TMT_HASH_OK = 0,
+  TMT_HASH_MISSING = 1,
+  TMT_HASH_ERROR = 2
+} tmt_hash_file_status;
+
+tmt_hash_file_status tmt_hash_file_digest(const char *path, uint64_t *digest_out, uint64_t *size_out);
 uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
                                         const char *skip_path1,
                                         const char *skip_path2,
@@ -508,6 +533,10 @@ bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
                           const tmt_baseline_entry *existing, size_t existing_count,
                           bool merge_out_of_scope,
                           size_t *preserved_out, size_t *removed_out);
+bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
+                              const tmt_baseline_entry *existing, size_t existing_count,
+                              bool merge_out_of_scope, bool preserve_full_only_rules,
+                              size_t *preserved_out, size_t *removed_out);
 bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
                          tmt_result_list *done, size_t *mismatched_out);
 bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,

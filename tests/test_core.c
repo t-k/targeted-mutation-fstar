@@ -3254,12 +3254,304 @@ static void test_v130_dogfood_fixes(const char *pict_tsv) {
   fclose(efp);
   ebuf = tmt_read_file(out_path, &elen);
   assert(ebuf != NULL);
-  assert(strstr(ebuf, "\"invocations\": [{\"executionSuccessful\": false}]") != NULL);
+  assert(strstr(ebuf, "\"invocations\": [{\"executionSuccessful\": false") != NULL);
+  assert(strstr(ebuf, "\"toolExecutionNotifications\"") != NULL);
   free(ebuf);
 
   remove(out_path);
   free(cfg);
   printf("PASS: PICT v130-dogfood (%d rows + baseline metadata guard + priorKilled/disagreed + SARIF properties/startColumn + capabilities)\n", rows);
+}
+
+static void test_v140_dogfood_fixes(const char *pict_tsv) {
+  FILE *fp = fopen(pict_tsv, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  const char *out_path = "build/test_v140_out.tmp";
+  const char *bl_path = "build/test_v140_bl.json";
+  const char *cfg_path = "build/test_v140_cfg.json";
+  const char *fix_dir = "build/test_v140_ws";
+  tmt_rm_rf(fix_dir);
+  assert(tmt_mkdir_p(fix_dir));
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    char cp_mode[32] = "", bl_mode[32] = "", git_mode[32] = "";
+    char diag_mode[32] = "", exp_mode[32] = "", gate_mode[32] = "";
+    if (sscanf(line, "%31s\t%31s\t%31s\t%31s\t%31s\t%31s",
+               cp_mode, bl_mode, git_mode, diag_mode, exp_mode, gate_mode) != 6) {
+      continue;
+    }
+
+    /* 1. Checkpoint input / fixture / env hashing */
+    if (strcmp(cp_mode, "fixture_txt_csv") == 0) {
+      char txt_p[TMT_MAX_PATH], csv_p[TMT_MAX_PATH];
+      snprintf(txt_p, sizeof(txt_p), "%s/ages.txt", fix_dir);
+      snprintf(csv_p, sizeof(csv_p), "%s/cases.csv", fix_dir);
+      assert(tmt_write_file(txt_p, "17\n18\n21\n", 9));
+      assert(tmt_write_file(csv_p, "a,1\n", 4));
+      uint64_t h1 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), fix_dir, "", "", "");
+      assert(tmt_write_file(txt_p, "21\n", 3));
+      uint64_t h2 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), fix_dir, "", "", "");
+      assert(h1 != h2);
+      assert(tmt_write_file(csv_p, "a,2\n", 4));
+      uint64_t h3 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), fix_dir, "", "", "");
+      assert(h2 != h3);
+    } else if (strcmp(cp_mode, "checkpoint_env") == 0) {
+      assert(tmt_write_file(cfg_path, "{\"fstarArgs\": \"--note checkpointEnv\", \"checkpointEnv\": [\"STRICT\\u005fMODE\"]}\n", 76));
+      tmt_config_init(cfg);
+      tmt_config_load_project_file(cfg, cfg_path);
+      assert(!cfg->config_load_failed);
+      assert(cfg->checkpoint_env_count == 1);
+      assert(strcmp(cfg->checkpoint_envs[0], "STRICT_MODE") == 0);
+      assert(tmt_write_file(cfg_path, "{\"checkpointEnv\": [\"BAD=SECRET_VAL\"]}\n", 38));
+      tmt_config_init(cfg);
+      tmt_config_load_project_file(cfg, cfg_path);
+      assert(cfg->config_load_failed);
+      assert(strstr(cfg->config_load_error, "SECRET_VAL") == NULL);
+      remove(cfg_path);
+      tmt_config_init(cfg);
+      char err[256] = "";
+      char *argv_ok[] = {"tmfstar", "--checkpoint-env", "MY_FLAG", "a.fst"};
+      assert(tmt_config_parse_args(cfg, 4, argv_ok, err, sizeof(err)));
+      assert(cfg->checkpoint_env_count == 1 && strcmp(cfg->checkpoint_envs[0], "MY_FLAG") == 0);
+      char *argv_bad[] = {"tmfstar", "--checkpoint-env", "A=SECRET_123", "a.fst"};
+      assert(!tmt_config_parse_args(cfg, 4, argv_bad, err, sizeof(err)));
+      assert(strstr(err, "SECRET_123") == NULL);
+      char *argv_eq[] = {"tmfstar", "--checkpoint-env=A=SECRET_456", "a.fst"};
+      assert(!tmt_config_parse_args(cfg, 3, argv_eq, err, sizeof(err)));
+      assert(strstr(err, "SECRET_456") == NULL);
+    } else if (strcmp(cp_mode, "missing_input") == 0) {
+      uint64_t d1 = 0, s1 = 0, d2 = 0, s2 = 0, d3 = 0, s3 = 0;
+      char empty_p[TMT_MAX_PATH];
+      snprintf(empty_p, sizeof(empty_p), "%s/empty.dat", fix_dir);
+      assert(tmt_write_file(empty_p, "", 0));
+      assert(tmt_hash_file_digest("build/no_such_v140_file.dat", &d1, &s1) == TMT_HASH_MISSING);
+      assert(tmt_hash_file_digest(empty_p, &d2, &s2) == TMT_HASH_OK && s2 == 0);
+      assert(tmt_hash_file_digest(fix_dir, &d3, &s3) == TMT_HASH_ERROR);
+    }
+
+    /* 2. Baseline narrowing preservation (full -> targeted / incomplete / explicit replace) */
+    if (strcmp(bl_mode, "full_to_targeted") == 0 || strcmp(bl_mode, "incomplete_run") == 0 ||
+        strcmp(bl_mode, "replace_explicit") == 0) {
+      tmt_baseline_entry prior[2];
+      memset(prior, 0, sizeof(prior));
+      snprintf(prior[0].id, sizeof(prior[0].id), "tmt-1400000000000001");
+      snprintf(prior[0].file, sizeof(prior[0].file), "src/A.fst");
+      prior[0].line = 5;
+      snprintf(prior[0].rule, sizeof(prior[0].rule), "cmp-negation/v1"); /* full-only */
+      snprintf(prior[0].original, sizeof(prior[0].original), ">=");
+      snprintf(prior[0].replacement, sizeof(prior[0].replacement), "<");
+      prior[0].reason = (char *)"full-only accepted";
+
+      snprintf(prior[1].id, sizeof(prior[1].id), "tmt-1400000000000002");
+      snprintf(prior[1].file, sizeof(prior[1].file), "src/A.fst");
+      prior[1].line = 9;
+      snprintf(prior[1].rule, sizeof(prior[1].rule), "infix-cmp-boundary/v1"); /* targeted */
+      snprintf(prior[1].original, sizeof(prior[1].original), ">=");
+      snprintf(prior[1].replacement, sizeof(prior[1].replacement), ">");
+      prior[1].reason = (char *)"targeted accepted";
+
+      tmt_result_list empty_rl = { NULL, 0, 0 };
+      size_t preserved = 0, removed = 0;
+      bool merge_oos = (strcmp(bl_mode, "incomplete_run") == 0);
+      bool pres_full = (strcmp(bl_mode, "full_to_targeted") == 0);
+      remove(bl_path);
+      assert(tmt_baseline_save_scoped(bl_path, &empty_rl, prior, 2, merge_oos, pres_full, &preserved, &removed));
+      if (strcmp(bl_mode, "full_to_targeted") == 0) {
+        assert(preserved == 1 && removed == 1);
+      } else if (strcmp(bl_mode, "incomplete_run") == 0) {
+        assert(preserved == 2 && removed == 0);
+      } else {
+        assert(preserved == 0 && removed == 2);
+      }
+      remove(bl_path);
+    }
+
+    /* 3. Report diagnostics (Markdown empty/incomplete, SARIF notifications, JSON gate) */
+    tmt_config_init(cfg);
+    tmt_report_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    meta.has_gate = true;
+    meta.gate_passed = (strcmp(gate_mode, "none") == 0);
+    meta.gate_exit_code = meta.gate_passed ? 0 : 2;
+    meta.gate_fail_on_gaps = (strcmp(gate_mode, "fail_on_gaps") == 0);
+    meta.gate_fail_on_timeout = (strcmp(gate_mode, "fail_on_timeout") == 0);
+    if (strcmp(gate_mode, "min_completion") == 0) {
+      meta.gate_has_min_completion_rate = true;
+      meta.gate_min_completion_rate = 90;
+    }
+    if (!meta.gate_passed) {
+      snprintf(meta.gate_reasons[0], sizeof(meta.gate_reasons[0]), "%s", gate_mode);
+      meta.gate_reason_count = 1;
+    }
+
+    tmt_result_list rl = { NULL, 0, 0 };
+    if (strcmp(diag_mode, "complete_empty") == 0) {
+      cfg->format = TMT_FMT_MARKDOWN;
+    } else if (strcmp(diag_mode, "incomplete_empty") == 0) {
+      cfg->format = TMT_FMT_MARKDOWN;
+      meta.incomplete = true;
+      meta.unevaluated_count = 3;
+    } else if (strcmp(diag_mode, "baseline_failed_sarif") == 0) {
+      cfg->format = TMT_FMT_SARIF;
+      meta.baseline_failed = true;
+      snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "test-cmd");
+      snprintf(meta.baseline_error, sizeof(meta.baseline_error), "baseline --test-cmd failed (exit 1)");
+    } else {
+      cfg->format = TMT_FMT_JSON;
+    }
+
+    FILE *of = fopen(out_path, "wb");
+    assert(of != NULL);
+    tmt_report_emit_ex(cfg, &rl, &meta, of);
+    fclose(of);
+    size_t olen = 0;
+    char *obuf = tmt_read_file(out_path, &olen);
+    assert(obuf != NULL);
+
+    if (strcmp(diag_mode, "complete_empty") == 0) {
+      assert(strstr(obuf, "No mutation candidates were evaluated.") != NULL);
+      assert(strstr(obuf, "No surviving mutation gaps.") == NULL);
+    } else if (strcmp(diag_mode, "incomplete_empty") == 0) {
+      assert(strstr(obuf, "No mutants were evaluated (incomplete run).") != NULL);
+      assert(strstr(obuf, "No surviving mutation gaps.") == NULL);
+    } else if (strcmp(diag_mode, "baseline_failed_sarif") == 0) {
+      assert(strstr(obuf, "\"executionSuccessful\": false") != NULL);
+      assert(strstr(obuf, "\"tmt/baseline-failed\"") != NULL);
+      assert(strstr(obuf, "Baseline failed (test-cmd)") != NULL);
+    } else {
+      assert(strstr(obuf, "\"gate\": {") != NULL);
+      assert(strstr(obuf, meta.gate_passed ? "\"passed\": true" : "\"passed\": false") != NULL);
+      if (meta.gate_has_min_completion_rate) {
+        assert(strstr(obuf, "\"minCompletionRate\": 90") != NULL);
+      }
+    }
+    free(obuf);
+
+    /* 4. explain on JSONL (single/multi) and Windows/POSIX path normalization */
+    tmt_config_init(cfg);
+    cfg->format = TMT_FMT_TEXT;
+    const char *exp_data = NULL;
+    const char *exp_query = "tmt-14000000000000aa";
+    if (strcmp(exp_mode, "jsonl_single") == 0) {
+      exp_data = "{\"id\":\"tmt-14000000000000aa\",\"file\":\"src/Sub.fst\",\"line\":4,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0}\n";
+    } else if (strcmp(exp_mode, "jsonl_multi") == 0) {
+      exp_data = "{\"id\":\"tmt-1400000000000000\",\"file\":\"src/Sub.fst\",\"line\":2,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\"<\",\"replacement\":\"<=\",\"verdict\":\"proof_killed\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0}\n"
+                 "{\"id\":\"tmt-14000000000000aa\",\"file\":\"src/Sub.fst\",\"line\":4,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0}\n";
+    } else if (strcmp(exp_mode, "win_posix_path") == 0) {
+      exp_data = "{\"results\":[{\"id\":\"tmt-14000000000000aa\",\"file\":\"src\\\\Sub.fst\",\"line\":4,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0}]}";
+      exp_query = "src/Sub.fst:4";
+    } else {
+      exp_data = "{\"results\":[{\"id\":\"tmt-14000000000000aa\",\"file\":\"src/Sub.fst\",\"line\":4,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0}]}";
+    }
+    of = fopen(out_path, "wb");
+    assert(of != NULL);
+    assert(tmt_explain_from_json(cfg, exp_data, strlen(exp_data), exp_query, of, NULL) == 0);
+    fclose(of);
+    obuf = tmt_read_file(out_path, &olen);
+    assert(obuf != NULL && strstr(obuf, "tmt-14000000000000aa") != NULL);
+    free(obuf);
+
+    rows++;
+  }
+  fclose(fp);
+  assert(rows >= 31);
+
+  /* 5. Multi-line stderr excerpt skips leading blank lines */
+  char excerpt[208] = "";
+  tmt_extract_stderr_excerpt("\n  \n  AssertionError [ERR_ASSERTION]: boom\n  at test.fst:12\n", excerpt, sizeof(excerpt));
+  assert(strstr(excerpt, "AssertionError [ERR_ASSERTION]: boom") != NULL);
+  assert(strstr(excerpt, "at test.fst:12") != NULL);
+
+  /* 6. tmt_rule_is_full_only_name covers rules 13..18 only */
+  assert(!tmt_rule_is_full_only_name("infix-cmp-boundary/v1"));
+  assert(tmt_rule_is_full_only_name("cmp-negation/v1"));
+  assert(tmt_rule_is_full_only_name("boolean-rhs-negate/v1"));
+
+  /* 7. Baseline boundary: exactly max_entries succeeds without malformed; max_entries+1 fails closed */
+  {
+    const char *lim_bl = "build/test_v140_lim_bl.json";
+    assert(tmt_write_file(lim_bl, "{\"schemaVersion\":1,\"findings\":[\"tmt-0000000000000001\",\"tmt-0000000000000002\"]}\n", 79));
+    tmt_baseline_entry lim_entries[2];
+    size_t lim_cnt = 0;
+    assert(tmt_baseline_load(lim_bl, lim_entries, &lim_cnt, 2));
+    assert(lim_cnt == 2 && !lim_entries[0].malformed && !lim_entries[1].malformed);
+    tmt_baseline_free(lim_entries, lim_cnt);
+    /* 2 entries with max_entries=1 must fail closed */
+    tmt_baseline_entry lim_one[1];
+    assert(!tmt_baseline_load(lim_bl, lim_one, &lim_cnt, 1));
+    assert(lim_cnt == 0);
+    /* 7b. Truncated baseline file on disk must NOT be overwritten by save */
+    const char *trunc_raw = "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-0000000000000001\"";
+    assert(tmt_write_file(lim_bl, trunc_raw, strlen(trunc_raw)));
+    tmt_result_list empty_rl2 = { NULL, 0, 0 };
+    assert(!tmt_baseline_save_scoped(lim_bl, &empty_rl2, NULL, 0, true, false, NULL, NULL));
+    size_t tlen = 0;
+    char *tback = tmt_read_file(lim_bl, &tlen);
+    assert(tback != NULL && strcmp(tback, trunc_raw) == 0);
+    free(tback);
+    remove(lim_bl);
+  }
+
+  /* 8. SARIF incomplete fallback counts all unevaluated items (not capped at 1) */
+  {
+    tmt_config_init(cfg);
+    cfg->format = TMT_FMT_SARIF;
+    tmt_trial_result items3[3];
+    memset(items3, 0, sizeof(items3));
+    items3[0].unevaluated = true;
+    items3[1].unevaluated = true;
+    items3[2].unevaluated = true;
+    tmt_result_list rl3 = { items3, 3, 3 };
+    tmt_report_meta m3;
+    memset(&m3, 0, sizeof(m3));
+    FILE *of3 = fopen(out_path, "wb");
+    assert(of3 != NULL);
+    tmt_report_emit_ex(cfg, &rl3, &m3, of3);
+    fclose(of3);
+    size_t l3 = 0;
+    char *b3 = tmt_read_file(out_path, &l3);
+    assert(b3 != NULL && strstr(b3, "3 unevaluated mutant(s)") != NULL);
+    free(b3);
+  }
+
+  /* 9. explain rejects concatenated JSONL without newline and prefers exact raw path over slash-normalized */
+  {
+    tmt_config_init(cfg);
+    cfg->format = TMT_FMT_TEXT;
+    const char *concat_jsonl =
+      "{\"id\":\"tmt-1400000000000001\",\"file\":\"a.fst\",\"line\":1,\"column\":1,\"verdict\":\"survived\"}"
+      "{\"id\":\"tmt-1400000000000002\",\"file\":\"a.fst\",\"line\":2,\"column\":1,\"verdict\":\"survived\"}";
+    FILE *ofc = fopen(out_path, "wb");
+    assert(ofc != NULL);
+    assert(tmt_explain_from_json(cfg, concat_jsonl, strlen(concat_jsonl), "tmt-1400000000000001", ofc, NULL) == 1);
+    fclose(ofc);
+
+    const char *two_paths =
+      "{\"results\":["
+      "{\"id\":\"tmt-14000000000000a1\",\"file\":\"a\\\\b.fst\",\"line\":4,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":false,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0},"
+      "{\"id\":\"tmt-14000000000000a2\",\"file\":\"a/b.fst\",\"line\":4,\"column\":3,\"rule\":\"infix-cmp-boundary/v1\",\"original\":\">=\",\"replacement\":\">\",\"verdict\":\"survived\",\"proofPassed\":true,\"testRan\":false,\"testFailed\":false,\"suppressed\":false,\"durationMs\":1.0}"
+      "]}";
+    ofc = fopen(out_path, "wb");
+    assert(ofc != NULL);
+    assert(tmt_explain_from_json(cfg, two_paths, strlen(two_paths), "a/b.fst:4", ofc, NULL) == 0);
+    fclose(ofc);
+    size_t lp = 0;
+    char *bp = tmt_read_file(out_path, &lp);
+    assert(bp != NULL && strstr(bp, "tmt-14000000000000a2") != NULL);
+    free(bp);
+  }
+
+  remove(out_path);
+  tmt_rm_rf(fix_dir);
+  free(cfg);
+  printf("PASS: PICT v140-dogfood (%d rows + fixture/env checkpoint + baseline narrowing + SARIF/MD/JSONL explain + gate + stderr excerpt)\n", rows);
 }
 
 int main(int argc, char **argv) {
@@ -3286,6 +3578,7 @@ int main(int argc, char **argv) {
   test_v110_dogfood_fixes(argc >= 12 ? argv[11] : "verification/pict/v110-dogfood.tsv");
   test_v120_dogfood_fixes(argc >= 13 ? argv[12] : "verification/pict/v120-dogfood.tsv");
   test_v130_dogfood_fixes(argc >= 14 ? argv[13] : "verification/pict/v130-dogfood.tsv");
+  test_v140_dogfood_fixes(argc >= 15 ? argv[14] : "verification/pict/v140-dogfood.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

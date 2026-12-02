@@ -381,15 +381,12 @@ static uint32_t collect_topo_deps(const tmt_config *cfg,
   }
   if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
     if (err_out && err_cap > 0) {
-      char *nl = strchr(dep_err, '\n');
-      if (nl) *nl = '\0';
-      size_t el = strlen(dep_err);
-      while (el > 0 && (dep_err[el - 1] == '\r' || dep_err[el - 1] == ' ')) dep_err[--el] = '\0';
-      tmt_utf8_truncate_inplace(dep_err, 200);
+      char excerpt[208] = "";
+      tmt_extract_stderr_excerpt(dep_err, excerpt, sizeof(excerpt));
       int ec = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-      if (dep_err[0]) {
+      if (excerpt[0]) {
         snprintf(err_out, err_cap,
-                 "fstar.exe --dep full failed (exit %d): %s", ec, dep_err);
+                 "fstar.exe --dep full failed (exit %d): %s", ec, excerpt);
       } else {
         snprintf(err_out, err_cap,
                  "fstar.exe --dep full failed (exit %d)", ec);
