@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.15.0"
+#define TMT_VERSION "0.15.1"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -162,6 +162,7 @@ typedef struct {
   int64_t min_above;
   bool rhs_const;
   int64_t rhs_val;
+  bool partial;
 } tmt_trace_entry;
 
 typedef struct {
@@ -402,6 +403,10 @@ bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
 bool tmt_collect_fst_files_ex(const char *path, char files[][TMT_MAX_PATH],
                               uint32_t *count, uint32_t max_files, bool *overflowed,
                               tmt_collect_stats *stats);
+bool tmt_collect_fst_files_in_root(const char *work_root, const char *path,
+                                   char files[][TMT_MAX_PATH],
+                                   uint32_t *count, uint32_t max_files, bool *overflowed,
+                                   tmt_collect_stats *stats);
 void tmt_json_escape(FILE *out, const char *s);
 
 typedef struct {

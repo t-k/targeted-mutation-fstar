@@ -81,9 +81,30 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  verify-lean:
+    name: Verify Lean 4 Proofs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Lean 4 toolchain and verify proofs
+        uses: leanprover/lean-action@v1.7.1
+        with:
+          auto-config: false
+          build: true
+          use-github-cache: false
+          lake-package-directory: proof/lean
+
+      - name: Run Lean 4 decision self-test
+        run: proof/lean/.lake/build/bin/tmt-pulse-decide --self-test
+
   publish:
     name: Publish GitHub Release
-    needs: package
+    needs: [package, verify-lean]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -106,7 +127,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
-          gh release create "$TAG" *.tar.gz *.zip SHA256SUMS.txt \
+          sha256sum ./*.tar.gz ./*.zip > SHA256SUMS.txt
+          gh release create "$TAG" ./*.tar.gz ./*.zip SHA256SUMS.txt \
             --title "targeted-mutation-fstar $TAG" \
             --generate-notes

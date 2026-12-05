@@ -49,10 +49,26 @@ static bool normalize_rel_path(const char *root, const char *file, char *out, si
   return true;
 }
 
-static bool should_skip_workspace_dir(const char *name) {
-  return strcmp(name, ".git") == 0 || strcmp(name, ".worktree") == 0 ||
-         strcmp(name, ".claude") == 0 || strcmp(name, "build") == 0 ||
-         strcmp(name, "docs.local") == 0 || strcmp(name, "node_modules") == 0;
+static bool c_dir_name_eq(const char *a, const char *b) {
+#ifdef _WIN32
+  return _stricmp(a, b) == 0;
+#else
+  return strcmp(a, b) == 0;
+#endif
+}
+
+static bool should_skip_workspace_dir(const char *name, int depth) {
+  if (c_dir_name_eq(name, ".git") || c_dir_name_eq(name, ".worktree") ||
+      c_dir_name_eq(name, ".claude") || c_dir_name_eq(name, ".lake") ||
+      c_dir_name_eq(name, "node_modules")) {
+    return true;
+  }
+  if (depth == 0 &&
+      (c_dir_name_eq(name, "build") || c_dir_name_eq(name, "docs.local") ||
+       c_dir_name_eq(name, "target"))) {
+    return true;
+  }
+  return false;
 }
 
 static bool path_is_same_or_inside(const char *candidate, const char *skip_dir) {
@@ -76,7 +92,7 @@ static bool create_isolated_workspace_rec(const char *src_root, const char *dst_
                                           const char *skip_abs_dst,
                                           const char *rel_mut_file,
                                           const char *mut_data, size_t mut_len,
-                                          bool *placed) {
+                                          bool *placed, int depth) {
   if (!tmt_mkdir_p(dst_root)) return false;
 #ifdef _WIN32
   char pat[TMT_MAX_PATH];
@@ -90,19 +106,19 @@ static bool create_isolated_workspace_rec(const char *src_root, const char *dst_
     size_t name_len = strlen(fd.cFileName);
     bool is_mut_ancestor = rel_mut_file[0] && strncmp(rel_mut_file, fd.cFileName, name_len) == 0 &&
                            rel_mut_file[name_len] == '/' && is_dir;
-    if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(fd.cFileName)) continue;
+    if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(fd.cFileName, depth)) continue;
     char src_item[TMT_MAX_PATH], dst_item[TMT_MAX_PATH];
     snprintf(src_item, sizeof(src_item), "%s\\%s", src_root, fd.cFileName);
     snprintf(dst_item, sizeof(dst_item), "%s\\%s", dst_root, fd.cFileName);
     if (is_dir && path_is_same_or_inside(src_item, skip_abs_dst)) continue;
     if (is_mut_ancestor) {
       if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, rel_mut_file + name_len + 1,
-                                         mut_data, mut_len, placed)) { FindClose(h); return false; }
+                                         mut_data, mut_len, placed, depth + 1)) { FindClose(h); return false; }
     } else if (rel_mut_file[0] && strcmp(rel_mut_file, fd.cFileName) == 0) {
       if (!tmt_write_file(dst_item, mut_data, mut_len)) { FindClose(h); return false; }
       *placed = true;
     } else if (is_dir) {
-      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, "", mut_data, mut_len, placed)) {
+      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, "", mut_data, mut_len, placed, depth + 1)) {
         FindClose(h); return false;
       }
     } else {
@@ -129,7 +145,7 @@ static bool create_isolated_workspace_rec(const char *src_root, const char *dst_
     bool is_dir = S_ISDIR(st.st_mode);
     bool is_mut_ancestor = rel_mut_file[0] && strncmp(rel_mut_file, ent->d_name, name_len) == 0 &&
                            rel_mut_file[name_len] == '/' && is_dir;
-    if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(ent->d_name)) {
+    if (is_dir && !is_mut_ancestor && should_skip_workspace_dir(ent->d_name, depth)) {
       continue;
     }
     if (is_dir && path_is_same_or_inside(src_item, skip_abs_dst)) {
@@ -137,7 +153,7 @@ static bool create_isolated_workspace_rec(const char *src_root, const char *dst_
     }
     if (is_mut_ancestor) {
       if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, rel_mut_file + name_len + 1,
-                                         mut_data, mut_len, placed)) {
+                                         mut_data, mut_len, placed, depth + 1)) {
         closedir(d);
         return false;
       }
@@ -148,7 +164,7 @@ static bool create_isolated_workspace_rec(const char *src_root, const char *dst_
       }
       *placed = true;
     } else if (is_dir) {
-      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, "", mut_data, mut_len, placed)) {
+      if (!create_isolated_workspace_rec(src_item, dst_item, skip_abs_dst, "", mut_data, mut_len, placed, depth + 1)) {
         closedir(d);
         return false;
       }
@@ -177,7 +193,7 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
   if (realpath(dst_root, rp)) snprintf(abs_dst, sizeof(abs_dst), "%s", rp);
   else snprintf(abs_dst, sizeof(abs_dst), "%s", dst_root);
 #endif
-  return create_isolated_workspace_rec(src_root, dst_root, abs_dst, rel_mut_file, mut_data, mut_len, placed);
+  return create_isolated_workspace_rec(src_root, dst_root, abs_dst, rel_mut_file, mut_data, mut_len, placed, 0);
 }
 
 bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
@@ -399,71 +415,119 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
                                          "TMT_TRACE_OUT", trace_path,
                                          base_to, cfg->kill_grace_sec,
                                          &timed_out, cmd_err, sizeof(cmd_err));
-  if (timed_out || rc != 0) {
+  bool cmd_abnormal = (timed_out || rc != 0);
+  if (cmd_abnormal) {
     if (timed_out) {
       tmt_run_after_abnormal_exit(cfg, "baseline-c-trace", "timeout");
     } else if (tmt_shell_rc_is_signal_or_crash(rc)) {
       tmt_run_after_abnormal_exit(cfg, "baseline-c-trace", "signal");
     }
     if (failed_out) *failed_out = true;
+  }
+
+  size_t count = 0;
+  bool trace_incomplete = cmd_abnormal;
+  FILE *fp = fopen(trace_path, "r");
+  bool opened_trace = (fp != NULL);
+  if (fp) {
+    char line[1536];
+    while (fgets(line, sizeof(line), fp)) {
+      /* Discard truncated trailing lines without newline (e.g. interrupted write). */
+      if (strchr(line, '\n') == NULL) {
+        trace_incomplete = true;
+        continue;
+      }
+      if (strcmp(line, "\n") == 0 || strcmp(line, "\r\n") == 0) {
+        continue;
+      }
+      if (strcmp(line, "#PARTIAL\n") == 0 || strcmp(line, "#PARTIAL\r\n") == 0) {
+        trace_incomplete = true;
+        continue;
+      }
+      if (count >= max_entries) {
+        trace_incomplete = true;
+        break;
+      }
+      unsigned site = 0, fst_line = 0, op = 0;
+      unsigned long long evals = 0;
+      int hb = 0, he = 0, ha = 0, rc_flag = 0;
+      long long mb = 0, ma = 0, rv = 0;
+      char fst_file[TMT_MAX_PATH] = "";
+      int consumed = 0;
+      if (sscanf(line, "%u\t%1023[^\t]\t%u\t%llu\t%u\t%d\t%lld\t%d\t%d\t%lld\t%d\t%lld%n",
+                 &site, fst_file, &fst_line, &evals, &op, &hb, &mb, &he, &ha, &ma, &rc_flag, &rv,
+                 &consumed) == 12 &&
+          consumed > 0 &&
+          (line[consumed] == '\n' || (line[consumed] == '\r' && line[consumed + 1] == '\n'))) {
+        tmt_trace_entry *e = &entries[count++];
+        e->site_index = site;
+        snprintf(e->fst_file, sizeof(e->fst_file), "%s", fst_file);
+        e->fst_line = fst_line;
+        e->eval_count = (uint64_t)evals;
+        e->op = (uint8_t)op;
+        e->has_below = hb != 0;
+        e->max_below = (int64_t)mb;
+        e->has_eq = he != 0;
+        e->has_above = ha != 0;
+        e->min_above = (int64_t)ma;
+        e->rhs_const = rc_flag != 0;
+        e->rhs_val = (int64_t)rv;
+        e->partial = false;
+      } else {
+        trace_incomplete = true;
+      }
+    }
+    if (ferror(fp)) trace_incomplete = true;
+    fclose(fp);
+  }
+  if (trace_incomplete) {
+    for (size_t i = 0; i < count; i++) entries[i].partial = true;
+  }
+
+  if (cmd_abnormal) {
     if (warn_buf && warn_cap > 0) {
-      /* Trim trailing newlines from stderr excerpt */
       size_t el = strlen(cmd_err);
       while (el > 0 && (cmd_err[el - 1] == '\n' || cmd_err[el - 1] == '\r')) cmd_err[--el] = '\0';
       tmt_utf8_truncate_inplace(cmd_err, 200);
+      char suffix[96];
+      if (count > 0) {
+        snprintf(suffix, sizeof(suffix), "(recovered %zu trace site(s) from partial trace)", count);
+      } else {
+        snprintf(suffix, sizeof(suffix), "(continuing without C operand trace)");
+      }
       if (timed_out) {
         snprintf(warn_buf, warn_cap,
-                 "--c-test-cmd timed out after %us (increase with --baseline-timeout SEC; continuing without C operand trace)",
-                 base_to);
+                 "--c-test-cmd timed out after %us (increase with --baseline-timeout SEC; %s)",
+                 base_to, count > 0 ? "recovered partial C operand trace" : "continuing without C operand trace");
       } else if (cmd_err[0]) {
-        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d): %s (continuing without C operand trace)",
-                 rc, cmd_err);
+        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d): %s %s",
+                 rc, cmd_err, suffix);
       } else {
-        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d) (continuing without C operand trace)", rc);
+        snprintf(warn_buf, warn_cap, "--c-test-cmd failed (exit %d) %s", rc, suffix);
       }
       tmt_utf8_truncate_inplace(warn_buf, warn_cap - 1);
     }
-    return 0;
+    return count;
   }
 
-  FILE *fp = fopen(trace_path, "r");
-  if (!fp) {
+  if (!opened_trace) {
     if (failed_out) *failed_out = true;
     if (warn_buf && warn_cap > 0) {
       snprintf(warn_buf, warn_cap, "--c-test-cmd exited 0 but did not produce trace file $TMT_TRACE_OUT (continuing without C operand trace)");
     }
     return 0;
   }
-  size_t count = 0;
-  char line[1536];
-  while (count < max_entries && fgets(line, sizeof(line), fp)) {
-    unsigned site = 0, fst_line = 0, op = 0;
-    unsigned long long evals = 0;
-    int hb = 0, he = 0, ha = 0, rc_flag = 0;
-    long long mb = 0, ma = 0, rv = 0;
-    char fst_file[TMT_MAX_PATH] = "";
-    if (sscanf(line, "%u\t%1023[^\t]\t%u\t%llu\t%u\t%d\t%lld\t%d\t%d\t%lld\t%d\t%lld",
-               &site, fst_file, &fst_line, &evals, &op, &hb, &mb, &he, &ha, &ma, &rc_flag, &rv) == 12) {
-      tmt_trace_entry *e = &entries[count++];
-      e->site_index = site;
-      snprintf(e->fst_file, sizeof(e->fst_file), "%s", fst_file);
-      e->fst_line = fst_line;
-      e->eval_count = (uint64_t)evals;
-      e->op = (uint8_t)op;
-      e->has_below = hb != 0;
-      e->max_below = (int64_t)mb;
-      e->has_eq = he != 0;
-      e->has_above = ha != 0;
-      e->min_above = (int64_t)ma;
-      e->rhs_const = rc_flag != 0;
-      e->rhs_val = (int64_t)rv;
-    }
-  }
-  fclose(fp);
   if (count == 0) {
     if (failed_out) *failed_out = true;
     if (warn_buf && warn_cap > 0) {
       snprintf(warn_buf, warn_cap, "--c-test-cmd exited 0 but trace file $TMT_TRACE_OUT had 0 valid probe entries (continuing without C operand trace)");
+    }
+  } else if (trace_incomplete) {
+    if (failed_out) *failed_out = true;
+    if (warn_buf && warn_cap > 0) {
+      snprintf(warn_buf, warn_cap,
+               "--c-test-cmd produced an incomplete trace (recovered %zu partial trace site(s); checkpoint save suppressed)",
+               count);
     }
   }
   return count;
@@ -514,6 +578,17 @@ void tmt_c_enrich_with_trace(tmt_trial_result *res,
     match_count++;
   }
   if (match_count != 1 || !matched) return;
+
+  /* For partial/incomplete traces (abnormally terminated --c-test-cmd or dropped/truncated lines),
+     sibling sites on the same line may be missing and later tests may not have run. Record confirmed
+     reachability (eval_count > 0) without concluding UNREACHED, INPUT GAP, or ASSERTION GAP. */
+  if (matched->partial) {
+    if (matched->eval_count > 0) {
+      res->has_trace = true;
+      res->reached = true;
+    }
+    return;
+  }
 
   res->has_trace = true;
   res->reached = (matched->eval_count > 0);

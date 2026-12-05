@@ -1535,10 +1535,12 @@ static void drain_fd_nonblock(int fd, char *err_buf, size_t err_cap, size_t *err
   }
 }
 
-static bool terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, int *status,
+static bool terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, bool for_interrupt,
+                                      int *status,
                                       int err_fd, char *err_buf, size_t err_cap, size_t *err_used) {
   kill(-pid, SIGTERM);
   double grace_deadline = tmt_now_ms() + (double)grace_sec * 1000.0;
+  bool shortened_for_interrupt = for_interrupt;
   bool leader_reaped = false;
   for (;;) {
     drain_fd_nonblock(err_fd, err_buf, err_cap, err_used);
@@ -1551,6 +1553,12 @@ static bool terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, int *status
     if (leader_reaped) {
       /* Also ensure no descendants remain in process group -pid */
       if (kill(-pid, 0) != 0 && errno == ESRCH) return false;
+    }
+    if (!shortened_for_interrupt && g_tmt_interrupted != 0) {
+      shortened_for_interrupt = true;
+      uint32_t int_grace = grace_sec < 2 ? grace_sec : 2;
+      double int_deadline = tmt_now_ms() + (double)int_grace * 1000.0;
+      if (int_deadline < grace_deadline) grace_deadline = int_deadline;
     }
     if (tmt_now_ms() >= grace_deadline) break;
     struct timespec ts = {0, 10000000};
@@ -1722,13 +1730,13 @@ int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
     }
     if (g_tmt_interrupted != 0) {
       uint32_t int_grace = kill_grace_sec < 2 ? kill_grace_sec : 2;
-      terminate_pgroup_graceful(pid, int_grace, &status,
+      terminate_pgroup_graceful(pid, int_grace, true, &status,
                                 err_pipe[0], err_buf, err_cap, &err_used);
       break;
     }
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
-      bool escalated = terminate_pgroup_graceful(pid, kill_grace_sec, &status,
+      bool escalated = terminate_pgroup_graceful(pid, kill_grace_sec, false, &status,
                                                  err_pipe[0], err_buf, err_cap, &err_used);
       if (grace_escalated) *grace_escalated = escalated;
       break;
@@ -1835,13 +1843,13 @@ int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
     }
     if (g_tmt_interrupted != 0) {
       uint32_t int_grace = kill_grace_sec < 2 ? kill_grace_sec : 2;
-      terminate_pgroup_graceful(pid, int_grace, &status,
+      terminate_pgroup_graceful(pid, int_grace, true, &status,
                                 err_pipe[0], err_buf, err_cap, &err_used);
       break;
     }
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
-      bool escalated = terminate_pgroup_graceful(pid, kill_grace_sec, &status,
+      bool escalated = terminate_pgroup_graceful(pid, kill_grace_sec, false, &status,
                                                  err_pipe[0], err_buf, err_cap, &err_used);
       if (grace_escalated) *grace_escalated = escalated;
       break;
@@ -2107,10 +2115,34 @@ static bool is_test_input_filename(const char *name) {
          strcmp(name, "GNUmakefile") == 0 || strcmp(name, "CMakeLists.txt") == 0;
 }
 
-static bool is_skipped_hash_dir(const char *name) {
-  return name[0] == '.' ||
-         strcmp(name, "build") == 0 || strcmp(name, "docs.local") == 0 ||
-         strcmp(name, "node_modules") == 0 || strcmp(name, "target") == 0;
+static bool util_dir_name_eq(const char *a, const char *b) {
+#ifdef _WIN32
+  return _stricmp(a, b) == 0;
+#else
+  return strcmp(a, b) == 0;
+#endif
+}
+
+static bool is_known_tool_state_dir(const char *name) {
+  return util_dir_name_eq(name, ".git") || util_dir_name_eq(name, ".worktree") ||
+         util_dir_name_eq(name, ".claude") || util_dir_name_eq(name, ".vscode") ||
+         util_dir_name_eq(name, ".idea") || util_dir_name_eq(name, ".cache") ||
+         util_dir_name_eq(name, ".lake") || util_dir_name_eq(name, ".tmt") ||
+         util_dir_name_eq(name, ".next") || util_dir_name_eq(name, ".nuxt") ||
+         util_dir_name_eq(name, ".turbo") || util_dir_name_eq(name, ".pytest_cache") ||
+         util_dir_name_eq(name, ".mypy_cache") || util_dir_name_eq(name, ".ruff_cache") ||
+         util_dir_name_eq(name, "__pycache__") || util_dir_name_eq(name, "node_modules");
+}
+
+static bool is_root_only_output_dir(const char *name) {
+  return util_dir_name_eq(name, "build") || util_dir_name_eq(name, "docs.local") ||
+         util_dir_name_eq(name, "target");
+}
+
+static bool is_skipped_hash_dir(const char *name, int depth) {
+  if (is_known_tool_state_dir(name)) return true;
+  if (depth == 0 && is_root_only_output_dir(name)) return true;
+  return false;
 }
 
 typedef struct {
@@ -2154,7 +2186,7 @@ static void collect_test_input_files(const char *dir, const char *work_root,
     int cn = snprintf(child, sizeof(child), "%s/%s", dir, fd.cFileName);
     if (cn < 0 || (size_t)cn >= sizeof(child)) continue;
     if (is_dir) {
-      if (is_skipped_hash_dir(fd.cFileName)) continue;
+      if (is_skipped_hash_dir(fd.cFileName, depth)) continue;
       collect_test_input_files(child, work_root, skip1, skip2, skip3, out, depth + 1);
     } else if (is_test_input_filename(fd.cFileName)) {
       char norm[TMT_MAX_PATH];
@@ -2178,7 +2210,7 @@ static void collect_test_input_files(const char *dir, const char *work_root,
     struct stat st;
     if (lstat(child, &st) != 0) continue;
     if (S_ISDIR(st.st_mode)) {
-      if (is_skipped_hash_dir(ent->d_name)) continue;
+      if (is_skipped_hash_dir(ent->d_name, depth)) continue;
       collect_test_input_files(child, work_root, skip1, skip2, skip3, out, depth + 1);
     } else if (S_ISREG(st.st_mode) && is_test_input_filename(ent->d_name)) {
       char norm[TMT_MAX_PATH];
@@ -2278,7 +2310,23 @@ uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
   return h;
 }
 
-static bool collect_fst_files_rec(const char *path, char files[][TMT_MAX_PATH],
+static bool dirs_are_same_path(const char *a, const char *b) {
+  if (!a || !a[0] || !b || !b[0]) return false;
+#ifdef _WIN32
+  char ra[TMT_MAX_PATH], rb[TMT_MAX_PATH];
+  const char *na = _fullpath(ra, a, sizeof(ra)) ? ra : a;
+  const char *nb = _fullpath(rb, b, sizeof(rb)) ? rb : b;
+  return _stricmp(na, nb) == 0;
+#else
+  char ra[PATH_MAX], rb[PATH_MAX];
+  const char *na = realpath(a, ra) ? ra : a;
+  const char *nb = realpath(b, rb) ? rb : b;
+  return strcmp(na, nb) == 0;
+#endif
+}
+
+static bool collect_fst_files_rec(const char *work_root, const char *path,
+                                  char files[][TMT_MAX_PATH],
                                   uint32_t *count, uint32_t max_files, bool *overflowed,
                                   tmt_collect_stats *stats, bool is_top_level) {
   struct stat st;
@@ -2302,6 +2350,8 @@ static bool collect_fst_files_rec(const char *path, char files[][TMT_MAX_PATH],
     return true;
   }
   if (S_ISDIR(st.st_mode)) {
+    const char *root_ref = (work_root && work_root[0]) ? work_root : ".";
+    bool at_work_root = dirs_are_same_path(path, root_ref);
 #ifdef _WIN32
     char pat[TMT_MAX_PATH];
     snprintf(pat, sizeof(pat), "%s\\*", path);
@@ -2310,11 +2360,11 @@ static bool collect_fst_files_rec(const char *path, char files[][TMT_MAX_PATH],
     if (h == INVALID_HANDLE_VALUE) return false;
     do {
       if (fd.cFileName[0] == '.') continue;
-      if (strcmp(fd.cFileName, "build") == 0 || strcmp(fd.cFileName, "docs.local") == 0 ||
-          strcmp(fd.cFileName, "node_modules") == 0) continue;
+      if (util_dir_name_eq(fd.cFileName, "node_modules")) continue;
+      if (at_work_root && is_root_only_output_dir(fd.cFileName)) continue;
       char child[TMT_MAX_PATH];
       snprintf(child, sizeof(child), "%s/%s", path, fd.cFileName);
-      collect_fst_files_rec(child, files, count, max_files, overflowed, stats, false);
+      collect_fst_files_rec(work_root, child, files, count, max_files, overflowed, stats, false);
     } while (FindNextFileA(h, &fd));
     FindClose(h);
     return true;
@@ -2324,11 +2374,11 @@ static bool collect_fst_files_rec(const char *path, char files[][TMT_MAX_PATH],
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL) {
       if (ent->d_name[0] == '.') continue;
-      if (strcmp(ent->d_name, "build") == 0 || strcmp(ent->d_name, "docs.local") == 0 ||
-          strcmp(ent->d_name, "node_modules") == 0) continue;
+      if (util_dir_name_eq(ent->d_name, "node_modules")) continue;
+      if (at_work_root && is_root_only_output_dir(ent->d_name)) continue;
       char child[TMT_MAX_PATH];
       snprintf(child, sizeof(child), "%s/%s", path, ent->d_name);
-      collect_fst_files_rec(child, files, count, max_files, overflowed, stats, false);
+      collect_fst_files_rec(work_root, child, files, count, max_files, overflowed, stats, false);
     }
     closedir(d);
     return true;
@@ -2337,15 +2387,22 @@ static bool collect_fst_files_rec(const char *path, char files[][TMT_MAX_PATH],
   return false;
 }
 
+bool tmt_collect_fst_files_in_root(const char *work_root, const char *path,
+                                   char files[][TMT_MAX_PATH],
+                                   uint32_t *count, uint32_t max_files, bool *overflowed,
+                                   tmt_collect_stats *stats) {
+  return collect_fst_files_rec(work_root, path, files, count, max_files, overflowed, stats, true);
+}
+
 bool tmt_collect_fst_files_ex(const char *path, char files[][TMT_MAX_PATH],
                               uint32_t *count, uint32_t max_files, bool *overflowed,
                               tmt_collect_stats *stats) {
-  return collect_fst_files_rec(path, files, count, max_files, overflowed, stats, true);
+  return collect_fst_files_rec(".", path, files, count, max_files, overflowed, stats, true);
 }
 
 bool tmt_collect_fst_files(const char *path, char files[][TMT_MAX_PATH],
                            uint32_t *count, uint32_t max_files, bool *overflowed) {
-  return collect_fst_files_rec(path, files, count, max_files, overflowed, NULL, true);
+  return collect_fst_files_rec(".", path, files, count, max_files, overflowed, NULL, true);
 }
 
 /* ---------- Working-tree drift detection & optional --clean-created ---------- */
@@ -2361,11 +2418,18 @@ static bool wt_path_eq(const char *a, const char *b) {
 #endif
 }
 
-static bool wt_skip_dir(const char *name) {
-  return wt_path_eq(name, ".git") || wt_path_eq(name, ".worktree") ||
-         wt_path_eq(name, ".claude") || wt_path_eq(name, "build") ||
-         wt_path_eq(name, "docs.local") || wt_path_eq(name, "node_modules") ||
-         wt_path_eq(name, "target");
+static bool wt_skip_dir(const char *name, int depth) {
+  if (wt_path_eq(name, ".git") || wt_path_eq(name, ".worktree") ||
+      wt_path_eq(name, ".claude") || wt_path_eq(name, ".lake") ||
+      wt_path_eq(name, "node_modules")) {
+    return true;
+  }
+  if (depth == 0 &&
+      (wt_path_eq(name, "build") || wt_path_eq(name, "docs.local") ||
+       wt_path_eq(name, "target"))) {
+    return true;
+  }
+  return false;
 }
 
 static void wt_lexical_normalize_rel(const char *in, char *out, size_t cap) {
@@ -2626,7 +2690,7 @@ static void wt_scan_dir(tmt_wt_snapshot *snap, const tmt_wt_snapshot *filter_cfg
     if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
     bool is_reparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     bool is_dir = !is_reparse && ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0);
-    if (is_dir && wt_skip_dir(fd.cFileName)) continue;
+    if (is_dir && wt_skip_dir(fd.cFileName, depth)) continue;
     char child_abs[TMT_MAX_PATH], child_rel[TMT_MAX_PATH];
     int ca = snprintf(child_abs, sizeof(child_abs), "%s\\%s", abs_dir, fd.cFileName);
     int cr = rel_prefix[0]
@@ -2684,7 +2748,7 @@ static void wt_scan_dir(tmt_wt_snapshot *snap, const tmt_wt_snapshot *filter_cfg
       continue;
     }
     bool is_dir = S_ISDIR(st.st_mode);
-    if (is_dir && wt_skip_dir(ent->d_name)) continue;
+    if (is_dir && wt_skip_dir(ent->d_name, depth)) continue;
     if (is_dir && filter_cfg && filter_cfg->skip_dir_rel[0] &&
         wt_path_eq(filter_cfg->skip_dir_rel, child_rel)) continue;
     uint64_t dev = (uint64_t)st.st_dev;

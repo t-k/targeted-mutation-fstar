@@ -120,6 +120,7 @@ Start by recording existing gaps in a baseline file once, then enforce zero new 
 targeted-mutation-fstar analyze --write-baseline tmt-baseline.json -I src/fstar src/fstar
 
 # 2. Pull-request CI gate: compact Markdown summary + strict failure on new gaps
+# (--since resolves merge-base with HEAD automatically for single revisions such as origin/main)
 targeted-mutation-fstar analyze \
   --since origin/main \
   --baseline tmt-baseline.json \
@@ -187,7 +188,8 @@ int main(void) {
   return 0;
 }
 EOF
-cc -std=c11 -O2 -Isrc/runtime /tmp/test_threshold.c -o /tmp/test_threshold
+# On POSIX, define -D_POSIX_C_SOURCE=200809L (or -std=gnu11) to also flush traces on terminating signals:
+cc -std=c11 -D_POSIX_C_SOURCE=200809L -O2 -Isrc/runtime /tmp/test_threshold.c -o /tmp/test_threshold
 
 # 2. Run Layer 1 + Layer 2 with SARIF output and CI gate
 #    - --test-cmd runs in an isolated copy of the workspace (or receives $TMT_MUTANT_FILE)

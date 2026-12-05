@@ -2,6 +2,18 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.15.1] - 2026-12-05
+
+### Fixed
+
+- **Root-only output directory exclusion across discovery, Layer 2 copies, checkpoint hashing, and drift detection**: `build`, `docs.local`, and `target` are now skipped only directly under the workspace root (with case-insensitive matching on Windows), rather than by directory name at arbitrary depth. Nested source or data directories such as `src/build/Logic.fst` are no longer silently omitted from analysis, isolated Layer 2 copies, checkpoint input hashing, or working-tree drift checks.
+- **Checkpoint fingerprinting for dot fixture directories and tool versions**: Workspace test-input hashing now skips only known VCS/editor/tool-state directories (`.git`, `.worktree`, `.claude`, `.vscode`, `.idea`, `.cache`, `.lake`, `.tmt`, `node_modules`, etc.) so edits under fixture directories like `.fixtures/expected.txt` invalidate checkpoints. Checkpoint context fingerprints now also incorporate `TMT_VERSION` (`v7p`), invalidating stale checkpoints across tool upgrades.
+- **Literal existing-path handling for `--exclude`**: When an `--exclude` argument containing path separators or glob metacharacters (`*`, `?`) resolves to an existing file or directory on disk, it is matched literally using OS-appropriate path semantics (preserving `\` in POSIX filenames and case-insensitive matching on Windows) rather than expanding wildcards into neighboring files such as `Case1.fst`. Bare filenames without separators or globs preserve basename matching.
+- **Safe worker slot retirement and prompt interrupt handling during long `--kill-grace` waits**: In parallel POSIX runs, a worker reaped by `waitpid` is now always retired before interrupt cleanup can signal its process group, and cleanup re-checks `waitpid(..., WNOHANG)` before sending `SIGTERM`. Additionally, `terminate_pgroup_graceful` now monitors `g_tmt_interrupted` during timeout grace loops and clamps remaining grace to at most 2 seconds on `SIGINT`/`SIGTERM`, emitting partial reports promptly even with large `--kill-grace` values.
+- **POSIX signal-safe C probe flushing and sound partial-trace handling**: `tmt_c_probe.h` now installs non-destructive `sigaction` handlers (when `TMT_TRACE_OUT` is set and compiled with POSIX feature macros such as `-D_POSIX_C_SOURCE=200809L` or `-std=gnu11`) using non-blocking `atomic_flag` try-lock snapshots across all linked translation units, emitting an explicit `#PARTIAL` marker before re-raising the original terminating signal. The collector discards truncated lines, checks `ferror`, marks incomplete/partial traces consistently, suppresses checkpoint persistence, and records confirmed reachability without misclassifying incomplete runs as `UNREACHED`, `INPUT GAP`, or `ASSERTION GAP`.
+- **Automatic `merge-base` resolution for single-revision `--since`**: `--since <rev>` now resolves `git merge-base <rev> HEAD` for single revisions (such as `--since origin/main` in PR CI) so changes also made on the base branch are not dropped, while failing explicitly with an actionable diagnostic when no merge-base exists (e.g. shallow clones or unrelated histories). Explicit revision ranges (`A..B`, `A...B`) continue to pass through directly.
+- **Lean 4 proof verification gate in Release workflow**: `.github/workflows/release.yml` now runs the `verify-lean` job alongside packaging and requires both `package` and `verify-lean` before publishing a GitHub Release.
+
 ## [0.15.0] - 2026-12-05
 
 ### Added

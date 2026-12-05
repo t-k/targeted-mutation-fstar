@@ -8,12 +8,14 @@
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <direct.h>
 #include <io.h>
 #else
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -1049,25 +1051,101 @@ bool tmt_glob_match(const char *pattern, const char *str) {
   return glob_match_rec(pattern, str, &steps);
 }
 
+static bool resolve_existing_literal_exclude(const tmt_config *cfg, const char *pat,
+                                             char *resolved_out, size_t resolved_cap,
+                                             bool *is_dir_out) {
+  if (!pat || !pat[0]) return false;
+  struct stat st;
+  if (stat(pat, &st) == 0) {
+    if (is_dir_out) *is_dir_out = S_ISDIR(st.st_mode) != 0;
+    snprintf(resolved_out, resolved_cap, "%s", pat);
+    return true;
+  }
+  if (cfg && cfg->work_root[0] && pat[0] != '/' && pat[0] != '\\') {
+    char joined[TMT_MAX_PATH];
+    int n = snprintf(joined, sizeof(joined), "%s/%s", cfg->work_root, pat);
+    if (n > 0 && (size_t)n < sizeof(joined) && stat(joined, &st) == 0) {
+      if (is_dir_out) *is_dir_out = S_ISDIR(st.st_mode) != 0;
+      snprintf(resolved_out, resolved_cap, "%s", joined);
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool path_matches_literal(const char *candidate, const char *literal, bool is_dir) {
+  if (!candidate || !candidate[0] || !literal || !literal[0]) return false;
+#ifdef _WIN32
+  if (_stricmp(candidate, literal) == 0) return true;
+  if (is_dir) {
+    size_t ll = strlen(literal);
+    if (_strnicmp(candidate, literal, ll) == 0 && candidate[ll] == '/') return true;
+  }
+#else
+  if (strcmp(candidate, literal) == 0) return true;
+  if (is_dir) {
+    size_t ll = strlen(literal);
+    if (strncmp(candidate, literal, ll) == 0 && candidate[ll] == '/') return true;
+  }
+#endif
+  return false;
+}
+
 bool tmt_path_excluded(const tmt_config *cfg, const char *raw_path, const char *canonical_path) {
   if (!cfg || cfg->exclude_pattern_count == 0) return false;
   char canon_norm[TMT_MAX_PATH];
   char raw_norm[TMT_MAX_PATH];
   snprintf(canon_norm, sizeof(canon_norm), "%s",
            (canonical_path && canonical_path[0]) ? canonical_path : (raw_path ? raw_path : ""));
-  for (char *p = canon_norm; *p; p++) { if (*p == '\\') *p = '/'; }
   snprintf(raw_norm, sizeof(raw_norm), "%s", raw_path ? raw_path : "");
+#ifdef _WIN32
+  for (char *p = canon_norm; *p; p++) { if (*p == '\\') *p = '/'; }
   for (char *p = raw_norm; *p; p++) { if (*p == '\\') *p = '/'; }
+#endif
 
   const char *base = strrchr(canon_norm, '/');
   base = base ? base + 1 : canon_norm;
   for (uint32_t i = 0; i < cfg->exclude_pattern_count; i++) {
     if (!cfg->exclude_patterns[i][0]) continue;
+    const char *raw_pat = cfg->exclude_patterns[i];
+    bool has_path_or_glob = (strchr(raw_pat, '/') != NULL || strchr(raw_pat, '\\') != NULL ||
+                             strchr(raw_pat, '*') != NULL || strchr(raw_pat, '?') != NULL);
+    char existing_path[TMT_MAX_PATH];
+    bool is_dir = false;
+    if (has_path_or_glob &&
+        resolve_existing_literal_exclude(cfg, raw_pat,
+                                         existing_path, sizeof(existing_path), &is_dir)) {
+      char lit_canon[TMT_MAX_PATH];
+      tmt_normalize_display_path(cfg->work_root, existing_path, lit_canon, sizeof(lit_canon));
+      char lit_raw[TMT_MAX_PATH];
+      snprintf(lit_raw, sizeof(lit_raw), "%s", cfg->exclude_patterns[i]);
+#ifdef _WIN32
+      for (char *p = lit_canon; *p; p++) { if (*p == '\\') *p = '/'; }
+      for (char *p = lit_raw; *p; p++) { if (*p == '\\') *p = '/'; }
+#endif
+      size_t ll = strlen(lit_canon);
+      while (ll > 1 && lit_canon[ll - 1] == '/') lit_canon[--ll] = '\0';
+      size_t rl = strlen(lit_raw);
+      while (rl > 1 && lit_raw[rl - 1] == '/') lit_raw[--rl] = '\0';
+
+      if (path_matches_literal(canon_norm, lit_canon, is_dir) ||
+          path_matches_literal(raw_norm, lit_raw, is_dir) ||
+          path_matches_literal(raw_norm, lit_canon, is_dir)) {
+        return true;
+      }
+      continue;
+    }
     char pat[TMT_MAX_PATH];
     snprintf(pat, sizeof(pat), "%s", cfg->exclude_patterns[i]);
     for (char *p = pat; *p; p++) { if (*p == '\\') *p = '/'; }
-    if (tmt_glob_match(pat, canon_norm)) return true;
-    if (raw_norm[0] && tmt_glob_match(pat, raw_norm)) return true;
+    char glob_canon[TMT_MAX_PATH];
+    char glob_raw[TMT_MAX_PATH];
+    snprintf(glob_canon, sizeof(glob_canon), "%s", canon_norm);
+    snprintf(glob_raw, sizeof(glob_raw), "%s", raw_norm);
+    for (char *p = glob_canon; *p; p++) { if (*p == '\\') *p = '/'; }
+    for (char *p = glob_raw; *p; p++) { if (*p == '\\') *p = '/'; }
+    if (tmt_glob_match(pat, glob_canon)) return true;
+    if (glob_raw[0] && tmt_glob_match(pat, glob_raw)) return true;
     if (strchr(pat, '/') == NULL && tmt_glob_match(pat, base)) return true;
   }
   return false;
@@ -1139,12 +1217,115 @@ static bool parse_git_diff_plus_header(const char *line, char *out, size_t cap, 
   return true;
 }
 
+static bool resolve_git_merge_base(const char *rev, char *out, size_t cap) {
+  if (!rev || !rev[0] || !out || cap == 0) return false;
+  out[0] = '\0';
+  if (strstr(rev, "..") != NULL) return false;
+#ifdef _WIN32
+  char git_exe[TMT_MAX_PATH];
+  const char *path_env = getenv("PATH");
+  if (!path_env || !SearchPathA(path_env, "git.exe", NULL, (DWORD)sizeof(git_exe), git_exe, NULL)) {
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
+  HANDLE out_r = NULL, out_w = NULL;
+  if (!CreatePipe(&out_r, &out_w, &sa, 0)) return false;
+  SetHandleInformation(out_r, HANDLE_FLAG_INHERIT, 0);
+  HANDLE nul = CreateFileA("NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           &sa, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  char cmdline[512];
+  snprintf(cmdline, sizeof(cmdline), "git merge-base %s HEAD", rev);
+  STARTUPINFOA si;
+  memset(&si, 0, sizeof(si));
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdOutput = out_w;
+  si.hStdError = (nul != INVALID_HANDLE_VALUE) ? nul : GetStdHandle(STD_ERROR_HANDLE);
+  si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+  PROCESS_INFORMATION pi;
+  memset(&pi, 0, sizeof(pi));
+  if (!CreateProcessA(git_exe, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+    CloseHandle(out_r);
+    CloseHandle(out_w);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    return false;
+  }
+  CloseHandle(out_w);
+  if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+  char buf[128] = "";
+  DWORD got = 0;
+  ReadFile(out_r, buf, (DWORD)(sizeof(buf) - 1), &got, NULL);
+  buf[got] = '\0';
+  CloseHandle(out_r);
+  WaitForSingleObject(pi.hProcess, INFINITE);
+  DWORD rc = 1;
+  GetExitCodeProcess(pi.hProcess, &rc);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  if (rc != 0) return false;
+#else
+  int pfd[2];
+  if (pipe(pfd) != 0) return false;
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(pfd[0]);
+    close(pfd[1]);
+    return false;
+  }
+  if (pid == 0) {
+    close(pfd[0]);
+    dup2(pfd[1], STDOUT_FILENO);
+    close(pfd[1]);
+    int devnull = open("/dev/null", O_WRONLY);
+    if (devnull >= 0) {
+      dup2(devnull, STDERR_FILENO);
+      close(devnull);
+    }
+    char *const argv[] = {"git", "merge-base", (char *)rev, "HEAD", NULL};
+    execvp("git", argv);
+    _exit(127);
+  }
+  close(pfd[1]);
+  char buf[128] = "";
+  size_t used = 0;
+  while (used + 1 < sizeof(buf)) {
+    ssize_t r = read(pfd[0], buf + used, sizeof(buf) - 1 - used);
+    if (r > 0) used += (size_t)r;
+    else break;
+  }
+  buf[used] = '\0';
+  close(pfd[0]);
+  int st = 0;
+  while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+  if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) return false;
+#endif
+  size_t len = strlen(buf);
+  while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r' || buf[len - 1] == ' ' || buf[len - 1] == '\t')) {
+    buf[--len] = '\0';
+  }
+  if (len == 0 || len >= cap || !valid_git_rev(buf)) return false;
+  memcpy(out, buf, len + 1);
+  return true;
+}
+
 bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t err_cap) {
   if (!valid_git_rev(rev)) {
     snprintf(err, err_cap, "invalid git revision '%s'", rev ? rev : "");
     return false;
   }
   cfg->has_line_scope = true;
+
+  char mb_rev[128] = "";
+  const char *diff_rev = rev;
+  if (strstr(rev, "..") == NULL) {
+    if (!resolve_git_merge_base(rev, mb_rev, sizeof(mb_rev))) {
+      snprintf(err, err_cap,
+               "failed to resolve git merge-base between '%s' and HEAD (fetch full history or pass an explicit range such as '%s..HEAD')",
+               rev, rev);
+      return false;
+    }
+    diff_rev = mb_rev;
+  }
 
 #ifdef _WIN32
   char git_exe[TMT_MAX_PATH];
@@ -1163,7 +1344,7 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
   char cmdline[512];
   snprintf(cmdline, sizeof(cmdline),
            "git -c diff.noprefix=false -c diff.mnemonicPrefix=false -c core.quotepath=false diff --text --no-ext-diff --no-textconv --unified=0 --no-color %s -- *.fst",
-           rev);
+           diff_rev);
   STARTUPINFOA si;
   memset(&si, 0, sizeof(si));
   si.cb = sizeof(si);
@@ -1217,7 +1398,7 @@ bool tmt_load_git_diff_lines(tmt_config *cfg, const char *rev, char *err, size_t
     char *const argv[] = {"git", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false",
                           "-c", "core.quotepath=false",
                           "diff", "--text", "--no-ext-diff", "--no-textconv",
-                          "--unified=0", "--no-color", (char *)rev, "--", "*.fst", NULL};
+                          "--unified=0", "--no-color", (char *)diff_rev, "--", "*.fst", NULL};
     execvp("git", argv);
     _exit(127);
   }

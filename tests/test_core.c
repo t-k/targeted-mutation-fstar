@@ -3760,6 +3760,201 @@ static void test_v141_eta_and_scope_diagnostics(const char *tsv_path) {
   printf("PASS: PICT v141-eta-scope (%d rows + ETA range/makespan/formatting + --lines normalization)\n", rows);
 }
 
+static void test_v151_cross_check_fixes(const char *tsv_path) {
+  FILE *fp = fopen(tsv_path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  const char *ws = "build/test_v151_ws";
+  tmt_rm_rf(ws);
+  assert(tmt_mkdir_p("build/test_v151_ws/build"));
+  assert(tmt_mkdir_p("build/test_v151_ws/docs.local"));
+  assert(tmt_mkdir_p("build/test_v151_ws/src/build"));
+  assert(tmt_mkdir_p("build/test_v151_ws/src/docs.local"));
+  assert(tmt_mkdir_p("build/test_v151_ws/.fixtures"));
+  assert(tmt_mkdir_p("build/test_v151_ws/.git"));
+  assert(tmt_mkdir_p("build/test_v151_ws/src/dir[1]"));
+  assert(tmt_mkdir_p("build/test_v151_ws/src/dir1"));
+
+  assert(tmt_write_file("build/test_v151_ws/build/Skip.fst", "module Skip\nlet f (x: int) : bool = x > 0\n", 40));
+  assert(tmt_write_file("build/test_v151_ws/docs.local/SkipDoc.fst", "module SkipDoc\nlet f (x: int) : bool = x > 0\n", 45));
+  assert(tmt_write_file("build/test_v151_ws/src/build/Logic.fst", "module Logic\nlet f (x: int) : bool = x > 0\n", 43));
+  assert(tmt_write_file("build/test_v151_ws/src/docs.local/KeepDoc.fst", "module KeepDoc\nlet f (x: int) : bool = x > 0\n", 45));
+  assert(tmt_write_file("build/test_v151_ws/build/out.txt", "root-build-v1", 13));
+  assert(tmt_write_file("build/test_v151_ws/src/build/data.txt", "nested-build-v1", 15));
+  assert(tmt_write_file("build/test_v151_ws/.fixtures/expected.txt", "fixture-v1", 10));
+  assert(tmt_write_file("build/test_v151_ws/.git/info.txt", "git-v1", 6));
+#ifndef _WIN32
+  assert(tmt_write_file("build/test_v151_ws/src/Case?.fst", "module CaseQ\nlet f (x: int) : bool = x > 0\n", 43));
+#endif
+  assert(tmt_write_file("build/test_v151_ws/src/Case1.fst", "module Case1\nlet f (x: int) : bool = x > 0\n", 43));
+  assert(tmt_write_file("build/test_v151_ws/src/dir[1]/A.fst", "module A\nlet f (x: int) : bool = x > 0\n", 39));
+  assert(tmt_write_file("build/test_v151_ws/src/dir1/A.fst", "module B\nlet f (x: int) : bool = x > 0\n", 39));
+
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    char *cols[8];
+    int nc = 0;
+    char *p = line;
+    while (nc < 8 && p && *p) {
+      cols[nc++] = p;
+      char *tab = strchr(p, '\t');
+      if (tab) { *tab = '\0'; p = tab + 1; }
+      else {
+        size_t l = strlen(p);
+        while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r')) p[--l] = '\0';
+        break;
+      }
+    }
+    if (nc < 5) continue;
+    const char *dir_layout = cols[0];
+    const char *excl_pat = cols[1];
+    const char *cp_delta = cols[2];
+
+    /* A: directory discovery respects root-only build/docs.local skipping */
+    char files[16][TMT_MAX_PATH];
+    uint32_t fcnt = 0;
+    bool ov = false;
+    assert(tmt_collect_fst_files_in_root(ws, ws, files, &fcnt, 16, &ov, NULL));
+    bool found_root_build = false, found_nested_build = false;
+    bool found_root_docs = false, found_nested_docs = false;
+    for (uint32_t i = 0; i < fcnt; i++) {
+      if (strstr(files[i], "ws/build/Skip.fst")) found_root_build = true;
+      if (strstr(files[i], "src/build/Logic.fst")) found_nested_build = true;
+      if (strstr(files[i], "ws/docs.local/SkipDoc.fst")) found_root_docs = true;
+      if (strstr(files[i], "src/docs.local/KeepDoc.fst")) found_nested_docs = true;
+    }
+    if (strcmp(dir_layout, "root_build") == 0) assert(!found_root_build);
+    if (strcmp(dir_layout, "nested_src_build") == 0) assert(found_nested_build);
+    if (strcmp(dir_layout, "root_docs_local") == 0) assert(!found_root_docs);
+    if (strcmp(dir_layout, "nested_docs_local") == 0) assert(found_nested_docs);
+
+    /* B: workspace test-input hash includes .fixtures and nested src/build, skips .git and root build */
+    uint64_t h0 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), ws, NULL, NULL, NULL);
+    if (strcmp(cp_delta, "dot_fixture_edit") == 0) {
+      assert(tmt_write_file("build/test_v151_ws/.fixtures/expected.txt", "fixture-v2", 10));
+      uint64_t h1 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), ws, NULL, NULL, NULL);
+      assert(h1 != h0);
+      assert(tmt_write_file("build/test_v151_ws/.fixtures/expected.txt", "fixture-v1", 10));
+    } else if (strcmp(cp_delta, "nested_build_edit") == 0) {
+      assert(tmt_write_file("build/test_v151_ws/src/build/data.txt", "nested-build-v2", 15));
+      uint64_t h1 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), ws, NULL, NULL, NULL);
+      assert(h1 != h0);
+      assert(tmt_write_file("build/test_v151_ws/src/build/data.txt", "nested-build-v1", 15));
+    } else if (strcmp(dir_layout, "dot_git") == 0) {
+      assert(tmt_write_file("build/test_v151_ws/.git/info.txt", "git-v2", 6));
+      uint64_t h1 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), ws, NULL, NULL, NULL);
+      assert(h1 == h0);
+      assert(tmt_write_file("build/test_v151_ws/.git/info.txt", "git-v1", 6));
+    } else if (strcmp(dir_layout, "root_build") == 0) {
+      assert(tmt_write_file("build/test_v151_ws/build/out.txt", "root-build-v2", 13));
+      uint64_t h1 = tmt_hash_workspace_test_inputs(tmt_fnv1a64_init(), ws, NULL, NULL, NULL);
+      assert(h1 == h0);
+      assert(tmt_write_file("build/test_v151_ws/build/out.txt", "root-build-v1", 13));
+    }
+
+    /* E: literal existing path exclude must not expand glob metacharacters */
+    tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+    assert(cfg != NULL);
+    tmt_config_init(cfg);
+    snprintf(cfg->work_root, sizeof(cfg->work_root), "%s", ws);
+    if (strcmp(excl_pat, "literal_qmark_file") == 0) {
+#ifndef _WIN32
+      snprintf(cfg->exclude_patterns[0], TMT_MAX_PATH, "src/Case?.fst");
+      cfg->exclude_pattern_count = 1;
+      assert(tmt_path_excluded(cfg, "build/test_v151_ws/src/Case?.fst", "src/Case?.fst"));
+      assert(!tmt_path_excluded(cfg, "build/test_v151_ws/src/Case1.fst", "src/Case1.fst"));
+#endif
+    } else if (strcmp(excl_pat, "literal_dir") == 0 || strcmp(excl_pat, "literal_bracket_file") == 0) {
+      snprintf(cfg->exclude_patterns[0], TMT_MAX_PATH, "src/dir[1]");
+      cfg->exclude_pattern_count = 1;
+      assert(tmt_path_excluded(cfg, "build/test_v151_ws/src/dir[1]/A.fst", "src/dir[1]/A.fst"));
+      assert(!tmt_path_excluded(cfg, "build/test_v151_ws/src/dir1/A.fst", "src/dir1/A.fst"));
+    } else if (strcmp(excl_pat, "glob_star") == 0) {
+      snprintf(cfg->exclude_patterns[0], TMT_MAX_PATH, "src/Case*.fst");
+      cfg->exclude_pattern_count = 1;
+      assert(tmt_path_excluded(cfg, "build/test_v151_ws/src/Case1.fst", "src/Case1.fst"));
+    }
+    free(cfg);
+
+    rows++;
+  }
+  fclose(fp);
+  tmt_rm_rf(ws);
+  assert(rows >= 30);
+
+  /* Partial trace enrichment: never conclude UNREACHED or INPUT GAP from incomplete trace */
+  {
+    tmt_trace_entry pe;
+    memset(&pe, 0, sizeof(pe));
+    snprintf(pe.fst_file, sizeof(pe.fst_file), "src/Demo.fst");
+    pe.fst_line = 10;
+    pe.op = 4; /* >= */
+    pe.rhs_const = true;
+    pe.rhs_val = 10;
+    pe.partial = true;
+
+    /* Unreached site in partial trace must NOT set has_trace */
+    tmt_trial_result r_unr;
+    memset(&r_unr, 0, sizeof(r_unr));
+    snprintf(r_unr.mutant.file, sizeof(r_unr.mutant.file), "src/Demo.fst");
+    r_unr.mutant.cand.edit.line = 10;
+    r_unr.mutant.cand.rule_id = 1;
+    r_unr.mutant.cand.orig_kind = 4;
+    pe.eval_count = 0;
+    tmt_c_enrich_with_trace(&r_unr, &pe, 1);
+    assert(!r_unr.has_trace);
+
+    /* Reached without boundary in partial trace must NOT set has_witness (no false INPUT GAP) */
+    tmt_trial_result r_nobnd;
+    memset(&r_nobnd, 0, sizeof(r_nobnd));
+    r_nobnd.mutant = r_unr.mutant;
+    pe.eval_count = 1;
+    pe.has_above = true;
+    pe.min_above = 20;
+    tmt_c_enrich_with_trace(&r_nobnd, &pe, 1);
+    assert(r_nobnd.has_trace && r_nobnd.reached && !r_nobnd.diverged && !r_nobnd.has_witness);
+
+    /* Reached WITH boundary in partial trace still does NOT conclude ASSERTION GAP (sibling site may be missing) */
+    tmt_trial_result r_div;
+    memset(&r_div, 0, sizeof(r_div));
+    r_div.mutant = r_unr.mutant;
+    pe.has_eq = true;
+    tmt_c_enrich_with_trace(&r_div, &pe, 1);
+    assert(r_div.has_trace && r_div.reached && !r_div.diverged && !r_div.has_witness);
+
+    /* Non-partial trace with boundary DOES confirm ASSERTION GAP */
+    tmt_trial_result r_full;
+    memset(&r_full, 0, sizeof(r_full));
+    r_full.mutant = r_unr.mutant;
+    pe.partial = false;
+    tmt_c_enrich_with_trace(&r_full, &pe, 1);
+    assert(r_full.has_trace && r_full.reached && r_full.diverged);
+  }
+
+  /* Bare filename --exclude (no path separator or glob) preserves basename matching even if root file exists */
+  {
+    const char *ws2 = "build/test_v151_base_ws";
+    tmt_rm_rf(ws2);
+    assert(tmt_mkdir_p("build/test_v151_base_ws/src"));
+    assert(tmt_write_file("build/test_v151_base_ws/Foo.fst", "module Foo\n", 11));
+    assert(tmt_write_file("build/test_v151_base_ws/src/Foo.fst", "module SubFoo\n", 14));
+    tmt_config *cfg2 = (tmt_config *)calloc(1, sizeof(tmt_config));
+    assert(cfg2 != NULL);
+    tmt_config_init(cfg2);
+    snprintf(cfg2->work_root, sizeof(cfg2->work_root), "%s", ws2);
+    snprintf(cfg2->exclude_patterns[0], TMT_MAX_PATH, "Foo.fst");
+    cfg2->exclude_pattern_count = 1;
+    assert(tmt_path_excluded(cfg2, "build/test_v151_base_ws/Foo.fst", "Foo.fst"));
+    assert(tmt_path_excluded(cfg2, "build/test_v151_base_ws/src/Foo.fst", "src/Foo.fst"));
+    free(cfg2);
+    tmt_rm_rf(ws2);
+  }
+
+  printf("PASS: PICT v151-cross-check (%d rows + root-only skip + .fixtures hash + literal --exclude + partial trace)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -3786,6 +3981,7 @@ int main(int argc, char **argv) {
   test_v130_dogfood_fixes(argc >= 14 ? argv[13] : "verification/pict/v130-dogfood.tsv");
   test_v140_dogfood_fixes(argc >= 15 ? argv[14] : "verification/pict/v140-dogfood.tsv");
   test_v141_eta_and_scope_diagnostics(argc >= 16 ? argv[15] : "verification/pict/v141-eta-scope.tsv");
+  test_v151_cross_check_fixes(argc >= 17 ? argv[16] : "verification/pict/v151-cross-check.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

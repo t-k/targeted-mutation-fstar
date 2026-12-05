@@ -1,0 +1,6 @@
+# PICT model for v0.15.1 cross-check fixes (A, B, E, F, I, K, L, M)
+DirLayout: root_build, nested_src_build, root_docs_local, nested_docs_local, dot_fixtures, dot_git
+ExcludePattern: none, glob_star, literal_qmark_file, literal_bracket_file, literal_dir
+CheckpointDelta: same, dot_fixture_edit, nested_build_edit, tool_version_bump
+GitSinceMode: single_rev_diverged, range_two_dot, head_uncommitted
+SignalPath: none, c_probe_sigabrt, timeout_grace_interrupt, worker_reap_race

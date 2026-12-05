@@ -2462,4 +2462,261 @@ if os.name != "nt":
 print("PASS: Initial ETA display & unmatched scope diagnostics CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 17: v0.15.1 cross-check fixes (A, B, E, F, I, K, L) ==="
+python3 -c '
+import json, os, signal, subprocess, sys, time
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+repo_root = os.getcwd()
+ws = os.path.join(scratch, "v151_ws")
+os.makedirs(os.path.join(ws, "src", "build"), exist_ok=True)
+os.makedirs(os.path.join(ws, "build"), exist_ok=True)
+os.makedirs(os.path.join(ws, ".fixtures"), exist_ok=True)
+
+fake_ok_fstar = os.path.join(ws, "fake_ok_fstar.sh")
+with open(fake_ok_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fake_ok_fstar, 0o755)
+
+# A: nested src/build/Logic.fst must be discovered and copied to Layer 2 isolated workspace,
+# while root build/RootSkip.fst is still skipped.
+with open(os.path.join(ws, "src", "Empty.fst"), "w") as f:
+    f.write("module Empty\nlet id (x: int) : int = x\n")
+with open(os.path.join(ws, "src", "build", "Logic.fst"), "w") as f:
+    f.write("module Logic\nlet check (x: int) : bool = x >= 10\n")
+with open(os.path.join(ws, "src", "build", "helper.txt"), "w") as f:
+    f.write("ok\n")
+with open(os.path.join(ws, "build", "RootSkip.fst"), "w") as f:
+    f.write("module RootSkip\nlet bad (x: int) : bool = x >= 99\n")
+
+res_a_list = subprocess.run([bin_path, "list", "--format", "json", "src"], cwd=ws, capture_output=True, text=True)
+assert res_a_list.returncode == 0, res_a_list.stderr
+a_files = {c["file"] for c in json.loads(res_a_list.stdout)["candidates"]}
+assert any("src/build/Logic.fst" in f for f in a_files), a_files
+
+res_a_root = subprocess.run([bin_path, "list", "--format", "json", "."], cwd=ws, capture_output=True, text=True)
+assert res_a_root.returncode == 0, res_a_root.stderr
+a_root_files = {c["file"] for c in json.loads(res_a_root.stdout)["candidates"]}
+assert any("src/build/Logic.fst" in f for f in a_root_files), a_root_files
+assert not any("RootSkip.fst" in f for f in a_root_files), a_root_files
+
+# Layer 2 isolated workspace copy must include src/build/helper.txt even when mutating src/build/Logic.fst or another file
+with open(os.path.join(ws, "src", "Other.fst"), "w") as f:
+    f.write("module Other\nlet chk (x: int) : bool = x >= 5\n")
+res_a_l2 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--test-cmd", "test -f src/build/helper.txt",
+    "-j", "1", "src/Other.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_a_l2.returncode == 0, (res_a_l2.returncode, res_a_l2.stderr, res_a_l2.stdout)
+d_a_l2 = json.loads(res_a_l2.stdout)
+assert d_a_l2["evaluation"] == "complete" and d_a_l2["summary"]["survived"] >= 1, d_a_l2
+
+# B: editing .fixtures/expected.txt must invalidate checkpoint even with identical --test-cmd
+cp_file = os.path.join(ws, "v151.ckpt.jsonl")
+with open(os.path.join(ws, ".fixtures", "expected.txt"), "w") as f:
+    f.write("pass-v1\n")
+res_b1 = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+    "--test-cmd", "grep -q pass .fixtures/expected.txt",
+    "--checkpoint", cp_file, "-j", "1", "src/Other.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_b1.returncode == 0, res_b1.stderr
+d_b1 = json.loads(res_b1.stdout)
+assert d_b1["summary"]["survived"] >= 1, d_b1
+
+with open(os.path.join(ws, ".fixtures", "expected.txt"), "w") as f:
+    f.write("pass-v2\n")
+res_b2 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar,
+    "--test-cmd", "grep -q pass .fixtures/expected.txt",
+    "--checkpoint", cp_file, "-j", "1", "src/Other.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_b2.returncode == 0, res_b2.stderr
+assert "from a different context" in res_b2.stderr, res_b2.stderr
+
+# E: POSIX literal --exclude with ? or backslash must not exclude distinct files
+if os.name != "nt":
+    ex_dir = os.path.join(ws, "ex_src")
+    os.makedirs(os.path.join(ex_dir, "a"), exist_ok=True)
+    with open(os.path.join(ex_dir, "Case?.fst"), "w") as f:
+        f.write("module CaseQ\nlet f (x: int) : bool = x >= 1\n")
+    with open(os.path.join(ex_dir, "Case1.fst"), "w") as f:
+        f.write("module Case1\nlet g (x: int) : bool = x >= 2\n")
+    with open(os.path.join(ex_dir, "a", "b.fst"), "w") as f:
+        f.write("module SlashB\nlet h (x: int) : bool = x >= 3\n")
+    with open(os.path.join(ex_dir, "a\\b.fst"), "w") as f:
+        f.write("module BackslashB\nlet k (x: int) : bool = x >= 4\n")
+    res_e = subprocess.run([
+        bin_path, "list", "--format", "json",
+        "--exclude", "ex_src/Case?.fst",
+        "--exclude", "ex_src/a\\b.fst",
+        "ex_src"
+    ], cwd=ws, capture_output=True, text=True)
+    assert res_e.returncode == 0, res_e.stderr
+    e_files = {c["file"] for c in json.loads(res_e.stdout)["candidates"]}
+    assert any("Case1.fst" in f for f in e_files) and not any("Case?.fst" in f for f in e_files), e_files
+    assert any("a/b.fst" in f for f in e_files) and not any("a\\b.fst" in f for f in e_files), e_files
+
+# I: POSIX C probe flushes observations across multiple TUs on SIGABRT;
+# partial trace recovers confirmed assertion_gap (diverged) without misclassifying unreached/input_gap
+if os.name != "nt":
+    probe_tu1 = os.path.join(ws, "sig_probe_tu1.c")
+    probe_tu2 = os.path.join(ws, "sig_probe_tu2.c")
+    probe_bin = os.path.join(ws, "sig_probe")
+    with open(probe_tu1, "w") as f:
+        f.write(
+            "#define _POSIX_C_SOURCE 200809L\n"
+            "#include \"tmt_c_probe.h\"\n"
+            "void record_tu1(void) {\n"
+            "  /* Boundary value 5 == 5 observed -> divergence confirmed */\n"
+            "  (void)tmt_probe_cmp_loc(0, \"src/Other.fst\", 2, 4, 5, 5);\n"
+            "}\n"
+        )
+    with open(probe_tu2, "w") as f:
+        f.write(
+            "#define _POSIX_C_SOURCE 200809L\n"
+            "#include <signal.h>\n"
+            "#include \"tmt_c_probe.h\"\n"
+            "extern void record_tu1(void);\n"
+            "int main(void) {\n"
+            "  record_tu1();\n"
+            "  /* Non-boundary value 20 > 10 observed -> must NOT become input_gap on partial trace */\n"
+            "  (void)tmt_probe_cmp_loc(1, \"src/build/Logic.fst\", 2, 4, 20, 10);\n"
+            "  raise(SIGABRT);\n"
+            "  return 0;\n"
+            "}\n"
+        )
+    cc = os.environ.get("CC", "cc")
+    res_cc = subprocess.run([
+        cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+        "-I", os.path.join(repo_root, "src", "runtime"),
+        probe_tu1, probe_tu2, "-o", probe_bin
+    ], capture_output=True, text=True)
+    assert res_cc.returncode == 0, res_cc.stderr
+    res_i = subprocess.run([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+        "--only-rule", "infix-cmp-boundary/v1",
+        "--test-cmd", "true",
+        "--c-file", probe_tu2, "--c-test-cmd", probe_bin,
+        "-j", "1", "src/Other.fst", "src/build/Logic.fst"
+    ], cwd=ws, capture_output=True, text=True)
+    assert res_i.returncode == 0, res_i.stderr
+    d_i = json.loads(res_i.stdout)
+    assert d_i.get("traceBaselineFailed") is True, d_i
+    assert "recovered 2 trace site(s)" in d_i.get("traceWarning", ""), d_i
+    assert d_i["summary"]["survived"] == 2, d_i
+    assert d_i["summary"]["assertionGap"] == 0, d_i
+    assert d_i["summary"]["inputGap"] == 0, d_i
+    assert d_i["summary"]["unreached"] == 0, d_i
+
+    # I2: even when --c-test-cmd masks child SIGABRT with `|| true` (exit 0),
+    # #PARTIAL marker keeps trace partial, sets traceBaselineFailed, and suppresses checkpoint save
+    cp_partial = os.path.join(ws, "partial_trace.ckpt.jsonl")
+    res_i2 = subprocess.run([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+        "--only-rule", "infix-cmp-boundary/v1",
+        "--test-cmd", "true",
+        "--c-file", probe_tu2, "--c-test-cmd", f"{probe_bin} || true",
+        "--checkpoint", cp_partial,
+        "-j", "1", "src/Other.fst", "src/build/Logic.fst"
+    ], cwd=ws, capture_output=True, text=True)
+    assert res_i2.returncode == 0, res_i2.stderr
+    d_i2 = json.loads(res_i2.stdout)
+    assert d_i2.get("traceBaselineFailed") is True, d_i2
+    assert "incomplete trace" in d_i2.get("traceWarning", ""), d_i2
+    assert d_i2["summary"]["survived"] == 2, d_i2
+    assert d_i2["summary"]["assertionGap"] == 0 and d_i2["summary"]["inputGap"] == 0, d_i2
+    assert not os.path.exists(cp_partial) or os.path.getsize(cp_partial) == 0, "partial trace must not persist checkpoint"
+
+# K: --since resolves merge-base so a PR line also changed identically on main is still included
+git_ws = os.path.join(ws, "git_mb")
+os.makedirs(git_ws, exist_ok=True)
+def git_run(*args):
+    r = subprocess.run(["git", *args], cwd=git_ws, capture_output=True, text=True)
+    assert r.returncode == 0, (args, r.stderr)
+    return r.stdout.strip()
+git_run("init", "-b", "main")
+git_run("config", "user.email", "test@example.com")
+git_run("config", "user.name", "Test")
+git_run("config", "commit.gpgsign", "false")
+with open(os.path.join(git_ws, "M.fst"), "w") as f:
+    f.write("module M\nlet f (x: int) : bool = x >= 10\n")
+git_run("add", "M.fst")
+git_run("commit", "-m", "base")
+git_run("checkout", "-b", "pr")
+with open(os.path.join(git_ws, "M.fst"), "w") as f:
+    f.write("module M\nlet f (x: int) : bool = x >= 20\n")
+git_run("add", "M.fst")
+git_run("commit", "-m", "pr change")
+git_run("checkout", "main")
+with open(os.path.join(git_ws, "M.fst"), "w") as f:
+    f.write("module M\nlet f (x: int) : bool = x >= 20\n")
+git_run("add", "M.fst")
+git_run("commit", "-m", "same change on main")
+git_run("checkout", "pr")
+res_k = subprocess.run([
+    bin_path, "list", "--format", "json", "--since", "main", "M.fst"
+], cwd=git_ws, capture_output=True, text=True)
+assert res_k.returncode == 0, res_k.stderr
+d_k = json.loads(res_k.stdout)
+assert d_k["count"] > 0, d_k
+
+# K2: unrelated history (no merge-base) for single-revision --since must fail explicitly, not silently diff
+git_run("checkout", "--orphan", "unrelated")
+with open(os.path.join(git_ws, "M.fst"), "w") as f:
+    f.write("module M\nlet f (x: int) : bool = x >= 20\n")
+git_run("add", "M.fst")
+git_run("commit", "-m", "orphan")
+res_k_fail = subprocess.run([
+    bin_path, "list", "--format", "json", "--since", "main", "M.fst"
+], cwd=git_ws, capture_output=True, text=True)
+assert res_k_fail.returncode == 1 and "merge-base" in res_k_fail.stderr, (res_k_fail.returncode, res_k_fail.stderr)
+
+# L: interrupting during a long --kill-grace timeout cleanup must emit partial report promptly (<10s, not 60s)
+if os.name != "nt":
+    stubborn_cmd = "trap \"\" TERM; if [ -f \"$TMT_MUTANT_FILE\" ]; then sleep 60; fi; exit 0"
+    t0 = time.monotonic()
+    proc = subprocess.Popen([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
+        "--test-cmd", stubborn_cmd,
+        "--timeout", "1", "--kill-grace", "60",
+        "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "src/Other.fst"
+    ], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    # Wait until baseline passes and the mutant enters its 1s timeout + 60s kill-grace window
+    time.sleep(2.2)
+    proc.send_signal(signal.SIGTERM)
+    out_l, err_l = proc.communicate(timeout=15)
+    elapsed_l = time.monotonic() - t0
+    assert elapsed_l < 12.0, f"expected prompt interrupt during long kill-grace, took {elapsed_l:.1f}s"
+    d_l = json.loads(out_l)
+    assert d_l.get("evaluation") == "incomplete" and "interrupted" in d_l.get("gate", {}).get("reasons", []), (d_l, err_l)
+
+# F: parallel -j 2 interrupt cleanly emits interrupted report
+if os.name != "nt":
+    slow_fstar = os.path.join(ws, "slow_fstar.sh")
+    with open(slow_fstar, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            "for a in \"$@\"; do\n"
+            "  if [ \"$a\" = \"--cache_checked_modules\" ] || [ \"$a\" = \"--dep\" ]; then exit 0; fi\n"
+            "done\n"
+            "sleep 0.3\n"
+            "exit 0\n"
+        )
+    os.chmod(slow_fstar, 0o755)
+    proc_f = subprocess.Popen([
+        bin_path, "analyze", "--quiet", "--format", "json", "--fstar", slow_fstar,
+        "-j", "2", "src/Other.fst", "src/build/Logic.fst"
+    ], cwd=ws, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    time.sleep(0.35)
+    proc_f.send_signal(signal.SIGTERM)
+    out_f, err_f = proc_f.communicate(timeout=15)
+    d_f = json.loads(out_f)
+    assert d_f.get("evaluation") == "incomplete" and "interrupted" in d_f.get("gate", {}).get("reasons", []), (d_f, err_f)
+
+print("PASS: v0.15.1 cross-check fixes (A, B, E, F, I, K, L)")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

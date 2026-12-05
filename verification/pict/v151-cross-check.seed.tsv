@@ -1,0 +1,8 @@
+DirLayout	ExcludePattern	CheckpointDelta	GitSinceMode	SignalPath
+nested_src_build	none	nested_build_edit	single_rev_diverged	none
+root_build	none	same	head_uncommitted	none
+dot_fixtures	none	dot_fixture_edit	single_rev_diverged	none
+dot_git	glob_star	tool_version_bump	range_two_dot	none
+nested_docs_local	literal_qmark_file	same	single_rev_diverged	c_probe_sigabrt
+root_docs_local	literal_bracket_file	same	head_uncommitted	timeout_grace_interrupt
+nested_src_build	literal_dir	tool_version_bump	single_rev_diverged	worker_reap_race

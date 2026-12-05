@@ -694,13 +694,13 @@ int main(int argc, char **argv) {
   tmt_collect_stats collect_stats;
   memset(&collect_stats, 0, sizeof(collect_stats));
   if (cfg.target_count == 0) {
-    tmt_collect_fst_files_ex(".", files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats);
+    tmt_collect_fst_files_in_root(cfg.work_root, ".", files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats);
   } else {
     for (uint32_t i = 0; i < cfg.target_count; i++) {
       uint32_t before_cnt = file_count;
       tmt_collect_stats ts;
       memset(&ts, 0, sizeof(ts));
-      if (!tmt_collect_fst_files_ex(cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow, &ts)) {
+      if (!tmt_collect_fst_files_in_root(cfg.work_root, cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow, &ts)) {
         fprintf(stderr, "error: cannot access target '%s'\n", cfg.targets[i]);
         free(files);
         return 1;
@@ -1244,9 +1244,10 @@ int main(int argc, char **argv) {
     ph = tmt_fnv1a64_update(ph, ipath, strlen(ipath));
     ph = tmt_fnv1a64_update(ph, "\0", 1);
   }
-  char pcfg_bits[96];
+  char pcfg_bits[128];
   int pcbl = snprintf(pcfg_bits, sizeof(pcfg_bits),
-                      cfg.audit_ignores ? "v6p-audit:%u:%u:%d:%d:%d:%d" : "v5p:%u:%u:%d:%d:%d:%d",
+                      cfg.audit_ignores ? "v7p-audit:%s:%u:%u:%d:%d:%d:%d" : "v7p:%s:%u:%u:%d:%d:%d:%d",
+                      TMT_VERSION,
                       cfg.z3rlimit, cfg.timeout_sec,
                       cfg.fast_fn ? 1 : 0, cfg.no_fast_stage ? 1 : 0,
                       cfg.full_mutators ? 1 : 0, cfg.check_dependents ? 1 : 0);
@@ -2017,73 +2018,99 @@ int main(int argc, char **argv) {
             struct timespec ts = {0, 5000000};
             nanosleep(&ts, NULL);
           }
+          if (done_pid > 0) {
+            /* Always retire a reaped worker slot before interrupt cleanup can signal its PGID. */
+            for (uint32_t w = 0; w < workers; w++) {
+              if (slots[w].active && slots[w].pid == done_pid) {
+                tmt_trial_result tr;
+                memset(&tr, 0, sizeof(tr));
+                ssize_t rd = read(slots[w].pipe_fd, &tr, sizeof(tr));
+                close(slots[w].pipe_fd);
+                slots[w].active = false;
+                active_workers--;
+                size_t idx = slots[w].mutant_idx;
+                if (rd == (ssize_t)sizeof(tr)) {
+                  results.items[idx] = tr;
+                  if (tr.sampled_prior_killed) report_meta.sampled_prior_killed++;
+                  if (tr.prior_disagreed) report_meta.sampled_prior_disagreed++;
+                  if (tr.infra_error) {
+                    any_infra_error = true;
+                    fprintf(stderr, "\nerror: infrastructure failure on %s (%s:%u): %s\n",
+                            mutants[idx].finding_id, mutants[idx].file, mutants[idx].cand.edit.line,
+                            tr.detail[0] ? tr.detail : "unknown error");
+                  }
+                  if (!results.items[idx].infra_error && allow_checkpoint_write && cfg.checkpoint_path[0]) {
+                    tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx]);
+                  }
+                  apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
+                                       &report_meta.baseline_mismatched, cfg.quiet);
+                  completed++;
+                  evaluated_count++;
+                  if (!cfg.quiet) {
+                    emit_progress(completed, mutant_count,
+                                  tmt_verdict_name(results.items[idx].verdict), eval_start_ms);
+                  }
+                } else if (g_tmt_interrupted != 0) {
+                  results.items[idx].mutant = mutants[idx];
+                  results.items[idx].unevaluated = true;
+                  report_meta.unevaluated_count++;
+                } else {
+                  memset(&results.items[idx], 0, sizeof(results.items[idx]));
+                  results.items[idx].mutant = mutants[idx];
+                  results.items[idx].verdict = 7;
+                  results.items[idx].infra_error = true;
+                  if (WIFSIGNALED(status)) {
+                    snprintf(results.items[idx].detail, sizeof(results.items[idx].detail),
+                             "worker process killed by signal %d", WTERMSIG(status));
+                  } else if (WIFEXITED(status)) {
+                    snprintf(results.items[idx].detail, sizeof(results.items[idx].detail),
+                             "worker process exited unexpectedly with code %d", WEXITSTATUS(status));
+                  } else {
+                    snprintf(results.items[idx].detail, sizeof(results.items[idx].detail),
+                             "worker process terminated abnormally");
+                  }
+                  any_infra_error = true;
+                  fprintf(stderr, "\nerror: infrastructure failure on %s (%s:%u): %s\n",
+                          mutants[idx].finding_id, mutants[idx].file, mutants[idx].cand.edit.line,
+                          results.items[idx].detail);
+                  apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
+                                       &report_meta.baseline_mismatched, cfg.quiet);
+                  completed++;
+                  evaluated_count++;
+                  if (!cfg.quiet) {
+                    emit_progress(completed, mutant_count,
+                                  tmt_verdict_name(results.items[idx].verdict), eval_start_ms);
+                  }
+                }
+                break;
+              }
+            }
+          }
           if (g_tmt_interrupted != 0) break;
           if (done_pid < 0) {
             if (errno == EINTR) continue;
             any_infra_error = true;
             break;
           }
-          for (uint32_t w = 0; w < workers; w++) {
-            if (slots[w].active && slots[w].pid == done_pid) {
-              tmt_trial_result tr;
-              memset(&tr, 0, sizeof(tr));
-              ssize_t rd = read(slots[w].pipe_fd, &tr, sizeof(tr));
-              close(slots[w].pipe_fd);
-              slots[w].active = false;
-              active_workers--;
-              size_t idx = slots[w].mutant_idx;
-              if (rd == (ssize_t)sizeof(tr)) {
-                results.items[idx] = tr;
-                if (tr.sampled_prior_killed) report_meta.sampled_prior_killed++;
-                if (tr.prior_disagreed) report_meta.sampled_prior_disagreed++;
-                if (tr.infra_error) {
-                  any_infra_error = true;
-                  fprintf(stderr, "\nerror: infrastructure failure on %s (%s:%u): %s\n",
-                          mutants[idx].finding_id, mutants[idx].file, mutants[idx].cand.edit.line,
-                          tr.detail[0] ? tr.detail : "unknown error");
-                }
-              } else {
-                memset(&results.items[idx], 0, sizeof(results.items[idx]));
-                results.items[idx].mutant = mutants[idx];
-                results.items[idx].verdict = 7;
-                results.items[idx].infra_error = true;
-                if (WIFSIGNALED(status)) {
-                  snprintf(results.items[idx].detail, sizeof(results.items[idx].detail),
-                           "worker process killed by signal %d", WTERMSIG(status));
-                } else if (WIFEXITED(status)) {
-                  snprintf(results.items[idx].detail, sizeof(results.items[idx].detail),
-                           "worker process exited unexpectedly with code %d", WEXITSTATUS(status));
-                } else {
-                  snprintf(results.items[idx].detail, sizeof(results.items[idx].detail),
-                           "worker process terminated abnormally");
-                }
-                any_infra_error = true;
-                fprintf(stderr, "\nerror: infrastructure failure on %s (%s:%u): %s\n",
-                        mutants[idx].finding_id, mutants[idx].file, mutants[idx].cand.edit.line,
-                        results.items[idx].detail);
-              }
-              if (!results.items[idx].infra_error && allow_checkpoint_write && cfg.checkpoint_path[0]) {
-                tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx]);
-              }
-              apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
-                                   &report_meta.baseline_mismatched, cfg.quiet);
-              completed++;
-              evaluated_count++;
-              if (!cfg.quiet) {
-                emit_progress(completed, mutant_count,
-                              tmt_verdict_name(results.items[idx].verdict), eval_start_ms);
-              }
-              break;
-            }
-          }
         }
 
         if (g_tmt_interrupted != 0) {
           interrupted_sig = (int)g_tmt_interrupted;
           for (uint32_t w = 0; w < workers; w++) {
-            if (slots[w].active) {
-              kill(-slots[w].pid, SIGTERM);
+            if (!slots[w].active) continue;
+            int st = 0;
+            pid_t wp = waitpid(slots[w].pid, &st, WNOHANG);
+            if (wp == slots[w].pid || (wp < 0 && errno != EINTR)) {
+              close(slots[w].pipe_fd);
+              size_t idx = slots[w].mutant_idx;
+              results.items[idx].mutant = mutants[idx];
+              results.items[idx].unevaluated = true;
+              report_meta.unevaluated_count++;
+              slots[w].active = false;
+              active_workers--;
+              continue;
             }
+            kill(-slots[w].pid, SIGTERM);
           }
           uint32_t wait_grace = (cfg.kill_grace_sec < 2 ? cfg.kill_grace_sec : 2) + 1;
           double grace_end = tmt_now_ms() + (double)wait_grace * 1000.0;
