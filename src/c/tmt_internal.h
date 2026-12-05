@@ -455,6 +455,19 @@ void tmt_wt_snapshot_reconcile(const tmt_wt_snapshot *before, bool clean_created
                                tmt_wt_diff_report *out);
 void tmt_wt_emit_diagnostics(const tmt_wt_diff_report *diff, bool clean_created,
                              bool quiet, FILE *err_out);
+void tmt_format_duration_eta(double sec, char *out, size_t cap);
+void tmt_format_eta_label(double min_sec, double max_sec, char *out, size_t cap);
+bool tmt_estimate_initial_eta_range(size_t proof_trials,
+                                    size_t l2_only_trials,
+                                    double total_proof_work_sec,
+                                    double max_proof_trial_sec,
+                                    bool has_fstar_baseline,
+                                    double l2_base_sec,
+                                    bool has_l2_baseline,
+                                    uint32_t workers,
+                                    double *min_est_sec_out,
+                                    double *max_est_sec_out);
+bool tmt_line_file_matches(const char *candidate_path, const char *filter_file);
 
 /* config.c */
 void tmt_config_init(tmt_config *cfg);

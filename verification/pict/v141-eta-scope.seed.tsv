@@ -1,0 +1,9 @@
+EtaMode	DurationBucket	Workers	Quiet	ScopeDiag
+fstar_only	sub_minute	single	off	valid_match
+fstar_only	minute_boundary	parallel	off	valid_match
+fstar_multi_file	minutes	clamped	off	dot_slash_lines
+retest_l2_only	hour_boundary	parallel	off	valid_match
+cache_dir_no_base	hours	single	off	unmatched_lines
+zero_to_run	sub_minute	single	on	missing_target
+fstar_only	sub_minute	single	off	empty_dir_single
+fstar_only	sub_minute	single	off	mixed_empty_dir

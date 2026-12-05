@@ -473,7 +473,7 @@ static bool parse_line_filter(const char *arg, tmt_line_filter *out) {
   const char *colon = strrchr(arg, ':');
   if (!colon || colon == arg) return false;
   size_t flen = (size_t)(colon - arg);
-  if (flen >= sizeof(out->file)) flen = sizeof(out->file) - 1;
+  if (flen >= sizeof(out->file)) return false;
   memcpy(out->file, arg, flen);
   out->file[flen] = '\0';
 
@@ -998,12 +998,7 @@ bool tmt_line_selected(const tmt_config *cfg, const char *file, uint32_t line) {
   if (cfg->line_filter_count == 0) return false;
   for (uint32_t i = 0; i < cfg->line_filter_count; i++) {
     const tmt_line_filter *lf = &cfg->line_filters[i];
-    size_t flen = strlen(file);
-    size_t lflen = strlen(lf->file);
-    bool match = (strcmp(file, lf->file) == 0) ||
-                 (flen > lflen && file[flen - lflen - 1] == '/' &&
-                  strcmp(file + flen - lflen, lf->file) == 0);
-    if (match && line >= lf->start_line && line <= lf->end_line) return true;
+    if (tmt_line_file_matches(file, lf->file) && line >= lf->start_line && line <= lf->end_line) return true;
   }
   return false;
 }

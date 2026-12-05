@@ -2259,4 +2259,207 @@ assert not os.path.exists(ext_marker), "git external diff must be suppressed by 
 print("PASS: v0.14.0 cross-language dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
 
+echo "=== CLI Test 16: Initial ETA display & unmatched scope diagnostics ==="
+python3 -c '
+import json, os, re, shutil, subprocess, sys
+
+bin_path = os.path.abspath(sys.argv[1])
+scratch = os.path.abspath(sys.argv[2])
+ws = os.path.join(scratch, "v141_ws")
+if os.path.exists(ws):
+    shutil.rmtree(ws)
+os.makedirs(ws, exist_ok=True)
+
+demo_fst = os.path.join(ws, "Demo.fst")
+with open(demo_fst, "w") as f:
+    f.write("module Demo\nlet ok (x: int) : bool = x >= 10 && x <= 20\n")
+
+slow_fstar = os.path.join(scratch, "slow_fstar_v141.sh")
+with open(slow_fstar, "w") as f:
+    f.write("#!/bin/sh\nsleep 0.25\nexit 0\n")
+os.chmod(slow_fstar, 0o755)
+
+fast_fstar = os.path.join(scratch, "fast_fstar_v141.sh")
+with open(fast_fstar, "w") as f:
+    f.write("#!/bin/sh\nexit 0\n")
+os.chmod(fast_fstar, 0o755)
+
+# 1. Non-quiet analyze prints initial ETA on stderr and scales with concurrency (-j 1 vs -j 2)
+res_j1 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", slow_fstar, "-j", "1", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_j1.returncode == 0, res_j1.stderr
+m1 = re.search(r"with 1 worker\(s\) \(est\. ~([0-9]+\.[0-9]+)s\)\.\.\.", res_j1.stderr)
+assert m1, f"expected initial ETA in stderr, got: {res_j1.stderr}"
+eta1 = float(m1.group(1))
+assert eta1 >= 0.5, (eta1, res_j1.stderr)
+
+res_j2 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", slow_fstar, "-j", "2", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_j2.returncode == 0, res_j2.stderr
+m2 = re.search(r"with 2 worker\(s\) \(est\. ~([0-9]+\.[0-9]+)s\)\.\.\.", res_j2.stderr)
+assert m2, f"expected initial ETA with 2 workers in stderr, got: {res_j2.stderr}"
+eta2 = float(m2.group(1))
+assert eta2 < eta1 * 0.75, (eta1, eta2, res_j1.stderr, res_j2.stderr)
+
+# 2. -q / --quiet suppresses initial ETA and progress output
+res_q = subprocess.run([
+    bin_path, "analyze", "-q", "--format", "json", "--fstar", fast_fstar, "-j", "1", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_q.returncode == 0, res_q.stderr
+assert "est. ~" not in res_q.stderr and "Evaluating " not in res_q.stderr, res_q.stderr
+
+# 3. --cache-dir skips F* baseline, so no fabricated ETA is printed
+cache_dir = os.path.join(ws, "prebuilt_cache")
+os.makedirs(cache_dir, exist_ok=True)
+res_cd = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "--cache-dir", cache_dir, "-j", "1", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_cd.returncode == 0, res_cd.stderr
+assert "Evaluating " in res_cd.stderr and "est. ~" not in res_cd.stderr, res_cd.stderr
+
+# 4. Full checkpoint reuse (0 to run) omits ETA; --retest with Layer 2 --test-cmd shows L2-based ETA
+cp_path = os.path.join(scratch, "cp_v141.jsonl")
+if os.path.exists(cp_path):
+    os.remove(cp_path)
+res_cp1 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
+    "--checkpoint", cp_path, "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_cp1.returncode == 0, res_cp1.stderr
+assert "est. ~" in res_cp1.stderr, res_cp1.stderr
+
+res_cp2 = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
+    "--checkpoint", cp_path, "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_cp2.returncode == 0, res_cp2.stderr
+assert "0 to run" in res_cp2.stderr and "est. ~" not in res_cp2.stderr, res_cp2.stderr
+
+res_retest = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", "/nonexistent/fstar_must_not_run", "-j", "1",
+    "--checkpoint", cp_path, "--retest", "--test-cmd", "sleep 0.1", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_retest.returncode == 0, res_retest.stderr
+assert re.search(r"with 1 worker\(s\) \(est\. ~[0-9]+\.[0-9]+s\)\.\.\.", res_retest.stderr), res_retest.stderr
+
+# 4b. Normal proof + --test-cmd run displays min..max ETA range reflecting Layer 2 cost
+res_l2_range = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
+    "--test-cmd", "sleep 0.2", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_l2_range.returncode == 0, res_l2_range.stderr
+m_rng = re.search(r"with 1 worker\(s\) \(est\. ~([0-9]+\.[0-9]+)s\.\.([0-9]+\.[0-9]+)s\)\.\.\.", res_l2_range.stderr)
+assert m_rng, f"expected min..max ETA range with --test-cmd, got: {res_l2_range.stderr}"
+assert float(m_rng.group(2)) > float(m_rng.group(1)), (m_rng.groups(), res_l2_range.stderr)
+
+# 5. Unmatched target path / empty directory / --lines diagnostics (including end_line overflow and POSIX backslash distinction)
+res_missing = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "NoSuchFile.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_missing.returncode == 1 and "cannot access target" in res_missing.stderr, (res_missing.returncode, res_missing.stderr)
+
+empty_dir = os.path.join(ws, "empty_sub")
+os.makedirs(empty_dir, exist_ok=True)
+res_empty = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "empty_sub"
+], cwd=ws, capture_output=True, text=True)
+assert res_empty.returncode == 1 and "no .fst files found" in res_empty.stderr, (res_empty.returncode, res_empty.stderr)
+
+fsti_only_dir = os.path.join(ws, "fsti_sub")
+os.makedirs(fsti_only_dir, exist_ok=True)
+with open(os.path.join(fsti_only_dir, "Spec.fsti"), "w") as f:
+    f.write("module Spec\nval f : int -> int\n")
+res_mix_dir = subprocess.run([
+    bin_path, "list", "Demo.fst", "empty_sub", "fsti_sub"
+], cwd=ws, capture_output=True, text=True)
+assert res_mix_dir.returncode == 0, res_mix_dir.stderr
+assert "warning: target \x27empty_sub\x27 skipped (no .fst files found)" in res_mix_dir.stderr, res_mix_dir.stderr
+assert "warning: target \x27fsti_sub\x27 skipped (found 1 .fsti interface file" in res_mix_dir.stderr, res_mix_dir.stderr
+
+res_bad_lines = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "--lines", "Typo.fst:1-5", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_bad_lines.returncode == 1 and "did not match any target .fst file" in res_bad_lines.stderr, (res_bad_lines.returncode, res_bad_lines.stderr)
+
+res_end_ovf = subprocess.run([
+    bin_path, "list", "--lines", "Demo.fst:1-999", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_end_ovf.returncode == 1 and "exceeds file length" in res_end_ovf.stderr, (res_end_ovf.returncode, res_end_ovf.stderr)
+
+res_exact_end = subprocess.run([
+    bin_path, "list", "--format", "json", "--lines", "Demo.fst:1-2", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_exact_end.returncode == 0 and json.loads(res_exact_end.stdout)["count"] > 0, (res_exact_end.returncode, res_exact_end.stderr)
+
+# Trailing newline must NOT create a phantom line 3; empty file has 0 lines
+res_phantom_line = subprocess.run([
+    bin_path, "list", "--lines", "Demo.fst:3", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_phantom_line.returncode == 1 and "exceeds file length (2 lines)" in res_phantom_line.stderr, (res_phantom_line.returncode, res_phantom_line.stderr)
+res_phantom_end = subprocess.run([
+    bin_path, "list", "--lines", "Demo.fst:1-3", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_phantom_end.returncode == 1 and "exceeds file length (2 lines)" in res_phantom_end.stderr, (res_phantom_end.returncode, res_phantom_end.stderr)
+
+empty_fst = os.path.join(ws, "Empty.fst")
+with open(empty_fst, "w") as f:
+    f.write("")
+res_empty_line = subprocess.run([
+    bin_path, "list", "--lines", "Empty.fst:1", "Empty.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_empty_line.returncode == 1 and "exceeds file length (0 lines)" in res_empty_line.stderr, (res_empty_line.returncode, res_empty_line.stderr)
+
+# Overlong --lines file path (>= 1024 bytes) must be rejected instead of truncated
+overlong_lines = ("./" * 510) + "Demo.fst.extra:2"
+res_overlong = subprocess.run([
+    bin_path, "list", "--lines", overlong_lines, "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_overlong.returncode == 1 and "invalid --lines" in res_overlong.stderr, (res_overlong.returncode, res_overlong.stderr)
+
+# Same basename in two dirs with different line counts: range exceeding the shorter file must fail
+dir_short = os.path.join(ws, "d_short")
+dir_long = os.path.join(ws, "d_long")
+os.makedirs(dir_short, exist_ok=True)
+os.makedirs(dir_long, exist_ok=True)
+with open(os.path.join(dir_short, "Same.fst"), "w") as f:
+    f.write("module Same\nlet f (x: int) : bool = x >= 1\n")
+with open(os.path.join(dir_long, "Same.fst"), "w") as f:
+    f.write("module Same\nlet f (x: int) : bool = x >= 1\nlet g (x: int) : bool = x <= 2\nlet h (x: int) : bool = x > 0\n")
+res_dup_ovf = subprocess.run([
+    bin_path, "list", "--lines", "Same.fst:1-4", "d_short/Same.fst", "d_long/Same.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_dup_ovf.returncode == 1 and "exceeds file length (2 lines)" in res_dup_ovf.stderr, (res_dup_ovf.returncode, res_dup_ovf.stderr)
+
+res_dot_lines = subprocess.run([
+    bin_path, "list", "--format", "json", "--lines", "./Demo.fst:2", "Demo.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_dot_lines.returncode == 0, res_dot_lines.stderr
+assert json.loads(res_dot_lines.stdout)["count"] > 0, res_dot_lines.stdout
+
+# Leading ./ anchors to cwd: ./Same.fst must NOT match d_short/Same.fst
+res_dot_anchored = subprocess.run([
+    bin_path, "list", "--lines", "./Same.fst:2", "d_short/Same.fst"
+], cwd=ws, capture_output=True, text=True)
+assert res_dot_anchored.returncode == 1 and "did not match any target .fst file" in res_dot_anchored.stderr, (res_dot_anchored.returncode, res_dot_anchored.stderr)
+
+# POSIX: literal backslash filename "sub\\File.fst" must not collide with "sub/File.fst"
+if os.name != "nt":
+    sub_dir = os.path.join(ws, "sub")
+    os.makedirs(sub_dir, exist_ok=True)
+    with open(os.path.join(sub_dir, "File.fst"), "w") as f:
+        f.write("module SubFile\nlet a (x: int) : bool = x >= 1\n")
+    with open(os.path.join(ws, "sub\\File.fst"), "w") as f:
+        f.write("module BackslashFile\nlet b (x: int) : bool = x <= 2\n")
+    res_bs = subprocess.run([
+        bin_path, "list", "--format", "json", "--lines", "sub/File.fst:2", "sub/File.fst", "sub\\File.fst"
+    ], cwd=ws, capture_output=True, text=True)
+    assert res_bs.returncode == 0, res_bs.stderr
+    bs_files = {c["file"] for c in json.loads(res_bs.stdout)["candidates"]}
+    assert bs_files == {"sub/File.fst"}, bs_files
+
+print("PASS: Initial ETA display & unmatched scope diagnostics CLI tests")
+' "$BIN" "$SCRATCH"
+
 echo "ALL CLI INTEGRATION TESTS PASSED"

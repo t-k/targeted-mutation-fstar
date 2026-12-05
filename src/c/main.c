@@ -715,6 +715,12 @@ int main(int argc, char **argv) {
         } else if (ts.explicit_non_fst_targets > 0) {
           fprintf(stderr, "warning: target '%s' skipped (only .fst implementation files are mutated)\n",
                   cfg.targets[i]);
+        } else if (ts.fsti_count > 0) {
+          fprintf(stderr, "warning: target '%s' skipped (found %u .fsti interface file%s but no .fst implementation files)\n",
+                  cfg.targets[i], ts.fsti_count, ts.fsti_count == 1 ? "" : "s");
+        } else {
+          fprintf(stderr, "warning: target '%s' skipped (no .fst files found)\n",
+                  cfg.targets[i]);
         }
       }
     }
@@ -817,9 +823,9 @@ int main(int argc, char **argv) {
   bool fn_found[32];
   memset(fn_found, 0, sizeof(fn_found));
   bool line_file_matched[TMT_MAX_LINE_FILTERS];
-  uint32_t line_file_max_lines[TMT_MAX_LINE_FILTERS];
+  uint32_t line_file_min_lines[TMT_MAX_LINE_FILTERS];
   memset(line_file_matched, 0, sizeof(line_file_matched));
-  memset(line_file_max_lines, 0, sizeof(line_file_max_lines));
+  memset(line_file_min_lines, 0, sizeof(line_file_min_lines));
 
   for (uint32_t fi = 0; fi < file_count; fi++) {
     snprintf(loaded[fi].path, sizeof(loaded[fi].path), "%s", files[fi]);
@@ -880,24 +886,22 @@ int main(int argc, char **argv) {
         }
       }
     }
+    uint32_t actual_lines = 0;
+    if (loaded[fi].len > 0) {
+      actual_lines = (uint32_t)fidx.line_count;
+      if (actual_lines > 0 && loaded[fi].bytes[loaded[fi].len - 1] == '\n') {
+        actual_lines--;
+      }
+    }
     for (uint32_t k = 0; k < cfg.line_filter_count; k++) {
       if (!cfg.line_filters[k].is_explicit) continue;
       const char *lf_file = cfg.line_filters[k].file;
-      size_t lflen = strlen(lf_file);
-      const char *cand_paths[2] = { files[fi], canonical };
-      for (int pi = 0; pi < 2; pi++) {
-        const char *cp = cand_paths[pi];
-        size_t flen = strlen(cp);
-        bool mpath = (strcmp(cp, lf_file) == 0) ||
-                     (flen > lflen && cp[flen - lflen - 1] == '/' &&
-                      strcmp(cp + flen - lflen, lf_file) == 0);
-        if (mpath) {
-          line_file_matched[k] = true;
-          if ((uint32_t)fidx.line_count > line_file_max_lines[k]) {
-            line_file_max_lines[k] = (uint32_t)fidx.line_count;
-          }
-          break;
+      if (tmt_line_file_matches(files[fi], lf_file) ||
+          tmt_line_file_matches(canonical, lf_file)) {
+        if (!line_file_matched[k] || actual_lines < line_file_min_lines[k]) {
+          line_file_min_lines[k] = actual_lines;
         }
+        line_file_matched[k] = true;
       }
     }
 
@@ -975,9 +979,16 @@ int main(int argc, char **argv) {
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       return 1;
     }
-    if (cfg.line_filters[k].start_line > line_file_max_lines[k]) {
-      fprintf(stderr, "error: --lines '%s:%u' exceeds file length (%u lines)\n",
-              cfg.line_filters[k].file, cfg.line_filters[k].start_line, line_file_max_lines[k]);
+    if (cfg.line_filters[k].start_line > line_file_min_lines[k] ||
+        cfg.line_filters[k].end_line > line_file_min_lines[k]) {
+      if (cfg.line_filters[k].start_line == cfg.line_filters[k].end_line) {
+        fprintf(stderr, "error: --lines '%s:%u' exceeds file length (%u lines)\n",
+                cfg.line_filters[k].file, cfg.line_filters[k].start_line, line_file_min_lines[k]);
+      } else {
+        fprintf(stderr, "error: --lines '%s:%u-%u' exceeds file length (%u lines)\n",
+                cfg.line_filters[k].file, cfg.line_filters[k].start_line,
+                cfg.line_filters[k].end_line, line_file_min_lines[k]);
+      }
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       return 1;
@@ -1344,11 +1355,16 @@ int main(int argc, char **argv) {
 
   size_t remaining_proof_trials = 0;
   size_t remaining_layer2_trials = 0;
+  size_t remaining_l2_only_trials = 0;
   size_t planned_ignored = 0;
   size_t planned_prior_skip = 0;
   size_t planned_checkpoint_reuse = 0;
   size_t planned_sampled_prior = 0;
+  uint32_t *planned_proof_per_file = NULL;
   if (!cfg.report_only) {
+    if (!cfg.quiet && file_count > 0) {
+      planned_proof_per_file = (uint32_t *)calloc(file_count, sizeof(uint32_t));
+    }
     for (size_t i = 0; i < mutant_count; i++) {
       if (mutants[i].cand.ignored && !cfg.audit_ignores) {
         planned_ignored++;
@@ -1358,6 +1374,9 @@ int main(int argc, char **argv) {
         planned_sampled_prior++;
         remaining_proof_trials++;
         remaining_layer2_trials++;
+        if (planned_proof_per_file && mutant_file_idx[i] < file_count) {
+          planned_proof_per_file[mutant_file_idx[i]]++;
+        }
         continue;
       }
       if (!mutants[i].cand.ignored &&
@@ -1369,8 +1388,12 @@ int main(int argc, char **argv) {
       if (!prev) {
         remaining_proof_trials++;
         remaining_layer2_trials++;
+        if (planned_proof_per_file && mutant_file_idx[i] < file_count) {
+          planned_proof_per_file[mutant_file_idx[i]]++;
+        }
       } else if (needs_retest_layer2(&cfg, prev)) {
         remaining_layer2_trials++;
+        remaining_l2_only_trials++;
       } else {
         planned_checkpoint_reuse++;
       }
@@ -1383,6 +1406,7 @@ int main(int argc, char **argv) {
   if (!cfg.report_only) {
     if (!make_scratch_dir(scratch_dir, sizeof(scratch_dir))) {
       fprintf(stderr, "error: failed to create temporary scratch directory\n");
+      free(planned_proof_per_file);
       return 1;
     }
 #ifndef _WIN32
@@ -1398,11 +1422,15 @@ int main(int argc, char **argv) {
   size_t base_timing_count = 0;
   char baseline_cache[TMT_MAX_PATH] = "";
   double max_base_sec = 0.0;
+  bool has_fstar_baseline = false;
+  bool has_l2_baseline = false;
+  double l2_base_sec = 0.0;
   bool baseline_interrupted = false;
   if (remaining_proof_trials > 0) {
     if (!tmt_check_executable_available(cfg.fstar_exe, err, sizeof(err))) {
       emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
       tmt_wt_snapshot_free(&wt_snap);
+      free(planned_proof_per_file);
       free(base_timings);
       tmt_rm_rf(scratch_dir);
       return 1;
@@ -1413,6 +1441,7 @@ int main(int argc, char **argv) {
         snprintf(err, sizeof(err), "--cache-dir '%s' does not exist or is not a directory", cfg.cache_dir);
         emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
         tmt_wt_snapshot_free(&wt_snap);
+        free(planned_proof_per_file);
         free(base_timings);
         tmt_rm_rf(scratch_dir);
         return 1;
@@ -1449,6 +1478,7 @@ int main(int argc, char **argv) {
                                         base_abnormal_kind == 1 ? "timeout" : "signal");
           }
           emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
+          free(planned_proof_per_file);
           free(base_timings);
           tmt_wt_snapshot_free(&wt_snap);
           tmt_dep_graph_free(&dep_graph);
@@ -1457,6 +1487,7 @@ int main(int argc, char **argv) {
         }
       }
       if (!baseline_interrupted) {
+        has_fstar_baseline = true;
         uint32_t recommended = (uint32_t)(max_base_sec * 2.0 + 10.0);
         if (!cfg.timeout_explicit && recommended > cfg.timeout_sec) {
           if (!cfg.quiet) {
@@ -1485,6 +1516,7 @@ int main(int argc, char **argv) {
                                         dep_abnormal_kind == 1 ? "timeout" : "signal");
           }
           emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count, &wt_snap);
+          free(planned_proof_per_file);
           free(base_timings);
           tmt_wt_snapshot_free(&wt_snap);
           tmt_dep_graph_free(&dep_graph);
@@ -1535,6 +1567,7 @@ int main(int argc, char **argv) {
                                      (l2_abnormal_kind == 2 ? "signal" : "failed"));
         }
         emit_baseline_failure_report(&cfg, "test-cmd", err, base_timings, base_timing_count, mutant_count, &wt_snap);
+        free(planned_proof_per_file);
         free(base_timings);
         tmt_wt_snapshot_free(&wt_snap);
         tmt_dep_graph_free(&dep_graph);
@@ -1545,7 +1578,41 @@ int main(int argc, char **argv) {
     if (base_timings && base_timing_count < TMT_MAX_FILES + 2 && l2_timing.file[0]) {
       base_timings[base_timing_count++] = l2_timing;
     }
+    if (!baseline_interrupted) {
+      has_l2_baseline = true;
+      l2_base_sec = l2_timing.duration_ms / 1000.0;
+    }
   }
+  double total_proof_work_sec = 0.0;
+  double max_proof_trial_sec = 0.0;
+  if (!cfg.quiet && !cfg.report_only && !baseline_interrupted &&
+      has_fstar_baseline && remaining_proof_trials > 0) {
+    if (planned_proof_per_file) {
+      for (uint32_t fi = 0; fi < file_count; fi++) {
+        uint32_t cnt = planned_proof_per_file[fi];
+        if (cnt == 0) continue;
+        char canonical[TMT_MAX_PATH];
+        tmt_normalize_display_path(cfg.work_root, loaded[fi].path, canonical, sizeof(canonical));
+        double file_sec = max_base_sec;
+        for (size_t bi = 0; bi < base_timing_count; bi++) {
+          if (strcmp(base_timings[bi].file, canonical) == 0 &&
+              strcmp(base_timings[bi].status, "ok") == 0) {
+            file_sec = base_timings[bi].duration_ms / 1000.0;
+            break;
+          }
+        }
+        if (file_sec > 0.0) {
+          total_proof_work_sec += (double)cnt * file_sec;
+          if (file_sec > max_proof_trial_sec) max_proof_trial_sec = file_sec;
+        }
+      }
+    } else {
+      total_proof_work_sec = (double)remaining_proof_trials * (max_base_sec > 0.0 ? max_base_sec : 0.0);
+      max_proof_trial_sec = max_base_sec > 0.0 ? max_base_sec : 0.0;
+    }
+  }
+  free(planned_proof_per_file);
+  planned_proof_per_file = NULL;
   free(base_timings);
   base_timings = NULL;
 
@@ -1688,8 +1755,17 @@ int main(int argc, char **argv) {
     }
   } else {
     if (!cfg.quiet) {
-      size_t planned_to_run = remaining_proof_trials > remaining_layer2_trials
-                                ? remaining_proof_trials : remaining_layer2_trials;
+      size_t planned_to_run = remaining_proof_trials + remaining_l2_only_trials;
+      double min_est_sec = 0.0, max_est_sec = 0.0;
+      bool has_eta = tmt_estimate_initial_eta_range(
+        remaining_proof_trials, remaining_l2_only_trials,
+        total_proof_work_sec, max_proof_trial_sec, has_fstar_baseline,
+        l2_base_sec, has_l2_baseline,
+        workers, &min_est_sec, &max_est_sec);
+      char eta_buf[96] = "";
+      if (has_eta) {
+        tmt_format_eta_label(min_est_sec, max_est_sec, eta_buf, sizeof(eta_buf));
+      }
       if (planned_prior_skip > 0 || planned_checkpoint_reuse > 0 ||
           planned_sampled_prior > 0 || planned_ignored > 0) {
         fprintf(stderr, "Evaluating %zu mutant(s) (%zu to run", mutant_count, planned_to_run);
@@ -1700,9 +1776,18 @@ int main(int argc, char **argv) {
         if (report_meta.baseline_skipped) {
           fprintf(stderr, "; baseline skipped: %s", report_meta.baseline_skip_reason);
         }
-        fprintf(stderr, ") with %u worker(s)...\n", workers);
+        if (has_eta) {
+          fprintf(stderr, ") with %u worker(s) (est. %s)...\n", workers, eta_buf);
+        } else {
+          fprintf(stderr, ") with %u worker(s)...\n", workers);
+        }
       } else {
-        fprintf(stderr, "Evaluating %zu mutant(s) with %u worker(s)...\n", mutant_count, workers);
+        if (has_eta) {
+          fprintf(stderr, "Evaluating %zu mutant(s) with %u worker(s) (est. %s)...\n",
+                  mutant_count, workers, eta_buf);
+        } else {
+          fprintf(stderr, "Evaluating %zu mutant(s) with %u worker(s)...\n", mutant_count, workers);
+        }
       }
     }
     double eval_start_ms = tmt_now_ms();

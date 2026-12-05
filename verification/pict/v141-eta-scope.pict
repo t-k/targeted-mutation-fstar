@@ -1,0 +1,6 @@
+# PICT model for initial ETA display and unmatched scope diagnostics
+EtaMode: fstar_only, fstar_multi_file, retest_l2_only, cache_dir_no_base, zero_to_run
+DurationBucket: sub_minute, minute_boundary, minutes, hour_boundary, hours
+Workers: single, parallel, clamped
+Quiet: off, on
+ScopeDiag: valid_match, missing_target, empty_dir_single, mixed_empty_dir, unmatched_lines, dot_slash_lines

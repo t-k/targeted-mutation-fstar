@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -3049,4 +3050,125 @@ void tmt_wt_emit_diagnostics(const tmt_wt_diff_report *diff, bool clean_created,
     }
     fprintf(err_out, "\n");
   }
+}
+
+void tmt_format_duration_eta(double sec, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  if (!isfinite(sec) || sec < 0.0) sec = 0.0;
+  if (sec > 3.6e12) sec = 3.6e12;
+  if (sec < 59.95) {
+    snprintf(out, cap, "%.1fs", sec);
+  } else if (sec < 3599.5) {
+    int total_sec = (int)(sec + 0.5);
+    int mins = total_sec / 60;
+    int rem = total_sec % 60;
+    snprintf(out, cap, "%dm%02ds", mins, rem);
+  } else {
+    unsigned long long total_mins = (unsigned long long)(sec / 60.0 + 0.5);
+    unsigned long long hrs = total_mins / 60ULL;
+    unsigned long long mins = total_mins % 60ULL;
+    snprintf(out, cap, "%lluh%02llum", hrs, mins);
+  }
+}
+
+void tmt_format_eta_label(double min_sec, double max_sec, char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  char a[64] = "";
+  char b[64] = "";
+  tmt_format_duration_eta(min_sec, a, sizeof(a));
+  tmt_format_duration_eta(max_sec, b, sizeof(b));
+  if (strcmp(a, b) == 0) {
+    snprintf(out, cap, "~%s", a);
+  } else {
+    snprintf(out, cap, "~%s..%s", a, b);
+  }
+}
+
+bool tmt_estimate_initial_eta_range(size_t proof_trials,
+                                    size_t l2_only_trials,
+                                    double total_proof_work_sec,
+                                    double max_proof_trial_sec,
+                                    bool has_fstar_baseline,
+                                    double l2_base_sec,
+                                    bool has_l2_baseline,
+                                    uint32_t workers,
+                                    double *min_est_sec_out,
+                                    double *max_est_sec_out) {
+  if (!min_est_sec_out || !max_est_sec_out) return false;
+  size_t total_trials = proof_trials + l2_only_trials;
+  if (total_trials == 0) return false;
+  if (proof_trials > 0 &&
+      (!has_fstar_baseline || !isfinite(total_proof_work_sec) || !isfinite(max_proof_trial_sec))) {
+    return false;
+  }
+  if (l2_only_trials > 0 && (!has_l2_baseline || !isfinite(l2_base_sec))) return false;
+  if (has_l2_baseline && !isfinite(l2_base_sec)) return false;
+
+  uint32_t eff_workers = workers > 0 ? workers : 1;
+  if ((size_t)eff_workers > total_trials) eff_workers = (uint32_t)total_trials;
+  size_t batches = (total_trials + (size_t)eff_workers - 1) / (size_t)eff_workers;
+
+  double l2_sec = (has_l2_baseline && l2_base_sec > 0.0) ? l2_base_sec : 0.0;
+  double p_work = (proof_trials > 0 && total_proof_work_sec > 0.0) ? total_proof_work_sec : 0.0;
+  double p_max = (proof_trials > 0 && max_proof_trial_sec > 0.0) ? max_proof_trial_sec : 0.0;
+
+  double min_work = p_work + (double)l2_only_trials * l2_sec;
+  double min_single_max = p_max;
+  if (l2_only_trials > 0 && l2_sec > min_single_max) min_single_max = l2_sec;
+  double min_est = (min_work / (double)total_trials) * (double)batches;
+  if (min_est < min_single_max) min_est = min_single_max;
+
+  double max_work = min_work + ((proof_trials > 0 && has_l2_baseline) ? (double)proof_trials * l2_sec : 0.0);
+  double max_single_max = (proof_trials > 0 && has_l2_baseline) ? (p_max + l2_sec) : p_max;
+  if (l2_only_trials > 0 && l2_sec > max_single_max) max_single_max = l2_sec;
+  double max_est = (max_work / (double)total_trials) * (double)batches;
+  if (max_est < max_single_max) max_est = max_single_max;
+
+  *min_est_sec_out = min_est;
+  *max_est_sec_out = max_est;
+  return true;
+}
+
+static size_t normalize_line_match_path(const char *in, char *out, size_t cap, bool *anchored_dot_slash) {
+  if (anchored_dot_slash) *anchored_dot_slash = false;
+  if (!in || !in[0] || !out || cap == 0) return 0;
+  size_t n = 0;
+  const char *p = in;
+  while (*p) {
+    if (n + 1 >= cap) return 0; /* Reject overlong path rather than silently truncating */
+#ifdef _WIN32
+    out[n++] = (*p == '\\') ? '/' : *p;
+#else
+    out[n++] = *p;
+#endif
+    p++;
+  }
+  out[n] = '\0';
+  size_t start = 0;
+  while (out[start] == '.' && out[start + 1] == '/') {
+    if (anchored_dot_slash) *anchored_dot_slash = true;
+    start += 2;
+    while (out[start] == '/') start++;
+  }
+  if (start > 0) {
+    size_t rem = n - start;
+    memmove(out, out + start, rem + 1);
+    n = rem;
+  }
+  return n;
+}
+
+bool tmt_line_file_matches(const char *candidate_path, const char *filter_file) {
+  char cand_norm[TMT_MAX_PATH];
+  char filt_norm[TMT_MAX_PATH];
+  bool filt_anchored = false;
+  size_t clen = normalize_line_match_path(candidate_path, cand_norm, sizeof(cand_norm), NULL);
+  size_t flen = normalize_line_match_path(filter_file, filt_norm, sizeof(filt_norm), &filt_anchored);
+  if (clen == 0 || flen == 0) return false;
+  if (strcmp(cand_norm, filt_norm) == 0) return true;
+  if (!filt_anchored && clen > flen && cand_norm[clen - flen - 1] == '/' &&
+      strcmp(cand_norm + clen - flen, filt_norm) == 0) {
+    return true;
+  }
+  return false;
 }

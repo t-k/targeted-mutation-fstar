@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3554,6 +3555,212 @@ static void test_v140_dogfood_fixes(const char *pict_tsv) {
   printf("PASS: PICT v140-dogfood (%d rows + fixture/env checkpoint + baseline narrowing + SARIF/MD/JSONL explain + gate + stderr excerpt)\n", rows);
 }
 
+static void test_v141_eta_and_scope_diagnostics(const char *tsv_path) {
+  FILE *fp = fopen(tsv_path, "r");
+  assert(fp != NULL);
+  char line[512];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    char *nl = strpbrk(line, "\r\n");
+    if (nl) *nl = '\0';
+    if (!line[0]) continue;
+    char *cols[5];
+    char *p = line;
+    int nc = 0;
+    while (nc < 5) {
+      cols[nc++] = p;
+      char *tab = strchr(p, '\t');
+      if (!tab) break;
+      *tab = '\0';
+      p = tab + 1;
+    }
+    assert(nc == 5);
+    const char *eta_mode = cols[0];
+    const char *dur_bucket = cols[1];
+    const char *workers_mode = cols[2];
+    const char *quiet_mode = cols[3];
+    const char *scope_diag = cols[4];
+
+    /* 1. Duration formatting across all buckets */
+    char fmt_buf[64];
+    if (strcmp(dur_bucket, "sub_minute") == 0) {
+      tmt_format_duration_eta(12.5, fmt_buf, sizeof(fmt_buf));
+      assert(strcmp(fmt_buf, "12.5s") == 0);
+    } else if (strcmp(dur_bucket, "minute_boundary") == 0) {
+      tmt_format_duration_eta(59.96, fmt_buf, sizeof(fmt_buf));
+      assert(strcmp(fmt_buf, "1m00s") == 0);
+    } else if (strcmp(dur_bucket, "minutes") == 0) {
+      tmt_format_duration_eta(185.0, fmt_buf, sizeof(fmt_buf));
+      assert(strcmp(fmt_buf, "3m05s") == 0);
+    } else if (strcmp(dur_bucket, "hour_boundary") == 0) {
+      tmt_format_duration_eta(3599.6, fmt_buf, sizeof(fmt_buf));
+      assert(strcmp(fmt_buf, "1h00m") == 0);
+    } else if (strcmp(dur_bucket, "hours") == 0) {
+      tmt_format_duration_eta(7325.0, fmt_buf, sizeof(fmt_buf));
+      assert(strcmp(fmt_buf, "2h02m") == 0);
+    }
+
+    /* 2. Initial ETA estimation across modes, worker clamping, makespan lower bound, and quiet gating */
+    uint32_t workers = 1;
+    if (strcmp(workers_mode, "parallel") == 0) workers = 4;
+    else if (strcmp(workers_mode, "clamped") == 0) workers = 8;
+    bool is_quiet = (strcmp(quiet_mode, "on") == 0);
+
+    double min_est = -1.0, max_est = -1.0;
+    bool has_eta = false;
+    if (strcmp(eta_mode, "fstar_only") == 0) {
+      size_t ntrials = strcmp(workers_mode, "clamped") == 0 ? 2 : 4;
+      double total_work = (double)ntrials * 3.0;
+      has_eta = tmt_estimate_initial_eta_range(ntrials, 0, total_work, 3.0, true, 0.0, false, workers, &min_est, &max_est);
+      assert(has_eta);
+      double expected = strcmp(workers_mode, "single") == 0 ? 12.0 : 3.0;
+      assert(min_est > expected - 0.01 && min_est < expected + 0.01);
+      assert(max_est > expected - 0.01 && max_est < expected + 0.01);
+    } else if (strcmp(eta_mode, "fstar_multi_file") == 0) {
+      /* Asymmetric files: file A (1.0s x 1) + file B (10.0s x 1) -> makespan lower bound is 10.0s even with 2+ workers */
+      size_t ntrials = strcmp(workers_mode, "clamped") == 0 ? 2 : 4;
+      double total_work = strcmp(workers_mode, "clamped") == 0 ? 11.0 : 13.0; /* 10 + 1 (+ 1 + 1) */
+      has_eta = tmt_estimate_initial_eta_range(ntrials, 0, total_work, 10.0, true, 0.0, false, workers, &min_est, &max_est);
+      assert(has_eta);
+      double expected = strcmp(workers_mode, "single") == 0 ? total_work : 10.0;
+      assert(min_est > expected - 0.01 && min_est < expected + 0.01);
+      assert(max_est > expected - 0.01 && max_est < expected + 0.01);
+    } else if (strcmp(eta_mode, "retest_l2_only") == 0) {
+      size_t ntrials = strcmp(workers_mode, "clamped") == 0 ? 2 : 4;
+      has_eta = tmt_estimate_initial_eta_range(0, ntrials, 0.0, 0.0, false, 2.5, true, workers, &min_est, &max_est);
+      assert(has_eta);
+      double expected = strcmp(workers_mode, "single") == 0 ? 10.0 : 2.5;
+      assert(min_est > expected - 0.01 && min_est < expected + 0.01);
+      assert(max_est > expected - 0.01 && max_est < expected + 0.01);
+    } else if (strcmp(eta_mode, "cache_dir_no_base") == 0) {
+      has_eta = tmt_estimate_initial_eta_range(4, 0, 0.0, 0.0, false, 0.0, false, workers, &min_est, &max_est);
+      assert(!has_eta);
+    } else if (strcmp(eta_mode, "zero_to_run") == 0) {
+      has_eta = tmt_estimate_initial_eta_range(0, 0, 0.0, 0.0, true, 1.0, true, workers, &min_est, &max_est);
+      assert(!has_eta);
+    }
+    bool should_emit_eta = (!is_quiet && has_eta);
+    if (is_quiet) assert(!should_emit_eta);
+
+    /* 3. Scope diagnostics & --lines file path normalization */
+    if (strcmp(scope_diag, "valid_match") == 0) {
+      assert(tmt_line_file_matches("src/Demo.fst", "src/Demo.fst"));
+      assert(tmt_line_file_matches("src/Demo.fst", "Demo.fst"));
+    } else if (strcmp(scope_diag, "dot_slash_lines") == 0) {
+      assert(tmt_line_file_matches("src/Demo.fst", "./src/Demo.fst"));
+      assert(tmt_line_file_matches("./src/Demo.fst", "Demo.fst"));
+#ifdef _WIN32
+      assert(tmt_line_file_matches("src/Demo.fst", "src\\Demo.fst"));
+#else
+      assert(!tmt_line_file_matches("src/Demo.fst", "src\\Demo.fst"));
+#endif
+    } else if (strcmp(scope_diag, "unmatched_lines") == 0) {
+      assert(!tmt_line_file_matches("src/Demo.fst", "src/Missing.fst"));
+      assert(!tmt_line_file_matches("src/MyDemo.fst", "Demo.fst"));
+    } else if (strcmp(scope_diag, "missing_target") == 0) {
+      char dummy_files[2][TMT_MAX_PATH];
+      uint32_t cnt = 0;
+      bool ov = false;
+      assert(!tmt_collect_fst_files_ex("build/nonexistent_v141_path.fst", dummy_files, &cnt, 2, &ov, NULL));
+    } else if (strcmp(scope_diag, "empty_dir_single") == 0 || strcmp(scope_diag, "mixed_empty_dir") == 0) {
+      const char *ed = "build/test_v141_empty_dir";
+      assert(tmt_mkdir_p(ed));
+      char dummy_files[2][TMT_MAX_PATH];
+      uint32_t cnt = 0;
+      bool ov = false;
+      tmt_collect_stats st;
+      memset(&st, 0, sizeof(st));
+      assert(tmt_collect_fst_files_ex(ed, dummy_files, &cnt, 2, &ov, &st));
+      assert(cnt == 0 && st.fsti_count == 0 && st.explicit_fsti_targets == 0 && st.explicit_non_fst_targets == 0);
+      tmt_rm_rf(ed);
+    }
+
+    rows++;
+  }
+  fclose(fp);
+  assert(rows >= 35);
+
+  /* 4. Defensive boundary & nextafter / NaN / negative tests for ETA formatting */
+  char b[64];
+  tmt_format_duration_eta(-5.0, b, sizeof(b));
+  assert(strcmp(b, "0.0s") == 0);
+  tmt_format_duration_eta(0.0, b, sizeof(b));
+  assert(strcmp(b, "0.0s") == 0);
+  tmt_format_duration_eta(nextafter(59.95, 0.0), b, sizeof(b));
+  assert(strcmp(b, "59.9s") == 0);
+  tmt_format_duration_eta(59.95, b, sizeof(b));
+  assert(strcmp(b, "1m00s") == 0);
+  tmt_format_duration_eta(nextafter(3599.5, 0.0), b, sizeof(b));
+  assert(strcmp(b, "59m59s") == 0);
+  tmt_format_duration_eta(3599.5, b, sizeof(b));
+  assert(strcmp(b, "1h00m") == 0);
+  tmt_format_duration_eta(0.0 / 0.0, b, sizeof(b));
+  assert(strcmp(b, "0.0s") == 0);
+  tmt_format_duration_eta(1.0 / 0.0, b, sizeof(b));
+  assert(strcmp(b, "0.0s") == 0);
+  /* Null/zero-cap guards must not crash or clobber buffer */
+  tmt_format_duration_eta(12.5, NULL, 16);
+  b[0] = 'X';
+  tmt_format_duration_eta(12.5, b, 0);
+  assert(b[0] == 'X');
+
+  /* ETA label range formatting (single vs range) */
+  tmt_format_eta_label(12.0, 12.0, b, sizeof(b));
+  assert(strcmp(b, "~12.0s") == 0);
+  tmt_format_eta_label(4.0, 244.0, b, sizeof(b));
+  assert(strcmp(b, "~4.0s..4m04s") == 0);
+
+  /* Path normalization edge cases: dotfile, leading slash, repeated ./, empty/NULL, overlong rejection, POSIX backslash distinction */
+  assert(tmt_line_file_matches(".hidden.fst", ".hidden.fst"));
+  assert(!tmt_line_file_matches("hidden.fst", ".hidden.fst"));
+  assert(!tmt_line_file_matches(".hidden.fst", "hidden.fst"));
+  assert(tmt_line_file_matches("/abs/Demo.fst", "/abs/Demo.fst"));
+  assert(tmt_line_file_matches("/abs/Demo.fst", "Demo.fst"));
+  assert(tmt_line_file_matches("././src/Demo.fst", "src/Demo.fst"));
+  assert(tmt_line_file_matches("src/Demo.fst", "./src/Demo.fst"));
+  assert(!tmt_line_file_matches("src/Demo.fst", "./Demo.fst"));
+  assert(!tmt_line_file_matches("src/Demo.fst", ""));
+  assert(!tmt_line_file_matches("", "src/Demo.fst"));
+  assert(!tmt_line_file_matches(NULL, "src/Demo.fst"));
+  assert(!tmt_line_file_matches("src/Demo.fst", NULL));
+#ifndef _WIN32
+  assert(tmt_line_file_matches("src\\Demo.fst", "src\\Demo.fst"));
+  assert(!tmt_line_file_matches("src\\Demo.fst", "src/Demo.fst"));
+  assert(!tmt_line_file_matches("src/Demo.fst", "src\\Demo.fst"));
+#endif
+  char overlong_a[TMT_MAX_PATH + 32];
+  char overlong_b[TMT_MAX_PATH + 32];
+  memset(overlong_a, 'a', sizeof(overlong_a) - 2);
+  overlong_a[sizeof(overlong_a) - 2] = '1';
+  overlong_a[sizeof(overlong_a) - 1] = '\0';
+  memcpy(overlong_b, overlong_a, sizeof(overlong_a));
+  overlong_b[sizeof(overlong_b) - 2] = '2';
+  assert(!tmt_line_file_matches(overlong_a, overlong_b));
+  assert(!tmt_line_file_matches(overlong_a, overlong_a));
+
+  /* Proof + Layer 2 baseline produces min..max range with makespan lower bound */
+  double rmin = -1.0, rmax = -1.0;
+  assert(tmt_estimate_initial_eta_range(4, 0, 4.0, 1.0, true, 60.0, true, 1, &rmin, &rmax));
+  assert(rmin > 3.99 && rmin < 4.01);
+  assert(rmax > 243.99 && rmax < 244.01);
+  /* Mixed proof + L2-only trials when both baselines are present */
+  assert(tmt_estimate_initial_eta_range(2, 2, 10.0, 5.0, true, 2.0, true, 2, &rmin, &rmax));
+  assert(rmin > 6.99 && rmin < 7.01);
+  assert(rmax > 8.99 && rmax < 9.01);
+  /* Mixed proof + L2-only trials when L2 baseline missing -> false */
+  assert(!tmt_estimate_initial_eta_range(2, 2, 10.0, 5.0, true, 0.0, false, 2, &rmin, &rmax));
+  /* Zero workers clamped to 1 */
+  assert(tmt_estimate_initial_eta_range(2, 0, 8.0, 4.0, true, 0.0, false, 0, &rmin, &rmax));
+  assert(rmin > 7.99 && rmin < 8.01 && rmax > 7.99 && rmax < 8.01);
+  /* Batch rounding: 3 equal 1.0s trials across 2 workers require 2 batches = 2.0s (not 1.5s) */
+  assert(tmt_estimate_initial_eta_range(0, 3, 0.0, 0.0, false, 1.0, true, 2, &rmin, &rmax));
+  assert(rmin > 1.99 && rmin < 2.01 && rmax > 1.99 && rmax < 2.01);
+
+  printf("PASS: PICT v141-eta-scope (%d rows + ETA range/makespan/formatting + --lines normalization)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -3579,6 +3786,7 @@ int main(int argc, char **argv) {
   test_v120_dogfood_fixes(argc >= 13 ? argv[12] : "verification/pict/v120-dogfood.tsv");
   test_v130_dogfood_fixes(argc >= 14 ? argv[13] : "verification/pict/v130-dogfood.tsv");
   test_v140_dogfood_fixes(argc >= 15 ? argv[14] : "verification/pict/v140-dogfood.tsv");
+  test_v141_eta_and_scope_diagnostics(argc >= 16 ? argv[15] : "verification/pict/v141-eta-scope.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }
