@@ -2,6 +2,16 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.15.0] - 2026-12-05
+
+### Added
+
+- **Initial ETA display at evaluation start**: When `-q`/`--quiet` is not set and at least one trial is scheduled with measured baseline timings, `targeted-mutation-fstar` now prints an initial estimated duration on `stderr` (`(est. ~<ETA>)` for F\*-only or `--retest` Layer 2-only runs, and `(est. ~<min>..<max>)` when Layer 2 `--test-cmd` is combined with F\* proof trials). The estimate uses per-file F\* baseline durations, worker concurrency clamping, batch ceiling rounding, and single-trial makespan lower bounds, and is omitted when baselines are skipped (`--cache-dir`) or 0 trials remain.
+
+### Fixed
+
+- **Stricter unmatched target and `--lines` range diagnostics**: Mixed target lists containing empty directories or `.fsti`-only directories now emit a `warning: target '...' skipped` diagnostic instead of silently skipping them. Explicit `--lines` validation now checks `end_line` as well as `start_line`, corrects line counts for trailing newlines and empty files (0 lines), validates against the shortest matched file when multiple files share a basename, rejects overlong paths (`>= TMT_MAX_PATH`) without silent truncation, anchors leading `./` filters to the current working directory, and preserves literal `\` characters in POSIX filenames.
+
 ## [0.14.0] - 2026-12-02
 
 ### Added

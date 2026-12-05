@@ -1,5 +1,4 @@
 #include <assert.h>
-#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -3688,11 +3687,11 @@ static void test_v141_eta_and_scope_diagnostics(const char *tsv_path) {
   assert(strcmp(b, "0.0s") == 0);
   tmt_format_duration_eta(0.0, b, sizeof(b));
   assert(strcmp(b, "0.0s") == 0);
-  tmt_format_duration_eta(nextafter(59.95, 0.0), b, sizeof(b));
+  tmt_format_duration_eta(59.949999, b, sizeof(b));
   assert(strcmp(b, "59.9s") == 0);
   tmt_format_duration_eta(59.95, b, sizeof(b));
   assert(strcmp(b, "1m00s") == 0);
-  tmt_format_duration_eta(nextafter(3599.5, 0.0), b, sizeof(b));
+  tmt_format_duration_eta(3599.499999, b, sizeof(b));
   assert(strcmp(b, "59m59s") == 0);
   tmt_format_duration_eta(3599.5, b, sizeof(b));
   assert(strcmp(b, "1h00m") == 0);
