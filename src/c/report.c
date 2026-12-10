@@ -1548,6 +1548,26 @@ static void md_code_span(FILE *out, const char *s) {
   for (size_t i = 0; i < fence; i++) fputc('`', out);
 }
 
+/* Appends the Layer 2 (--test-cmd) outcome to a trial's `detail` so that a
+   `spec_gap` the tests killed reads differently from one nothing killed.
+   Nothing is appended when Layer 2 did not run, or when it timed out without
+   --test-timeout-as-killed (the detail already says so and the verdict is
+   `timeout`). The result stays within `cap` (cut on a UTF-8 boundary); a
+   detail with no room left is kept as is. */
+void tmt_append_layer2_outcome(char *detail, size_t cap, bool test_ran, bool test_failed,
+                               bool test_timed_out) {
+  if (!detail || cap == 0 || !test_ran) return;
+  if (test_timed_out && !test_failed) return;
+  const char *outcome = !test_failed ? "--test-cmd passed"
+                      : (test_timed_out ? "--test-cmd timed out (killed)" : "--test-cmd failed (killed)");
+  const char *nul = (const char *)memchr(detail, '\0', cap);
+  if (!nul) return;
+  size_t len = (size_t)(nul - detail);
+  if (len + 1 >= cap) return;
+  snprintf(detail + len, cap - len, "%s%s", len > 0 ? "; " : "", outcome);
+  tmt_utf8_truncate_inplace(detail, cap - 1);
+}
+
 static void emit_sanitized_text(FILE *out, const char *s) {
   if (!s) return;
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
@@ -1576,6 +1596,8 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
+  size_t spec_gaps_killed_by_test = 0;
+  bool layer2_ran = false;
   bool verbose = (cfg && cfg->verbose);
 
   if (meta && meta->baseline_failed) {
@@ -1608,6 +1630,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
     if (r->test_timed_out) test_timeouts++;
     if (r->ignored_killable) ignored_killable++;
     if (r->skipped_from_prior) skipped_prior++;
+    if (r->test_ran) layer2_ran = true;
     if (r->suppressed_by_baseline) {
       suppressed++;
       if (verbose) {
@@ -1622,6 +1645,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
       }
       continue;
     }
+    if (r->verdict == 2 && r->test_failed) spec_gaps_killed_by_test++;
     switch (r->verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
@@ -1726,11 +1750,14 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   free(file_sums);
 
   size_t total_uneval = (meta && meta->unevaluated_count > unevaluated) ? meta->unevaluated_count : unevaluated;
+  fprintf(out, "\nSummary: %zu total | %zu proof_killed | %zu spec_gap", evaluated, proof_killed, spec_gaps);
+  /* Break spec_gap down whenever Layer 2 ran, so 0 also says "none were test-killed". */
+  if (layer2_ran || spec_gaps_killed_by_test > 0) {
+    fprintf(out, " | %zu spec_gap_killed_by_test", spec_gaps_killed_by_test);
+  }
   fprintf(out,
-          "\nSummary: %zu total | %zu proof_killed | %zu spec_gap | %zu input_gap | "
-          "%zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
-          evaluated, proof_killed, spec_gaps, input_gaps,
-          assertion_gaps, survived, unreached, timeouts, ignored);
+          " | %zu input_gap | %zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
+          input_gaps, assertion_gaps, survived, unreached, timeouts, ignored);
   if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
   if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
   if (meta && meta->sampled_prior_killed > 0) fprintf(out, " | %zu sampled_prior_killed", meta->sampled_prior_killed);
@@ -1783,6 +1810,8 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
+  size_t spec_gaps_killed_by_test = 0;
+  bool layer2_ran = false;
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
     if (r->unevaluated) { unevaluated++; continue; }
@@ -1792,7 +1821,9 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
     if (r->test_timed_out) test_timeouts++;
     if (r->ignored_killable) ignored_killable++;
     if (r->skipped_from_prior) skipped_prior++;
+    if (r->test_ran) layer2_ran = true;
     if (r->suppressed_by_baseline) { suppressed++; continue; }
+    if (r->verdict == 2 && r->test_failed) spec_gaps_killed_by_test++;
     switch (r->verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
@@ -1830,6 +1861,9 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out, "| Total evaluated | %zu |\n", evaluated);
   fprintf(out, "| Proof killed | %zu |\n", proof_killed);
   fprintf(out, "| Spec gap | %zu |\n", spec_gaps);
+  if (layer2_ran || spec_gaps_killed_by_test > 0) {
+    fprintf(out, "| Spec gap (killed by --test-cmd) | %zu |\n", spec_gaps_killed_by_test);
+  }
   fprintf(out, "| Input gap | %zu |\n", input_gaps);
   fprintf(out, "| Assertion gap | %zu |\n", assertion_gaps);
   fprintf(out, "| Survived | %zu |\n", survived);
@@ -2119,9 +2153,11 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
+  size_t spec_gaps_killed_by_test = 0;
   for (size_t i = 0; i < results->count; i++) {
     if (results->items[i].unevaluated) { unevaluated++; continue; }
     evaluated++;
+    if (results->items[i].verdict == 2 && results->items[i].test_failed) spec_gaps_killed_by_test++;
     if (results->items[i].grace_exited) grace_exited++;
     if (results->items[i].grace_escalated) grace_escalated++;
     if (results->items[i].test_timed_out) test_timeouts++;
@@ -2223,10 +2259,11 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
     fprintf(out, "],\n");
   }
   fprintf(out,
-    "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"inputGap\": %zu, "
+    "  \"summary\": {\"total\": %zu, \"proofKilled\": %zu, \"specGap\": %zu, \"specGapKilledByTest\": %zu, "
+    "\"inputGap\": %zu, "
     "\"assertionGap\": %zu, \"survived\": %zu, \"unreached\": %zu, \"timeout\": %zu, \"ignored\": %zu, "
     "\"graceExited\": %zu, \"graceEscalated\": %zu",
-    evaluated, proof_killed, spec_gaps, input_gaps,
+    evaluated, proof_killed, spec_gaps, spec_gaps_killed_by_test, input_gaps,
     assertion_gaps, survived, unreached, timeouts, ignored,
     grace_exited, grace_escalated);
   if (test_timeouts > 0) {

@@ -1,0 +1,5 @@
+# PICT model for spec_gap results killed by --test-cmd (summary count + detail suffix)
+Layer2: no_test, test_failed, test_timeout_killed, test_passed
+Format: text, markdown, json
+Suppressed: no, yes
+Companion: none, spec_gap_no_test, survived_test_passed, proof_killed

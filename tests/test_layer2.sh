@@ -25,7 +25,28 @@ assert by_orig[("18ul", "17ul")]["testFailed"] is True
 assert by_orig[("gte", "gt")]["verdict"] == "survived"
 assert by_orig[("gte", "gt")]["testRan"] is True
 assert by_orig[("gte", "gt")]["testFailed"] is False
+# spec_gap results killed by --test-cmd are counted and say so in detail
+s = d["summary"]
+assert s["specGap"] == 2, s
+assert s["specGapKilledByTest"] == 2, s
+for k in [("18ul", "17ul"), ("18ul", "19ul")]:
+    assert by_orig[k]["detail"].endswith("; --test-cmd failed (killed)"), by_orig[k]["detail"]
+assert by_orig[("gte", "gt")]["detail"].endswith("; --test-cmd passed"), by_orig[("gte", "gt")]["detail"]
 ' "$SCRATCH/l2_cmd.json"
+
+echo "=== Layer 2 Test 1b: text and Markdown summaries show spec_gap killed by --test-cmd ==="
+"$BIN" analyze --quiet --format text --z3rlimit 20 -j 2 \
+  --lines fixtures/ThresholdDemo.fst:9-10 \
+  --test-cmd 'sed -n "10p" "$TMT_MUTANT_FILE" | grep -q "18ul"' \
+  fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.txt" || true
+grep -q "| 2 spec_gap | 2 spec_gap_killed_by_test |" "$SCRATCH/l2_cmd.txt" || {
+  echo "FAIL: text summary lacks spec_gap_killed_by_test" >&2; cat "$SCRATCH/l2_cmd.txt" >&2; exit 1; }
+"$BIN" analyze --quiet --format markdown --z3rlimit 20 -j 2 \
+  --lines fixtures/ThresholdDemo.fst:9-10 \
+  --test-cmd 'sed -n "10p" "$TMT_MUTANT_FILE" | grep -q "18ul"' \
+  fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.md" || true
+grep -q "^| Spec gap (killed by --test-cmd) | 2 |$" "$SCRATCH/l2_cmd.md" || {
+  echo "FAIL: Markdown summary lacks Spec gap (killed by --test-cmd)" >&2; cat "$SCRATCH/l2_cmd.md" >&2; exit 1; }
 
 echo "=== Layer 2 Test 2: --c-file + --c-test-cmd operand trace (INPUT GAP + witness) ==="
 cat > "$SCRATCH/harness.c" <<'EOF'

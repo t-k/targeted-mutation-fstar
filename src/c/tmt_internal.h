@@ -572,6 +572,8 @@ void tmt_report_emit_ex(const tmt_config *cfg, const tmt_result_list *results,
 int tmt_explain_from_json(const tmt_config *cfg, const char *json_data, size_t json_len,
                           const char *query, FILE *out, FILE *err_out);
 void tmt_md_escape_cell(FILE *out, const char *s);
+void tmt_append_layer2_outcome(char *detail, size_t cap, bool test_ran, bool test_failed,
+                               bool test_timed_out);
 void tmt_md_code_span_cell(FILE *out, const char *s);
 bool tmt_sarif_encode_relative_uri(const char *path, char *out, size_t cap);
 bool tmt_sarif_encode_uri(const char *path, char *out, size_t cap);

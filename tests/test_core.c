@@ -3955,6 +3955,164 @@ static void test_v151_cross_check_fixes(const char *tsv_path) {
   printf("PASS: PICT v151-cross-check (%d rows + root-only skip + .fixtures hash + literal --exclude + partial trace)\n", rows);
 }
 
+/* spec_gap results killed by --test-cmd: summary count (text / Markdown / JSON)
+   and the Layer 2 outcome suffix appended to `detail`. Rows come from
+   verification/pict/spec-gap-killed-by-test.tsv. */
+static void fill_l2_result(tmt_trial_result *r, const char *id, const char *layer2) {
+  memset(r, 0, sizeof(*r));
+  snprintf(r->mutant.file, sizeof(r->mutant.file), "A.fst");
+  snprintf(r->mutant.finding_id, sizeof(r->mutant.finding_id), "%s", id);
+  snprintf(r->mutant.original_text, sizeof(r->mutant.original_text), "18ul");
+  snprintf(r->mutant.replacement_text, sizeof(r->mutant.replacement_text), "17ul");
+  r->mutant.cand.edit.line = 10;
+  r->mutant.cand.edit.col = 5;
+  snprintf(r->detail, sizeof(r->detail), "F* proof accepted mutant");
+  r->proof_passed = true;
+  if (strcmp(layer2, "test_failed") == 0) {
+    r->test_ran = true;
+    r->test_failed = true;
+  } else if (strcmp(layer2, "test_timeout_killed") == 0) {
+    r->test_ran = true;
+    r->test_failed = true;
+    r->test_timed_out = true;
+    snprintf(r->detail, sizeof(r->detail), "Layer 2 --test-cmd timed out after 2s (setup 0.0s, exec 2.0s)");
+  } else if (strcmp(layer2, "test_passed") == 0) {
+    r->test_ran = true;
+  } else if (strcmp(layer2, "proof_killed") == 0) {
+    r->proof_passed = false;
+    snprintf(r->detail, sizeof(r->detail), "F* rejected mutant");
+  }
+  tmt_append_layer2_outcome(r->detail, sizeof(r->detail), r->test_ran, r->test_failed, r->test_timed_out);
+  r->verdict = TmtPulseTypes_classify_verdict(false, false, r->proof_passed, r->test_ran, r->test_failed,
+                                              false, false, false, false);
+}
+
+static void test_spec_gap_killed_by_test(const char *tsv_path) {
+  /* detail suffix for each Layer 2 state */
+  {
+    tmt_trial_result r;
+    fill_l2_result(&r, "d1", "test_failed");
+    assert(strcmp(r.detail, "F* proof accepted mutant; --test-cmd failed (killed)") == 0);
+    assert(r.verdict == 2);
+    fill_l2_result(&r, "d2", "test_passed");
+    assert(strcmp(r.detail, "F* proof accepted mutant; --test-cmd passed") == 0);
+    assert(r.verdict == 5);
+    fill_l2_result(&r, "d3", "no_test");
+    assert(strcmp(r.detail, "F* proof accepted mutant") == 0);
+    assert(r.verdict == 2);
+    fill_l2_result(&r, "d4", "test_timeout_killed");
+    assert(strstr(r.detail, "timed out after 2s") != NULL);
+    assert(strstr(r.detail, "; --test-cmd timed out (killed)") != NULL);
+    fill_l2_result(&r, "d5", "proof_killed");
+    assert(strcmp(r.detail, "F* rejected mutant") == 0);
+    /* a Layer 2 timeout not counted as killed (verdict timeout) keeps its detail */
+    char to_detail[64] = "Layer 2 --test-cmd timed out after 2s";
+    tmt_append_layer2_outcome(to_detail, sizeof(to_detail), true, false, true);
+    assert(strcmp(to_detail, "Layer 2 --test-cmd timed out after 2s") == 0);
+    /* empty detail gets the outcome without a leading separator */
+    char empty[64] = "";
+    tmt_append_layer2_outcome(empty, sizeof(empty), true, true, false);
+    assert(strcmp(empty, "--test-cmd failed (killed)") == 0);
+    /* a near-full detail keeps its text and is cut to fit, NUL-terminated */
+    char full[32];
+    memset(full, 'x', 24);
+    memcpy(full + 24, "\xC3\xA9\xC3\xA9", 4); /* two 2-byte code points */
+    full[28] = '\0';
+    tmt_append_layer2_outcome(full, sizeof(full), true, false, false);
+    assert(strlen(full) == sizeof(full) - 1);
+    assert(memcmp(full + 24, "\xC3\xA9\xC3\xA9; -", 7) == 0);
+    /* a detail with no room left is unchanged */
+    char packed[8] = "abcdefg";
+    tmt_append_layer2_outcome(packed, sizeof(packed), true, true, false);
+    assert(strcmp(packed, "abcdefg") == 0);
+  }
+
+  FILE *fp = fopen(tsv_path, "r");
+  assert(fp != NULL);
+  char line[256];
+  assert(fgets(line, sizeof(line), fp) != NULL); /* header */
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  const char *out_path = "build/test_spec_gap_killed.out";
+  int rows = 0;
+  while (fgets(line, sizeof(line), fp)) {
+    char *cols[4];
+    int nc = 0;
+    char *p = line;
+    while (nc < 4 && p && *p) {
+      cols[nc++] = p;
+      char *tab = strchr(p, '\t');
+      if (tab) { *tab = '\0'; p = tab + 1; }
+      else {
+        size_t l = strlen(p);
+        while (l > 0 && (p[l - 1] == '\n' || p[l - 1] == '\r')) p[--l] = '\0';
+        break;
+      }
+    }
+    if (nc < 4) continue;
+    const char *layer2 = cols[0], *format = cols[1], *suppressed = cols[2], *companion = cols[3];
+    rows++;
+
+    tmt_trial_result items[2];
+    size_t n = 0;
+    fill_l2_result(&items[n++], "main", layer2);
+    items[0].suppressed_by_baseline = (strcmp(suppressed, "yes") == 0);
+    if (strcmp(companion, "spec_gap_no_test") == 0) fill_l2_result(&items[n++], "comp", "no_test");
+    else if (strcmp(companion, "survived_test_passed") == 0) fill_l2_result(&items[n++], "comp", "test_passed");
+    else if (strcmp(companion, "proof_killed") == 0) fill_l2_result(&items[n++], "comp", "proof_killed");
+    tmt_result_list rl = { items, n, n };
+
+    bool main_killed_by_test = (strcmp(layer2, "test_failed") == 0 || strcmp(layer2, "test_timeout_killed") == 0);
+    bool main_spec_gap = (items[0].verdict == 2);
+    bool main_supp = items[0].suppressed_by_baseline;
+    bool comp_spec_gap = (n == 2 && items[1].verdict == 2);
+    bool any_test_ran = items[0].test_ran || (n == 2 && items[1].test_ran);
+    /* text/Markdown leave baselined results out of the verdict counts; JSON keeps them */
+    bool json = (strcmp(format, "json") == 0);
+    size_t want_killed = (main_killed_by_test && (json || !main_supp)) ? 1 : 0;
+    size_t want_spec = ((main_spec_gap && (json || !main_supp)) ? 1 : 0) + (comp_spec_gap ? 1 : 0);
+
+    tmt_config_init(cfg);
+    cfg->format = json ? TMT_FMT_JSON : (strcmp(format, "markdown") == 0 ? TMT_FMT_MARKDOWN : TMT_FMT_TEXT);
+    tmt_report_meta meta;
+    memset(&meta, 0, sizeof(meta));
+    FILE *of = fopen(out_path, "wb");
+    assert(of != NULL);
+    tmt_report_emit_ex(cfg, &rl, &meta, of);
+    fclose(of);
+    size_t olen = 0;
+    char *obuf = tmt_read_file(out_path, &olen);
+    assert(obuf != NULL);
+    char want[128];
+    if (json) {
+      snprintf(want, sizeof(want), "\"specGap\": %zu,", want_spec);
+      assert(strstr(obuf, want) != NULL);
+      snprintf(want, sizeof(want), "\"specGapKilledByTest\": %zu", want_killed);
+      assert(strstr(obuf, want) != NULL);
+      if (strcmp(layer2, "test_failed") == 0) assert(strstr(obuf, "; --test-cmd failed (killed)\"") != NULL);
+    } else if (cfg->format == TMT_FMT_TEXT) {
+      snprintf(want, sizeof(want), "| %zu spec_gap |", want_spec);
+      assert(strstr(obuf, want) != NULL);
+      snprintf(want, sizeof(want), "| %zu spec_gap | %zu spec_gap_killed_by_test |", want_spec, want_killed);
+      if (any_test_ran || want_killed > 0) assert(strstr(obuf, want) != NULL);
+      else assert(strstr(obuf, "spec_gap_killed_by_test") == NULL);
+    } else {
+      snprintf(want, sizeof(want), "| Spec gap | %zu |\n", want_spec);
+      assert(strstr(obuf, want) != NULL);
+      snprintf(want, sizeof(want), "| Spec gap | %zu |\n| Spec gap (killed by --test-cmd) | %zu |\n",
+               want_spec, want_killed);
+      if (any_test_ran || want_killed > 0) assert(strstr(obuf, want) != NULL);
+      else assert(strstr(obuf, "Spec gap (killed by --test-cmd)") == NULL);
+    }
+    free(obuf);
+  }
+  fclose(fp);
+  free(cfg);
+  remove(out_path);
+  assert(rows >= 16);
+  printf("PASS: PICT spec-gap-killed-by-test (%d rows + detail suffix)\n", rows);
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
@@ -3982,6 +4140,7 @@ int main(int argc, char **argv) {
   test_v140_dogfood_fixes(argc >= 15 ? argv[14] : "verification/pict/v140-dogfood.tsv");
   test_v141_eta_and_scope_diagnostics(argc >= 16 ? argv[15] : "verification/pict/v141-eta-scope.tsv");
   test_v151_cross_check_fixes(argc >= 17 ? argv[16] : "verification/pict/v151-cross-check.tsv");
+  test_spec_gap_killed_by_test(argc >= 18 ? argv[17] : "verification/pict/spec-gap-killed-by-test.tsv");
   puts("ALL CORE UNIT TESTS PASSED");
   return 0;
 }

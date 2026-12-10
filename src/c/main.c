@@ -260,6 +260,8 @@ static void run_single_trial(const tmt_config *cfg,
     }
     if (test_grace_ex) out->grace_exited = true;
     if (test_grace_esc) out->grace_escalated = true;
+    tmt_append_layer2_outcome(out->detail, sizeof(out->detail),
+                              out->test_ran, out->test_failed, out->test_timed_out);
   }
 
   if (m->cand.ignored && cfg->audit_ignores) {

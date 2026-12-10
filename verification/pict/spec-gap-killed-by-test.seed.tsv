@@ -1,0 +1,7 @@
+Layer2	Format	Suppressed	Companion
+test_failed	json	no	survived_test_passed
+test_failed	text	no	spec_gap_no_test
+test_failed	markdown	no	none
+no_test	json	no	none
+test_timeout_killed	json	yes	proof_killed
+test_passed	text	no	none
