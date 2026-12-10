@@ -2,6 +2,12 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **`SPEC GAP` results killed by `--test-cmd` are visible in summaries and `detail`**: A `spec_gap` whose Layer 2 test failed (`testRan: true`, `testFailed: true`) was killed by the tests, but the summaries only showed the `specGap` total, so a run could read as "N specification holes" when every one of them was test-killed. The JSON `summary` now always includes `specGapKilledByTest`; the text summary adds `N spec_gap_killed_by_test` right after `spec_gap`, and the Markdown summary adds a `Spec gap (killed by --test-cmd)` row after `Spec gap`, both whenever Layer 2 ran (or the count is non-zero). Each counts over the same results as that format's `spec_gap` total. When Layer 2 runs, the trial `detail` now ends with `; --test-cmd failed (killed)`, `; --test-cmd timed out (killed)` (under `--test-timeout-as-killed`), or `; --test-cmd passed`. The verdict name `spec_gap` and the `testRan` / `testFailed` fields are unchanged, so `--skip-killed-from`, checkpoints, baselines, `--fail-on-spec-gaps`, and existing JSON consumers keep working; scripts that matched the exact text summary line `N spec_gap | N input_gap` need to allow the new field in between.
+
 ## [0.15.1] - 2026-12-05
 
 ### Fixed

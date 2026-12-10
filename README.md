@@ -22,7 +22,7 @@ In proof-carrying code, *"F\* verified it"* only proves that the implementation 
 | Verdict | Meaning |
 |---|---|
 | `PROOF KILLED` | F\* typechecker / SMT rejected the mutant — your specification protects this site |
-| `SPEC GAP` | F\* accepted the mutant (and either no Layer 2 test ran, or Layer 2 caught it) — strengthen `ensures` / refinement types |
+| `SPEC GAP` | F\* accepted the mutant (and either no Layer 2 test ran, or Layer 2 caught it) — strengthen `ensures` / refinement types. The ones Layer 2 caught (`testRan: true`, `testFailed: true`) are counted separately as `specGapKilledByTest` in the JSON `summary`, `spec_gap_killed_by_test` in the text summary, and `Spec gap (killed by --test-cmd)` in the Markdown summary |
 | `INPUT GAP` | Both F\* and Layer 2 tests accepted the mutant; no test passed the separating witness input |
 | `ASSERTION GAP` | Both F\* and Layer 2 tests accepted the mutant even though a test's operand trace diverged |
 | `SURVIVED` | Both F\* and Layer 2 tests accepted the mutant (non-traced site) |
@@ -169,7 +169,11 @@ Unknown rule names, malformed brackets, or unused `tmt:ignore` directives (match
 
 ### Layer 2 Quick Start (Extracted C + Operand Trace + CI Gate)
 
-For mutants that survive F\*'s proof (`SPEC GAP`), attach a Layer 2 test command (`--test-cmd`) and optional C operand tracing (`--c-file` + `--c-test-cmd`) to pinpoint missing boundary inputs (`INPUT GAP`) or missing assertions (`ASSERTION GAP`):
+For mutants that survive F\*'s proof (`SPEC GAP`), attach a Layer 2 test command (`--test-cmd`) and optional C operand tracing (`--c-file` + `--c-test-cmd`) to pinpoint missing boundary inputs (`INPUT GAP`) or missing assertions (`ASSERTION GAP`).
+
+A `SPEC GAP` whose `--test-cmd` failed was still killed — by the tests rather than by the proof — so the specification is weak but the mutant does not survive. Such results carry `testRan: true` and `testFailed: true`, their `detail` ends with `; --test-cmd failed (killed)` (or `; --test-cmd timed out (killed)` under `--test-timeout-as-killed`), and the summaries break them out of the `SPEC GAP` total: `specGapKilledByTest` in JSON (always present), `spec_gap_killed_by_test` in text and `Spec gap (killed by --test-cmd)` in Markdown (shown whenever Layer 2 ran). Mutants the tests let through get `; --test-cmd passed` appended to `detail`. The remaining `specGap - specGapKilledByTest` results are the ones no layer killed.
+
+Example:
 
 ```sh
 # 1. Create a minimal C test harness instrumented with tmt_c_probe.h
