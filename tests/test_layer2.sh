@@ -132,6 +132,7 @@ python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["count"
 
 # Missing fstar executable with pre-existing cache-dir must fail (exit 1), NOT report proof_killed!
 mkdir -p "$SCRATCH/fake_cache"
+printf fixture > "$SCRATCH/fake_cache/Dep.fst.checked"
 if "$BIN" analyze --quiet --fstar /nonexistent/fstar.exe --cache-dir "$SCRATCH/fake_cache" \
      --lines fixtures/ThresholdDemo.fst:10-10 fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
   echo "FAIL: missing fstar.exe returned exit 0" >&2

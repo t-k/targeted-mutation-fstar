@@ -1,0 +1,3 @@
+Cache: absent, missing, empty, unrelated, directory, hidden, zero, valid, mixed
+Timeout: default, explicit
+Quiet: off, on

@@ -54,6 +54,7 @@ $(TEST_BIN): $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c $(HEADERS)
 
 test: $(BIN) $(TEST_BIN)
 	$(TEST_BIN) verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+	python3 tests/test_cache_dir.py $(BIN)
 	sh tests/test_cli.sh $(BIN) verification/pict/orchestrator-cli.tsv
 	sh tests/test_layer2.sh $(BIN)
 

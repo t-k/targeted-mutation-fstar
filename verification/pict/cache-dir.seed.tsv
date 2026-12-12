@@ -1,0 +1,7 @@
+Cache	Timeout	Quiet
+absent	default	off
+empty	default	off
+empty	explicit	on
+valid	default	off
+valid	explicit	off
+valid	default	on

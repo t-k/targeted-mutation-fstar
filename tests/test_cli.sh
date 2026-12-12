@@ -848,8 +848,10 @@ dep_hook_lines = open(dep_hook_log).read().strip().splitlines()
 assert "baseline:timeout" in dep_hook_lines, dep_hook_lines
 
 # 5b. With --cache-dir (skipping baseline cache build), dep-graph timeout reports baselineStage=dep-graph and baseline-dep-graph:timeout
-cache_dir_v070 = os.path.join(scratch, "empty_cache_v070")
+cache_dir_v070 = os.path.join(scratch, "prebuilt_cache_v070")
 os.makedirs(cache_dir_v070, exist_ok=True)
+with open(os.path.join(cache_dir_v070, "Dep.fst.checked"), "wb") as checked:
+    checked.write(b"fixture")
 dep_hook_log2 = os.path.join(scratch, "dep_hook2_v070.log")
 res_dt2 = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_dep_slow,
@@ -2313,6 +2315,8 @@ assert "est. ~" not in res_q.stderr and "Evaluating " not in res_q.stderr, res_q
 # 3. --cache-dir skips F* baseline, so no fabricated ETA is printed
 cache_dir = os.path.join(ws, "prebuilt_cache")
 os.makedirs(cache_dir, exist_ok=True)
+with open(os.path.join(cache_dir, "Dep.fst.checked"), "wb") as checked:
+    checked.write(b"fixture")
 res_cd = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "--cache-dir", cache_dir, "-j", "1", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
