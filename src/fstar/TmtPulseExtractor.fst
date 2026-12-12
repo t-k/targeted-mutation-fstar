@@ -911,18 +911,23 @@ fn extract_fst
         cursor := stop;
       }
     } else if (in_exec && T.is_digit c0) {
-      // Suffixed integer literal e.g. `1ul`, `226uy`, `0sz` -> emit threshold dec/inc (+ zero in full mode)
+      // Full mode also covers decimal nat/int literals in expressions and patterns.
       let stop = L.scan_int_literal_end source size next1;
       let last_ch = L.peek source size (U32.sub stop 1ul);
       let is_typed_lit =
         U32.gt stop next1 &&
         (last_ch = 108uy || last_ch = 121uy || last_ch = 115uy || last_ch = 76uy || last_ch = 122uy);
+      let following = L.peek source size stop;
+      let previous = if (U32.gt at 0ul) { L.peek source size (U32.sub at 1ul) } else { 0uy };
+      let decimal = full_mode && previous <> 46uy &&
+                    following <> 46uy && not (T.is_ident_continue following);
+      let eligible = is_typed_lit || decimal;
       let sp : T.span = { first = at; last = stop; line = ln; col = col };
-      emit_candidate output capacity count_ref is_typed_lit
+      emit_candidate output capacity count_ref eligible
         (T.make_candidate T.rule_int_literal_threshold T.kind_threshold_dec T.kind_threshold_dec sp is_ign);
-      emit_candidate output capacity count_ref is_typed_lit
+      emit_candidate output capacity count_ref eligible
         (T.make_candidate T.rule_int_literal_threshold T.kind_threshold_inc T.kind_threshold_inc sp is_ign);
-      emit_candidate output capacity count_ref (full_mode && is_typed_lit)
+      emit_candidate output capacity count_ref (full_mode && eligible)
         (T.make_candidate T.rule_int_literal_zero T.kind_lit_zero T.kind_lit_zero sp is_ign);
       cursor := stop;
     } else if (c0 = 61uy) {

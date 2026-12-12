@@ -2101,11 +2101,22 @@ TmtPulseExtractor_extract_fst(
           stop > next1 &&
             (last_ch == 108U || last_ch == 121U || last_ch == 115U || last_ch == 76U ||
               last_ch == 122U);
+        uint8_t following = TmtPulseLexer_peek(source, size, stop);
+        uint8_t previous;
+        if (at > 0U)
+          previous = TmtPulseLexer_peek(source, size, at - 1U);
+        else
+          previous = 0U;
+        bool
+        decimal =
+          full_mode && previous != 46U && following != 46U &&
+            !TmtPulseTypes_is_ident_continue(following);
+        bool eligible = is_typed_lit || decimal;
         TmtPulseTypes_span sp = { .first = at, .last = stop, .line = ln, .col = col };
         TmtPulseExtractor_emit_candidate(output,
           capacity,
           &count_ref,
-          is_typed_lit,
+          eligible,
           TmtPulseTypes_make_candidate(TmtPulseTypes_rule_int_literal_threshold,
             TmtPulseTypes_kind_threshold_dec,
             TmtPulseTypes_kind_threshold_dec,
@@ -2114,7 +2125,7 @@ TmtPulseExtractor_extract_fst(
         TmtPulseExtractor_emit_candidate(output,
           capacity,
           &count_ref,
-          is_typed_lit,
+          eligible,
           TmtPulseTypes_make_candidate(TmtPulseTypes_rule_int_literal_threshold,
             TmtPulseTypes_kind_threshold_inc,
             TmtPulseTypes_kind_threshold_inc,
@@ -2123,7 +2134,7 @@ TmtPulseExtractor_extract_fst(
         TmtPulseExtractor_emit_candidate(output,
           capacity,
           &count_ref,
-          full_mode && is_typed_lit,
+          full_mode && eligible,
           TmtPulseTypes_make_candidate(TmtPulseTypes_rule_int_literal_zero,
             TmtPulseTypes_kind_lit_zero,
             TmtPulseTypes_kind_lit_zero,

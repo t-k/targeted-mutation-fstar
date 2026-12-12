@@ -1,0 +1,7 @@
+Mode	Source	Via	Mention
+auto	root	cli	no
+auto	nested	config	yes
+isolated	nested	cli	yes
+mutant-file	nested	config	no
+mutant-file	root	cli	yes
+isolated	root	config	no

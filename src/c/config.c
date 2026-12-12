@@ -354,9 +354,17 @@ static void find_json_env_list(const char *json, const char *key,
   }
 }
 
+static bool parse_test_mode(tmt_config *cfg, const char *mode) {
+  if (strcmp(mode, "auto") == 0) cfg->test_mode = TMT_TEST_AUTO;
+  else if (strcmp(mode, "isolated") == 0) cfg->test_mode = TMT_TEST_ISOLATED;
+  else if (strcmp(mode, "mutant-file") == 0) cfg->test_mode = TMT_TEST_MUTANT_FILE;
+  else return false;
+  return true;
+}
+
 static bool is_known_config_key(const char *key) {
   static const char *const known[] = {
-    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "afterAbnormalExit", "afterFailedTrial",
+    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "testMode", "afterAbnormalExit", "afterFailedTrial",
     "cFile", "cTestCmd",
     "baseline", "include", "exclude", "checkpointInputs", "checkpointEnv", "skipKilledFrom",
     "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
@@ -418,6 +426,9 @@ void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
   if (find_json_string(json, "krml", tmp, sizeof(tmp))) snprintf(cfg->krml_exe, sizeof(cfg->krml_exe), "%s", tmp);
   if (find_json_string(json, "fstarArgs", tmp, sizeof(tmp))) snprintf(cfg->fstar_args, sizeof(cfg->fstar_args), "%s", tmp);
   if (find_json_string(json, "testCmd", tmp, sizeof(tmp))) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", tmp);
+  if (find_json_string(json, "testMode", tmp, sizeof(tmp)) && !parse_test_mode(cfg, tmp)) {
+    fprintf(stderr, "warning: invalid testMode '%s' in %s (expected auto|isolated|mutant-file)\n", tmp, path);
+  }
   if (find_json_string(json, "afterAbnormalExit", tmp, sizeof(tmp))) snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", tmp);
   if (find_json_string(json, "afterFailedTrial", tmp, sizeof(tmp))) snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", tmp);
   if (find_json_string(json, "cFile", tmp, sizeof(tmp))) snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", tmp);
@@ -501,7 +512,7 @@ static bool parse_line_filter(const char *arg, tmt_line_filter *out) {
 static bool option_takes_value(const char *a) {
   static const char *const opts[] = {
     "--min-completion-rate", "--checkpoint-input", "--checkpoint-env", "--fstar", "--krml",
-    "-I", "--include", "--cache-dir", "--fstar-args", "--test-cmd",
+    "-I", "--include", "--cache-dir", "--fstar-args", "--test-cmd", "--test-mode",
     "--after-abnormal-exit", "--after-failed-trial", "--c-file", "--c-test-cmd",
     "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
     "--exclude", "--mutators", "--profile", "--fn", "-j", "--concurrency",
@@ -579,6 +590,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->markdown_summary = true;
     } else if (strcmp(a, "--test-timeout-as-killed") == 0) {
       cfg->test_timeout_as_killed = true;
+    } else if (strcmp(a, "--sanity-check-test-cmd") == 0) {
+      cfg->sanity_check_test_cmd = true;
+    } else if (strcmp(a, "--pal-equivalence") == 0) {
+      cfg->pal_equivalence = true;
     } else if (strcmp(a, "--fast-fn") == 0) {
       cfg->fast_fn = true;
     } else if (strcmp(a, "--no-fast-stage") == 0) {
@@ -663,6 +678,11 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       snprintf(cfg->fstar_args, sizeof(cfg->fstar_args), "%s", argv[++i]);
     } else if (strcmp(a, "--test-cmd") == 0 && i + 1 < argc) {
       snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", argv[++i]);
+    } else if (strcmp(a, "--test-mode") == 0 && i + 1 < argc) {
+      if (!parse_test_mode(cfg, argv[++i])) {
+        snprintf(err, err_cap, "unknown --test-mode '%s' (expected auto|isolated|mutant-file)", argv[i]);
+        return false;
+      }
     } else if (strcmp(a, "--after-abnormal-exit") == 0 && i + 1 < argc) {
       snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", argv[++i]);
     } else if (strcmp(a, "--after-failed-trial") == 0 && i + 1 < argc) {
@@ -918,6 +938,9 @@ void tmt_print_help(FILE *out) {
     "  --baseline-timeout SEC  Baseline verification / --test-cmd timeout in seconds (default: 6x/2x --timeout)\n"
     "  --kill-grace SEC        Grace period after SIGTERM before SIGKILL on timeout (POSIX; default: 2)\n"
     "  -j, --concurrency N     Parallel workers (default: auto CPU cores, capped at 8)\n"
+    "  --pal-equivalence       Report possible runtime-equivalent mutants in PAL-generated Pulse\n"
+    "  --sanity-check-test-cmd Require Layer 2 to reject a deliberately invalid baseline source\n"
+    "  --test-mode MODE        Layer 2 workspace: auto (default), isolated, or mutant-file\n"
     "  --proof-only            Layer 1 only (F* proof oracle; skip Layer 2 tests)\n"
     "  --no-config             Ignore project targeted-mutation-fstar.json config file\n"
     "  --audit-ignores         Evaluate tmt:ignore candidates and warn if they hide killable mutations\n"

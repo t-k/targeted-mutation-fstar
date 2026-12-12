@@ -332,12 +332,12 @@ const char *tmt_suggest_option_name(const char *input) {
     "-I", "--include", "-j", "--concurrency",
     "--list", "--list-rules", "--proof-only", "--no-config",
     "--audit-ignores", "--clean-created", "--markdown-summary", "--test-timeout-as-killed",
-    "--fast-fn", "--no-fast-stage",
+    "--fast-fn", "--no-fast-stage", "--pal-equivalence", "--sanity-check-test-cmd",
     "--include-specs", "--fail-on-gaps", "--fail-on-spec-gaps",
     "--fail-on-timeout", "--min-completion-rate", "--require-candidates",
     "--check-dependents", "--retest", "--report-only", "--replace-baseline",
     "--checkpoint-input", "--checkpoint-env", "--undo-changes", "--fstar", "--krml",
-    "--cache-dir", "--fstar-args", "--test-cmd",
+    "--cache-dir", "--fstar-args", "--test-cmd", "--test-mode",
     "--after-abnormal-exit", "--after-failed-trial",
     "--c-file", "--c-test-cmd", "--z3rlimit", "--timeout",
     "--baseline-timeout", "--kill-grace", "--exclude",
@@ -476,8 +476,28 @@ static bool match_kw_at(const char *s, size_t len, size_t pos, const char *kw) {
   size_t klen = strlen(kw);
   if (pos + klen > len) return false;
   if (memcmp(s + pos, kw, klen) != 0) return false;
-  if (pos + klen < len && (isalnum((unsigned char)s[pos + klen]) || s[pos + klen] == '_')) return false;
+  if (pos + klen < len && (isalnum((unsigned char)s[pos + klen]) || s[pos + klen] == '_' || s[pos + klen] == '\'')) return false;
   return true;
+}
+
+static size_t declaration_name_start(const char *src, size_t start, size_t end) {
+  static const char *const modifiers[] = {"private", "inline_for_extraction", "noextract", "unfold"};
+  size_t p = start;
+  for (;;) {
+    size_t i = 0;
+    while (i < sizeof(modifiers) / sizeof(modifiers[0]) &&
+           !match_kw_at(src, end, p, modifiers[i])) i++;
+    if (i == sizeof(modifiers) / sizeof(modifiers[0])) break;
+    p += strlen(modifiers[i]);
+    while (p < end && (src[p] == ' ' || src[p] == '\t')) p++;
+  }
+  if (match_kw_at(src, end, p, "fn")) p += 2;
+  else if (match_kw_at(src, end, p, "let")) p += 3;
+  else return end;
+  while (p < end && (src[p] == ' ' || src[p] == '\t')) p++;
+  if (match_kw_at(src, end, p, "rec")) p += 3;
+  while (p < end && (src[p] == ' ' || src[p] == '\t')) p++;
+  return p;
 }
 
 void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out, size_t cap) {
@@ -491,26 +511,8 @@ void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out
     if (pos < len) pos++;
     if (ls > offset) break;
 
-    size_t p = ls;
-    /* Skip optional modifiers at column 1 */
-    while (p < le) {
-      if (match_kw_at(src, le, p, "private")) { p += 7; }
-      else if (match_kw_at(src, le, p, "inline_for_extraction")) { p += 21; }
-      else if (match_kw_at(src, le, p, "noextract")) { p += 9; }
-      else if (match_kw_at(src, le, p, "unfold")) { p += 6; }
-      else break;
-      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
-    }
-    bool is_decl = false;
-    if (match_kw_at(src, le, p, "fn")) {
-      p += 2; is_decl = true;
-    } else if (match_kw_at(src, le, p, "let")) {
-      p += 3; is_decl = true;
-      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
-      if (match_kw_at(src, le, p, "rec")) p += 3;
-    }
-    if (is_decl) {
-      while (p < le && (src[p] == ' ' || src[p] == '\t')) p++;
+    size_t p = declaration_name_start(src, ls, le);
+    if (p < le) {
       size_t ns = p;
       while (p < le && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '\'')) p++;
       if (p > ns) {
@@ -558,25 +560,7 @@ bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len) {
     unsigned char c0 = (unsigned char)src[lstart];
     if (c0 != 'f' && c0 != 'l' && c0 != 'p' && c0 != 'i' && c0 != 'n' && c0 != 'u') continue;
 
-    size_t p = lstart;
-    while (p < lend) {
-      if (match_kw_at(src, lend, p, "private")) { p += 7; }
-      else if (match_kw_at(src, lend, p, "inline_for_extraction")) { p += 21; }
-      else if (match_kw_at(src, lend, p, "noextract")) { p += 9; }
-      else if (match_kw_at(src, lend, p, "unfold")) { p += 6; }
-      else break;
-      while (p < lend && (src[p] == ' ' || src[p] == '\t')) p++;
-    }
-    bool is_decl = false;
-    if (match_kw_at(src, lend, p, "fn")) {
-      p += 2; is_decl = true;
-    } else if (match_kw_at(src, lend, p, "let")) {
-      p += 3; is_decl = true;
-      while (p < lend && (src[p] == ' ' || src[p] == '\t')) p++;
-      if (match_kw_at(src, lend, p, "rec")) p += 3;
-    }
-    if (!is_decl) continue;
-    while (p < lend && (src[p] == ' ' || src[p] == '\t')) p++;
+    size_t p = declaration_name_start(src, lstart, lend);
     size_t ns = p;
     while (p < lend && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '\'')) p++;
     if (p > ns) {
@@ -598,6 +582,127 @@ bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len) {
   idx->fn_count = fcnt;
   return true;
 }
+
+typedef struct {
+  const char *start;
+  size_t len;
+} pal_token;
+
+static pal_token pal_next_token(const char **cursor, const char *end) {
+  while (*cursor < end && isspace((unsigned char)**cursor)) ++*cursor;
+  const char *start = *cursor;
+  if (*cursor < end) {
+    if (isalnum((unsigned char)**cursor) || **cursor == '_') {
+      do { ++*cursor; }
+      while (*cursor < end && (isalnum((unsigned char)**cursor) || **cursor == '_' ||
+                               **cursor == '.' || **cursor == '\''));
+    } else {
+      ++*cursor;
+    }
+  }
+  return (pal_token){start, (size_t)(*cursor - start)};
+}
+
+static bool pal_token_is(pal_token tok, const char *text, size_t len) {
+  return tok.len == len && memcmp(tok.start, text, len) == 0;
+}
+
+#define PAL_TOKEN_IS(tok, literal) pal_token_is(tok, literal, sizeof(literal) - 1)
+
+static bool pal_size_literal(pal_token tok) {
+  if (tok.len < 3 || memcmp(tok.start + tok.len - 2, "sz", 2) != 0) return false;
+  for (size_t i = 0; i < tok.len - 2; i++) {
+    if (!isdigit((unsigned char)tok.start[i])) return false;
+  }
+  return true;
+}
+
+static bool pal_zero_product(const char *line, const char *end, const char *first, const char *last) {
+  const char *next = line;
+  for (pal_token t = pal_next_token(&next, end); t.len && t.start < first;
+       t = pal_next_token(&next, end)) {
+    if (!PAL_TOKEN_IS(t, "(")) continue;
+    const char *p = next;
+    pal_token lhs = pal_next_token(&p, end);
+    if (!pal_size_literal(lhs)) continue;
+    if (!PAL_TOKEN_IS(pal_next_token(&p, end), "`") ||
+        !PAL_TOKEN_IS(pal_next_token(&p, end), "SizeT.mul") ||
+        !PAL_TOKEN_IS(pal_next_token(&p, end), "`")) continue;
+    pal_token rhs = pal_next_token(&p, end);
+    if (!pal_size_literal(rhs) || !PAL_TOKEN_IS(pal_next_token(&p, end), ")")) continue;
+    if ((lhs.start == first && lhs.start + lhs.len == last && PAL_TOKEN_IS(rhs, "0sz")) ||
+        (rhs.start == first && rhs.start + rhs.len == last && PAL_TOKEN_IS(lhs, "0sz"))) return true;
+  }
+  return false;
+}
+
+static bool pal_ghost_call(const char *line, const char *end, const char *first) {
+  pal_token callee = pal_next_token(&line, end);
+  if (!PAL_TOKEN_IS(callee, "array_offset_fits") &&
+      !PAL_TOKEN_IS(callee, "Pulse.Lib.C.Palow.Array.array_offset_fits")) return false;
+  if (line > first) return false;
+  const char *semi = memchr(line, ';', (size_t)(end - line));
+  if (!semi || first >= semi) return false;
+  line = semi + 1;
+  return pal_next_token(&line, end).len == 0;
+}
+
+static bool pal_minmax_boundary(const char *input, const char *end, const char *op) {
+  /* Match PAL's same-location reload and identical cleanup in both arms. */
+  static const char pattern[] =
+    "let $0 = uint64_t_read $1 ; if ( ( $2 ` @ ` $0 ) ) "
+    "{ let $3 = uint64_t_read $1 ; uint64_t_forget $1 ; uint64_t_stack_free $1 ; $3 } "
+    "else { uint64_t_forget $1 ; uint64_t_stack_free $1 ; $2 }";
+  const char *q = pattern;
+  pal_token bindings[4] = {{0}};
+  while (*q) {
+    const char *space = strchr(q, ' ');
+    size_t len = space ? (size_t)(space - q) : strlen(q);
+    pal_token got = pal_next_token(&input, end);
+    if (!got.len) return false;
+    if (q[0] == '$') {
+      pal_token *binding = &bindings[q[1] - '0'];
+      if (!binding->start) {
+        if (!(isalpha((unsigned char)got.start[0]) || got.start[0] == '_') ||
+            memchr(got.start, '.', got.len)) return false;
+        *binding = got;
+      } else if (!pal_token_is(got, binding->start, binding->len)) return false;
+    } else if (*q == '@') {
+      if (got.len <= sizeof("UInt64.") - 1 || got.start + sizeof("UInt64.") - 1 != op ||
+          (!PAL_TOKEN_IS(got, "UInt64.lt") && !PAL_TOKEN_IS(got, "UInt64.lte") &&
+           !PAL_TOKEN_IS(got, "UInt64.gt") && !PAL_TOKEN_IS(got, "UInt64.gte"))) return false;
+    } else if (!pal_token_is(got, q, len)) return false;
+    if (!space) break;
+    q = space + 1;
+  }
+  return true;
+}
+
+const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTypes_candidate *c) {
+  uint32_t row = c->edit.line;
+  if (row == 0 || row > idx->line_count) return NULL;
+  const char *src = idx->src, *end = src + idx->len;
+  const char *line = src + idx->line_starts[row - 1];
+  const char *line_end = row < idx->line_count ? src + idx->line_starts[row] : end;
+  const char *first = src + c->edit.first;
+  const char *last = src + c->edit.last;
+  const char *header = strchr(src, '\n');
+  if (!header || strncmp(header, "\n(* Generated by pal.", sizeof("\n(* Generated by pal.") - 1) != 0)
+    return NULL;
+
+  if ((c->rule_id == 7 || c->rule_id == 16) &&
+      strstr(header, "\nmodule SizeT = FStar.SizeT\n") &&
+      pal_zero_product(line, line_end, first, last)) return "zero-product";
+
+  if (c->rule_id == 1 && row > 1 && strstr(header, "\nmodule UInt64 = FStar.UInt64\n") &&
+      pal_minmax_boundary(src + idx->line_starts[row - 2], end, first)) return "min-max-boundary";
+
+  if (strstr(header, "\nopen Pulse.Lib.C.Palow.Array\n") &&
+      pal_ghost_call(line, line_end, first)) return "ghost-call";
+  return NULL;
+}
+
+#undef PAL_TOKEN_IS
 
 void tmt_file_index_free(tmt_file_index *idx) {
   free(idx->line_starts);
@@ -1573,7 +1678,7 @@ static bool terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, bool for_in
 }
 #endif
 
-int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
+static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block,
                            uint32_t timeout_sec, uint32_t kill_grace_sec,
                            bool *timed_out, bool *grace_escalated,
                            char *err_buf, size_t err_cap) {
@@ -1617,7 +1722,7 @@ int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
   memset(&pi, 0, sizeof(pi));
   HANDLE job = CreateJobObjectA(NULL, NULL);
   if (!CreateProcessA(NULL, cmdline, NULL, NULL, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED,
-                      NULL, (cwd && cwd[0]) ? cwd : NULL, &si, &pi)) {
+                      env_block, (cwd && cwd[0]) ? cwd : NULL, &si, &pi)) {
     CloseHandle(err_r); CloseHandle(err_w);
     if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
     if (job) CloseHandle(job);
@@ -1668,6 +1773,7 @@ int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
   if (timed_out && *timed_out) return 124;
   return (int)exit_code;
 #else
+  (void)env_block;
   int err_pipe[2] = {-1, -1};
   if (err_buf && err_cap > 0) {
     if (pipe(err_pipe) != 0) { err_pipe[0] = err_pipe[1] = -1; }
@@ -1768,6 +1874,14 @@ int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
 #endif
 }
 
+int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
+                           uint32_t timeout_sec, uint32_t kill_grace_sec,
+                           bool *timed_out, bool *grace_escalated,
+                           char *err_buf, size_t err_cap) {
+  return run_cmd_with_env(argv, cwd, NULL, timeout_sec, kill_grace_sec,
+                          timed_out, grace_escalated, err_buf, err_cap);
+}
+
 int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
                         uint32_t timeout_sec, uint32_t kill_grace_sec,
                         bool *timed_out,
@@ -1776,8 +1890,13 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
                                 timed_out, NULL, err_buf, err_cap);
 }
 
-int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
+#ifdef _WIN32
+static char *build_win_env_block(const char *k1, const char *v1, const char *k2, const char *v2);
+#endif
+
+static int run_shell_with_env(const char *cmd, const char *cwd,
                                      const char *extra_env_key, const char *extra_env_val,
+                                     const char *key2, const char *val2,
                                      uint32_t timeout_sec, uint32_t kill_grace_sec,
                                      bool *timed_out, bool *grace_escalated,
                                      char *err_buf, size_t err_cap) {
@@ -1785,12 +1904,16 @@ int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
   if (grace_escalated) *grace_escalated = false;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
 #ifdef _WIN32
+  char *env = NULL;
   if (extra_env_key && extra_env_key[0] && extra_env_val) {
-    SetEnvironmentVariableA(extra_env_key, extra_env_val);
+    env = build_win_env_block(extra_env_key, extra_env_val, key2, val2);
+    if (!env) return -1;
   }
   char *argv[] = {"cmd.exe", "/c", (char *)cmd, NULL};
-  return tmt_run_cmd_timeout_ex(argv, cwd, timeout_sec, kill_grace_sec,
-                                timed_out, grace_escalated, err_buf, err_cap);
+  int rc = run_cmd_with_env(argv, cwd, env, timeout_sec, kill_grace_sec,
+                            timed_out, grace_escalated, err_buf, err_cap);
+  free(env);
+  return rc;
 #else
   int err_pipe[2] = {-1, -1};
   if (err_buf && err_cap > 0) {
@@ -1807,8 +1930,9 @@ int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
       if (chdir(cwd) != 0) _exit(127);
     }
     if (extra_env_key && extra_env_key[0] && extra_env_val) {
-      setenv(extra_env_key, extra_env_val, 1);
+      if (setenv(extra_env_key, extra_env_val, 1) != 0) _exit(127);
     }
+    if (key2 && setenv(key2, val2, 1) != 0) _exit(127);
     int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       dup2(devnull, STDIN_FILENO);
@@ -1867,6 +1991,22 @@ int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
   if (WIFSIGNALED(status)) return -(1000 + WTERMSIG(status));
   return -1;
 #endif
+}
+
+int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
+                                     const char *extra_env_key, const char *extra_env_val,
+                                     uint32_t timeout_sec, uint32_t kill_grace_sec,
+                                     bool *timed_out, bool *grace_escalated,
+                                     char *err_buf, size_t err_cap) {
+  return run_shell_with_env(cmd, cwd, extra_env_key, extra_env_val, NULL, NULL,
+                            timeout_sec, kill_grace_sec, timed_out, grace_escalated, err_buf, err_cap);
+}
+
+int tmt_run_shell_mutant(const char *cmd, const char *cwd, const char *path, const char *rel,
+                         uint32_t timeout_sec, uint32_t kill_grace_sec,
+                         bool *timed_out, bool *grace_escalated, char *err_buf, size_t err_cap) {
+  return run_shell_with_env(cmd, cwd, "TMT_MUTANT_FILE", path, "TMT_MUTANT_REL", rel,
+                            timeout_sec, kill_grace_sec, timed_out, grace_escalated, err_buf, err_cap);
 }
 
 int tmt_run_shell_timeout_capture(const char *cmd, const char *cwd,
@@ -1956,7 +2096,7 @@ void tmt_extract_stderr_excerpt(const char *raw, char *out, size_t out_cap) {
 static char *build_win_env_block(const char *k1, const char *v1, const char *k2, const char *v2) {
   LPCH cur = GetEnvironmentStringsA();
   if (!cur) return NULL;
-  size_t k1l = strlen(k1), k2l = strlen(k2);
+  size_t k1l = strlen(k1), k2l = k2 ? strlen(k2) : 0;
   size_t cap = 4096;
   char *out = (char *)malloc(cap);
   if (!out) { FreeEnvironmentStringsA(cur); return NULL; }
@@ -1964,7 +2104,7 @@ static char *build_win_env_block(const char *k1, const char *v1, const char *k2,
   for (const char *p = cur; *p; ) {
     size_t n = strlen(p);
     bool skip = (_strnicmp(p, k1, k1l) == 0 && p[k1l] == '=') ||
-                (_strnicmp(p, k2, k2l) == 0 && p[k2l] == '=');
+                (k2 && _strnicmp(p, k2, k2l) == 0 && p[k2l] == '=');
     if (!skip) {
       if (used + n + 2 > cap) {
         size_t ncap = (used + n + 2) * 2;
@@ -1979,14 +2119,14 @@ static char *build_win_env_block(const char *k1, const char *v1, const char *k2,
   }
   FreeEnvironmentStringsA(cur);
   size_t e1l = k1l + 1 + strlen(v1) + 1;
-  size_t e2l = k2l + 1 + strlen(v2) + 1;
+  size_t e2l = k2 ? k2l + 1 + strlen(v2) + 1 : 0;
   if (used + e1l + e2l + 2 > cap) {
     char *nb = (char *)realloc(out, used + e1l + e2l + 2);
     if (!nb) { free(out); return NULL; }
     out = nb;
   }
   used += (size_t)snprintf(out + used, e1l, "%s=%s", k1, v1) + 1;
-  used += (size_t)snprintf(out + used, e2l, "%s=%s", k2, v2) + 1;
+  if (k2) used += (size_t)snprintf(out + used, e2l, "%s=%s", k2, v2) + 1;
   out[used] = '\0';
   return out;
 }

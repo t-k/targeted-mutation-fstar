@@ -63,6 +63,8 @@ typedef struct {
   bool verbose;
   bool timeout_explicit;
   bool fast_fn;
+  bool pal_equivalence;
+  bool sanity_check_test_cmd;
   bool no_fast_stage;
   bool full_mutators;
   bool checkpoint_reset_on_mismatch;
@@ -87,6 +89,7 @@ typedef struct {
   char cache_dir[TMT_MAX_PATH];
   char fstar_args[1024];
   char test_cmd[1024];
+  enum { TMT_TEST_AUTO, TMT_TEST_ISOLATED, TMT_TEST_MUTANT_FILE } test_mode;
   char after_abnormal_exit[1024];
   char after_failed_trial[1024];
   char c_file[TMT_MAX_PATH];
@@ -147,6 +150,7 @@ typedef struct {
   char finding_id[128];
   char file_hash[17];
   bool is_undo_hunk;
+  const char *pal_hint;
 } tmt_mutant;
 
 typedef struct {
@@ -312,6 +316,7 @@ typedef struct {
 } tmt_file_index;
 
 bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len);
+const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTypes_candidate *c);
 void tmt_file_index_free(tmt_file_index *idx);
 void tmt_file_index_enclosing_fn(const tmt_file_index *idx, uint32_t offset, char *out, size_t cap);
 void tmt_file_index_source_line(const tmt_file_index *idx, uint32_t line_no, char *out, size_t cap);
@@ -367,6 +372,9 @@ int tmt_run_cmd_timeout(char *const argv[], const char *cwd,
                         uint32_t timeout_sec, uint32_t kill_grace_sec,
                         bool *timed_out,
                         char *err_buf, size_t err_cap);
+int tmt_run_shell_mutant(const char *cmd, const char *cwd, const char *path, const char *rel,
+                         uint32_t timeout_sec, uint32_t kill_grace_sec,
+                         bool *timed_out, bool *grace_escalated, char *err_buf, size_t err_cap);
 int tmt_run_shell_timeout_capture_ex(const char *cmd, const char *cwd,
                                      const char *extra_env_key, const char *extra_env_val,
                                      uint32_t timeout_sec, uint32_t kill_grace_sec,
@@ -519,6 +527,7 @@ bool tmt_fstar_check_mutant(const tmt_config *cfg,
                             char *detail, size_t detail_cap);
 
 /* c_oracle.c */
+bool tmt_test_uses_mutant_file(const tmt_config *cfg);
 bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                    const char *sample_file,
                                    const char *sample_bytes, size_t sample_len,

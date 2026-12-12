@@ -196,6 +196,42 @@ static bool create_isolated_workspace(const char *src_root, const char *dst_root
   return create_isolated_workspace_rec(src_root, dst_root, abs_dst, rel_mut_file, mut_data, mut_len, placed, 0);
 }
 
+bool tmt_test_uses_mutant_file(const tmt_config *cfg) {
+  return cfg->test_mode == TMT_TEST_MUTANT_FILE ||
+         (cfg->test_mode == TMT_TEST_AUTO && strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL);
+}
+
+static bool prepare_test_source(const tmt_config *cfg, const char *file,
+                                const char *bytes, size_t len, const char *dir,
+                                const char *direct_name, char *rel, char *path, char *workspace) {
+  bool direct = tmt_test_uses_mutant_file(cfg);
+  if (!normalize_rel_path(cfg->work_root, file, rel, TMT_MAX_PATH)) {
+    if (!direct) return false;
+    tmt_normalize_display_path(cfg->work_root, file, rel, TMT_MAX_PATH);
+  }
+  char prepared[TMT_MAX_PATH];
+  if (direct) {
+    int n = snprintf(prepared, sizeof(prepared), "%s/%s", dir, direct_name);
+    if (n < 0 || n >= (int)sizeof(prepared) || !tmt_write_file(prepared, bytes, len)) return false;
+  } else {
+    int n = snprintf(workspace, TMT_MAX_PATH, "%s/workspace", dir);
+    if (n < 0 || n >= TMT_MAX_PATH) return false;
+    n = snprintf(prepared, sizeof(prepared), "%s/%s", workspace, rel);
+    if (n < 0 || n >= (int)sizeof(prepared)) return false;
+    tmt_rm_rf(workspace);
+    bool placed = false;
+    if (!create_isolated_workspace(cfg->work_root, workspace, rel, bytes, len, &placed) || !placed) return false;
+  }
+#ifdef _WIN32
+  return _fullpath(path, prepared, TMT_MAX_PATH) != NULL;
+#else
+  char resolved[PATH_MAX];
+  if (!realpath(prepared, resolved) || strlen(resolved) >= TMT_MAX_PATH) return false;
+  snprintf(path, TMT_MAX_PATH, "%s", resolved);
+  return true;
+#endif
+}
+
 bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                    const char *sample_file,
                                    const char *sample_bytes, size_t sample_len,
@@ -211,36 +247,17 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
   char cmd_err[512] = "";
   double t0 = tmt_now_ms();
   uint32_t base_to = cfg->baseline_timeout_sec > 0 ? cfg->baseline_timeout_sec : (cfg->timeout_sec * 2);
-  if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
-    char base_path[TMT_MAX_PATH];
-    snprintf(base_path, sizeof(base_path), "%s/baseline_unmutated.fst", scratch_dir);
-    if (!tmt_write_file(base_path, sample_bytes, sample_len)) {
-      snprintf(err, err_cap, "failed to write baseline file for --test-cmd pre-check");
-      return false;
-    }
-    rc = tmt_run_shell_timeout_capture(cfg->test_cmd, cfg->work_root,
-                                       "TMT_MUTANT_FILE", base_path,
-                                       base_to, cfg->kill_grace_sec, &timed_out,
-                                       cmd_err, sizeof(cmd_err));
-  } else {
-    char rel[TMT_MAX_PATH];
-    if (!normalize_rel_path(cfg->work_root, sample_file, rel, sizeof(rel))) {
-      snprintf(err, err_cap, "cannot resolve '%s' relative to workspace root for --test-cmd", sample_file);
-      return false;
-    }
-    char iso_dir[TMT_MAX_PATH];
-    snprintf(iso_dir, sizeof(iso_dir), "%s/baseline_workspace", scratch_dir);
-    bool placed = false;
-    if (!create_isolated_workspace(cfg->work_root, iso_dir, rel, sample_bytes, sample_len, &placed) || !placed) {
-      tmt_rm_rf(iso_dir);
-      snprintf(err, err_cap, "failed to prepare isolated baseline workspace for --test-cmd");
-      return false;
-    }
-    rc = tmt_run_shell_timeout_capture(cfg->test_cmd, iso_dir, NULL, NULL,
-                                       base_to, cfg->kill_grace_sec, &timed_out,
-                                       cmd_err, sizeof(cmd_err));
-    tmt_rm_rf(iso_dir);
+  char path[TMT_MAX_PATH], rel[TMT_MAX_PATH], workspace[TMT_MAX_PATH] = "";
+  if (!prepare_test_source(cfg, sample_file, sample_bytes, sample_len, scratch_dir,
+                           "baseline_unmutated.fst", rel, path, workspace)) {
+    if (workspace[0]) tmt_rm_rf(workspace);
+    snprintf(err, err_cap, "failed to prepare baseline source '%s' for --test-cmd", sample_file);
+    return false;
   }
+  rc = tmt_run_shell_mutant(cfg->test_cmd, workspace[0] ? workspace : cfg->work_root,
+                            path, rel, base_to, cfg->kill_grace_sec, &timed_out, NULL,
+                            cmd_err, sizeof(cmd_err));
+  if (workspace[0]) tmt_rm_rf(workspace);
   double elapsed_ms = tmt_now_ms() - t0;
   if (timing_out) {
     snprintf(timing_out->file, sizeof(timing_out->file), "--test-cmd");
@@ -267,6 +284,40 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
     }
     if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
     return false;
+  }
+  if (cfg->sanity_check_test_cmd) {
+    static const char invalid_tail[] = "\nlet =\n";
+    if (sample_len > SIZE_MAX - sizeof(invalid_tail)) {
+      snprintf(err, err_cap, "source too large for --sanity-check-test-cmd");
+      return false;
+    }
+    char *invalid = malloc(sample_len + sizeof(invalid_tail));
+    if (!invalid) {
+      snprintf(err, err_cap, "out of memory for --sanity-check-test-cmd");
+      return false;
+    }
+    memcpy(invalid, sample_bytes, sample_len);
+    memcpy(invalid + sample_len, invalid_tail, sizeof(invalid_tail));
+    bool prepared = prepare_test_source(cfg, sample_file, invalid, sample_len + sizeof(invalid_tail) - 1,
+                                        scratch_dir, "baseline_unmutated.fst", rel, path, workspace);
+    free(invalid);
+    rc = prepared ? tmt_run_shell_mutant(cfg->test_cmd, workspace[0] ? workspace : cfg->work_root,
+                                        path, rel, base_to, cfg->kill_grace_sec, &timed_out, NULL,
+                                        cmd_err, sizeof(cmd_err)) : -1;
+    if (workspace[0]) tmt_rm_rf(workspace);
+    bool abnormal = rc < 0 || rc == 126 || rc == 127 || tmt_shell_rc_is_signal_or_crash(rc);
+    if (timing_out) {
+      timing_out->duration_ms = tmt_now_ms() - t0;
+      snprintf(timing_out->status, sizeof(timing_out->status), "%s",
+               timed_out ? "timeout" : (abnormal || rc == 0 ? "failed" : "ok"));
+    }
+    if (timed_out || abnormal || rc == 0) {
+      const char *reason = timed_out ? "timed out on deliberately invalid source" :
+                           abnormal ? "could not run normally on deliberately invalid source" :
+                           "accepted deliberately invalid source";
+      snprintf(err, err_cap, "--sanity-check-test-cmd: Layer 2 %s (%s)", reason, sample_file);
+      return false;
+    }
   }
   return true;
 }
@@ -301,58 +352,21 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   mutated[new_len] = '\0';
 
   uint32_t l2_to = cfg->timeout_explicit ? cfg->timeout_sec : (cfg->timeout_sec * 2);
-  if (strstr(cfg->test_cmd, "TMT_MUTANT_FILE") != NULL) {
-    char mut_path[TMT_MAX_PATH];
-    snprintf(mut_path, sizeof(mut_path), "%s/mutant.fst", worker_dir);
-    tmt_mkdir_p(worker_dir);
-    bool ok = tmt_write_file(mut_path, mutated, new_len);
-    free(mutated);
-    if (!ok) return false;
-    double exec_t0 = tmt_now_ms();
-    int rc = tmt_run_shell_timeout_capture_ex(cfg->test_cmd, cfg->work_root,
-                                              "TMT_MUTANT_FILE", mut_path,
-                                              l2_to, cfg->kill_grace_sec,
-                                              timed_out, grace_escalated, NULL, 0);
-    double exec_t1 = tmt_now_ms();
-#ifndef _WIN32
-    if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
-#endif
-    if (*timed_out && detail && detail_cap > 0) {
-      snprintf(detail, detail_cap,
-               "Layer 2 --test-cmd timed out after %us (setup %.1fs, exec %.1fs%s)",
-               l2_to, (exec_t0 - setup_t0) / 1000.0, (exec_t1 - exec_t0) / 1000.0,
-               (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
-    }
-    if (!*timed_out && rc == -1) return false;
-    if (!*timed_out && tmt_shell_rc_is_signal_or_crash(rc) && abnormal_signal) *abnormal_signal = true;
-    *test_failed = (!*timed_out && rc != 0);
-    return true;
-  }
-
-  char rel[TMT_MAX_PATH];
-  if (!normalize_rel_path(cfg->work_root, m->file, rel, sizeof(rel))) {
-    free(mutated);
-    return false;
-  }
-
-  char iso_dir[TMT_MAX_PATH];
-  snprintf(iso_dir, sizeof(iso_dir), "%s/workspace", worker_dir);
-  tmt_rm_rf(iso_dir);
-
-  bool placed = false;
-  bool ok = create_isolated_workspace(cfg->work_root, iso_dir, rel, mutated, new_len, &placed);
+  char path[TMT_MAX_PATH], rel[TMT_MAX_PATH], workspace[TMT_MAX_PATH] = "";
+  tmt_mkdir_p(worker_dir);
+  bool ok = prepare_test_source(cfg, m->file, mutated, new_len, worker_dir,
+                                "mutant.fst", rel, path, workspace);
   free(mutated);
-  if (!ok || !placed) {
-    tmt_rm_rf(iso_dir);
+  if (!ok) {
+    if (workspace[0]) tmt_rm_rf(workspace);
     return false;
   }
-
   double exec_t0 = tmt_now_ms();
-  int rc = tmt_run_shell_timeout_capture_ex(cfg->test_cmd, iso_dir, NULL, NULL,
-                                            l2_to, cfg->kill_grace_sec,
-                                            timed_out, grace_escalated, NULL, 0);
+  int rc = tmt_run_shell_mutant(cfg->test_cmd, workspace[0] ? workspace : cfg->work_root,
+                                path, rel, l2_to, cfg->kill_grace_sec,
+                                timed_out, grace_escalated, NULL, 0);
   double exec_t1 = tmt_now_ms();
-  tmt_rm_rf(iso_dir);
+  if (workspace[0]) tmt_rm_rf(workspace);
 #ifndef _WIN32
   if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif

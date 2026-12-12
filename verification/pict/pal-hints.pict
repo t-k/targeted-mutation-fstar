@@ -1,0 +1,3 @@
+Enabled: yes, no
+Style: pal, other, near
+Format: json, text, markdown

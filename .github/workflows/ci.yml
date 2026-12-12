@@ -40,6 +40,7 @@ jobs:
         run: |
           build/targeted-mutation-fstar --version
           python3 tests/test_cache_dir.py build/targeted-mutation-fstar
+          python3 tests/test_issue_regressions.py build/targeted-mutation-fstar
           build/targeted-mutation-fstar --help
           build/targeted-mutation-fstar --list-rules
           build/targeted-mutation-fstar list --format json fixtures/ThresholdDemo.fst

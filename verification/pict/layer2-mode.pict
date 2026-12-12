@@ -1,0 +1,4 @@
+Mode: auto, isolated, mutant-file
+Source: root, nested
+Via: config, cli
+Mention: yes, no

@@ -713,7 +713,10 @@ bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
     bool in_results = results_contain_id(results, prior[i].id);
     if (!in_results) {
       if (merge_out_of_scope ||
-          (preserve_full_only_rules && tmt_rule_is_full_only_name(prior[i].rule))) {
+          (preserve_full_only_rules &&
+           (tmt_rule_is_full_only_name(prior[i].rule) ||
+            (strcmp(prior[i].rule, "int-literal-threshold/v1") == 0 &&
+             prior[i].original[0] && strspn(prior[i].original, "0123456789_") == strlen(prior[i].original))))) {
         if (++written_count > max_baseline) {
           fclose(fp);
           remove(tmp_path);
@@ -1591,6 +1594,20 @@ static void format_loc(const char *file, uint32_t line, uint32_t col, char *out,
   }
 }
 
+static const char *pal_result_hint(const tmt_trial_result *r) {
+  if (r->unevaluated || r->suppressed_by_baseline || r->infra_error ||
+      !r->proof_passed || r->test_failed || r->test_timed_out) return NULL;
+  return (r->verdict == 2 || r->verdict == 5) ? r->mutant.pal_hint : NULL;
+}
+
+static size_t count_pal_hints(const tmt_result_list *results) {
+  size_t count = 0;
+  for (size_t i = 0; i < results->count; i++) {
+    if (pal_result_hint(&results->items[i])) count++;
+  }
+  return count;
+}
+
 static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
                       const tmt_report_meta *meta, FILE *out) {
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
@@ -1685,6 +1702,8 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
       fprintf(out, "  prior report: killed (%s) (disagreed with current runner)\n",
               tmt_verdict_name(r->prior_verdict));
     }
+    const char *pal_hint = pal_result_hint(r);
+    if (pal_hint) fprintf(out, "  PAL runtime-equivalence candidate: %s\n", pal_hint);
     char ignore_hint[160];
     format_ignore_hint(tmt_rule_name(r->mutant.cand.rule_id),
                        r->mutant.cand.edit.col, r->mutant.replacement_text,
@@ -1758,6 +1777,8 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out,
           " | %zu input_gap | %zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
           input_gaps, assertion_gaps, survived, unreached, timeouts, ignored);
+  size_t pal_hints = count_pal_hints(results);
+  if (pal_hints > 0) fprintf(out, " | %zu pal_equivalence_hints", pal_hints);
   if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
   if (skipped_prior > 0) fprintf(out, " | %zu prior_report", skipped_prior);
   if (meta && meta->sampled_prior_killed > 0) fprintf(out, " | %zu sampled_prior_killed", meta->sampled_prior_killed);
@@ -1871,6 +1892,8 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out, "| Timeout | %zu |\n", timeouts);
   if (test_timeouts > 0) fprintf(out, "| Test timeout | %zu |\n", test_timeouts);
   fprintf(out, "| Ignored | %zu |\n", ignored);
+  size_t pal_hints = count_pal_hints(results);
+  if (pal_hints > 0) fprintf(out, "| PAL runtime-equivalence candidates | %zu |\n", pal_hints);
   if (ignored_killable > 0) fprintf(out, "| Ignored (killable) | %zu |\n", ignored_killable);
   if (skipped_prior > 0) fprintf(out, "| Skipped (prior report) | %zu |\n", skipped_prior);
   if (meta && meta->sampled_prior_killed > 0) fprintf(out, "| Sampled (prior killed) | %zu |\n", meta->sampled_prior_killed);
@@ -1988,6 +2011,8 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
       md_code_span(out, tmt_verdict_name(r->prior_verdict));
       fputs(") (disagreed with current runner)\n", out);
     }
+    const char *pal_hint = pal_result_hint(r);
+    if (pal_hint) fprintf(out, "  - PAL runtime-equivalence candidate: %s\n", pal_hint);
     char ignore_hint[160];
     format_ignore_hint(tmt_rule_name(r->mutant.cand.rule_id),
                        r->mutant.cand.edit.col, r->mutant.replacement_text,
@@ -2141,6 +2166,11 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
     fprintf(out, ",\"witness\":%lld,\"synthesizedThreshold\":%lld",
             (long long)r->witness_val, (long long)r->synthesized_threshold);
   }
+  const char *pal_hint = pal_result_hint(r);
+  if (pal_hint) {
+    fputs(",\"palEquivalenceHint\":", out);
+    json_escape(out, pal_hint);
+  }
   if (r->detail[0]) {
     fprintf(out, ",\"detail\":");
     json_escape(out, r->detail);
@@ -2266,6 +2296,8 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
     evaluated, proof_killed, spec_gaps, spec_gaps_killed_by_test, input_gaps,
     assertion_gaps, survived, unreached, timeouts, ignored,
     grace_exited, grace_escalated);
+  size_t pal_hints = count_pal_hints(results);
+  if (pal_hints > 0) fprintf(out, ", \"palEquivalenceHints\": %zu", pal_hints);
   if (test_timeouts > 0) {
     fprintf(out, ", \"testTimeout\": %zu", test_timeouts);
   }

@@ -948,6 +948,7 @@ int main(int argc, char **argv) {
       tmt_hash_source_line_normalized(&fidx, c->edit.line, m->source_line_hash, sizeof(m->source_line_hash));
       m->index_in_file = ci;
       m->cand = *c;
+      if (cfg.pal_equivalence) m->pal_hint = tmt_pal_equivalence_hint(&fidx, c);
       if (m->cand.ignored) {
         m->cand.ignored = tmt_ignore_matches_candidate(&fidx, c->edit.line, c->edit.col,
                                                        c->rule_id, repl);
@@ -1303,6 +1304,11 @@ int main(int argc, char **argv) {
     ch = tmt_hash_workspace_test_inputs(ch, cfg.work_root,
                                         cfg.checkpoint_path, cfg.baseline_out, cfg.baseline_in);
   }
+  if (!cfg.proof_only && cfg.test_cmd[0]) {
+    const char *mode = tmt_test_uses_mutant_file(&cfg) ? "mutant-file" : "isolated";
+    ch = tmt_fnv1a64_update(ch, mode, strlen(mode) + 1);
+    if (cfg.sanity_check_test_cmd) ch = tmt_fnv1a64_update(ch, ":sanity=1", 9);
+  }
   char cfg_bits[64];
   int cbl = snprintf(cfg_bits, sizeof(cfg_bits), "v5:%d:%d",
                      cfg.proof_only ? 1 : 0, cfg.timeout_explicit ? 1 : 0);
@@ -1558,6 +1564,9 @@ int main(int argc, char **argv) {
   if (g_tmt_interrupted != 0) baseline_interrupted = true;
 #endif
   if (!baseline_interrupted && remaining_layer2_trials > 0 && !cfg.proof_only && cfg.test_cmd[0]) {
+    if (!cfg.quiet) fprintf(stderr, "Layer 2 --test-cmd mode: %s%s\n",
+                            tmt_test_uses_mutant_file(&cfg) ? "mutant-file" : "isolated",
+                            cfg.test_mode == TMT_TEST_AUTO ? " (auto)" : "");
     tmt_baseline_timing l2_timing;
     int l2_abnormal_kind = 0;
     if (!tmt_c_check_baseline_test_cmd(&cfg, loaded[0].path, loaded[0].bytes, loaded[0].len,

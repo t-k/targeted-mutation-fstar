@@ -734,6 +734,13 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
   char *extra_argv[32];
   int extra_argc = split_extra_args(cfg->fstar_args, extra_storage, sizeof(extra_storage), extra_argv, 32);
 
+  char rlimit_buf[32];
+  snprintf(rlimit_buf, sizeof(rlimit_buf), "%u", cfg->z3rlimit);
+  bool explicit_rlimit = false;
+  for (int j = 0; j < extra_argc; j++) {
+    if (strcmp(extra_argv[j], "--z3rlimit") == 0) explicit_rlimit = true;
+  }
+
   for (uint32_t i = 0; i < build_count; i++) {
     char *argv[128];
     int argc = 0;
@@ -743,6 +750,10 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     argv[argc++] = "--cache_checked_modules";
     argv[argc++] = "--cache_dir";
     argv[argc++] = (char *)cache_dir;
+    if (!explicit_rlimit) {
+      argv[argc++] = "--z3rlimit";
+      argv[argc++] = rlimit_buf;
+    }
     for (uint32_t j = 0; j < inc_count && argc < 100; j++) {
       argv[argc++] = "--include";
       argv[argc++] = inc_dirs[j];
@@ -753,6 +764,12 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     argv[argc++] = build_order[i];
     argv[argc] = NULL;
 
+    char display_path[TMT_MAX_PATH];
+    tmt_normalize_display_path(cfg->work_root, build_order[i], display_path, sizeof(display_path));
+    if (cfg->verbose && !cfg->quiet) {
+      fprintf(stderr, "Baseline F* [%u/%u] %s\n", i + 1, build_count, display_path);
+      fflush(stderr);
+    }
     double t0 = tmt_now_ms();
     bool timed_out = false;
     char fstar_err[512];
@@ -761,6 +778,10 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                  &timed_out, fstar_err, sizeof(fstar_err));
     double elapsed_ms = tmt_now_ms() - t0;
     double elapsed_sec = elapsed_ms / 1000.0;
+    if (cfg->verbose && !cfg->quiet) {
+      fprintf(stderr, "Baseline F* [%u/%u] %s: %.1fs (%s)\n", i + 1, build_count,
+              display_path, elapsed_sec, timed_out ? "timed out" : (rc == 0 ? "ok" : "failed"));
+    }
     if (max_file_sec && elapsed_sec > *max_file_sec) *max_file_sec = elapsed_sec;
 
     if (timings_out && timing_count_out && *timing_count_out < max_timings) {

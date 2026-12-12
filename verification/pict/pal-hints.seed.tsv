@@ -1,0 +1,6 @@
+Enabled	Style	Format
+yes	pal	json
+yes	pal	text
+yes	pal	markdown
+yes	near	json
+no	pal	json
