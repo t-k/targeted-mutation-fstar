@@ -36,7 +36,7 @@ def check_windows_test_mode(binary):
                     "proof space"]
             res = subprocess.run(args, cwd=root, capture_output=True, text=True,
                                  env=dict(os.environ, CHECK_MODE=mode))
-            assert res.returncode == 0, res.stderr
+            assert res.returncode == 0, (mode, hex(res.returncode & 0xffffffff), res.stderr, res.stdout)
             report = json.loads(res.stdout)
             assert report["summary"]["specGapKilledByTest"] == 2, report
 

@@ -700,20 +700,26 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     return false;
   }
 
-  /* Collect deduplicated include directories */
-  char inc_dirs[TMT_MAX_INCLUDES + TMT_MAX_FILES][TMT_MAX_PATH];
+  /* Keep the module lists off the stack for native Windows builds. */
+  uint32_t inc_capacity = cfg->include_count + file_count;
+  char (*inc_dirs)[TMT_MAX_PATH] = calloc(inc_capacity ? inc_capacity : 1, sizeof(*inc_dirs));
+  char (*build_order)[TMT_MAX_PATH] = calloc(TMT_MAX_FILES, sizeof(*build_order));
+  bool ok = false;
+  if (!inc_dirs || !build_order) {
+    snprintf(err, err_cap, "out of memory preparing the baseline module list");
+    goto done;
+  }
   uint32_t inc_count = 0;
   for (uint32_t i = 0; i < cfg->include_count; i++) {
-    add_unique_include(inc_dirs, &inc_count, TMT_MAX_INCLUDES + TMT_MAX_FILES, cfg->includes[i]);
+    add_unique_include(inc_dirs, &inc_count, inc_capacity, cfg->includes[i]);
   }
   for (uint32_t i = 0; i < file_count; i++) {
     char fd[TMT_MAX_PATH];
     dir_name_copy(files[i], fd, sizeof(fd));
-    add_unique_include(inc_dirs, &inc_count, TMT_MAX_INCLUDES + TMT_MAX_FILES, fd);
+    add_unique_include(inc_dirs, &inc_count, inc_capacity, fd);
   }
 
   /* Resolve local dependencies in topological order so sibling .checked files are cached! */
-  char build_order[TMT_MAX_FILES][TMT_MAX_PATH];
   int dep_abnormal = 0;
   char dep_err[512] = "";
   uint32_t build_count = collect_topo_deps(cfg, files, file_count, inc_dirs, inc_count,
@@ -722,7 +728,7 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
   if (dep_abnormal != 0) {
     if (abnormal_kind_out) *abnormal_kind_out = dep_abnormal;
     snprintf(err, err_cap, "%s", dep_err[0] ? dep_err : "F* dependency discovery failed abnormally");
-    return false;
+    goto done;
   }
   if (build_count == 0) {
     for (uint32_t i = 0; i < file_count; i++) {
@@ -798,7 +804,7 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
       snprintf(err, err_cap, "baseline verification timed out after %us on %s (increase with --baseline-timeout SEC)",
                base_to, build_order[i]);
       if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
-      return false;
+      goto done;
     }
     if (rc != 0) {
       if (abnormal_kind_out && tmt_rc_is_signal_or_crash(rc)) *abnormal_kind_out = 2;
@@ -815,10 +821,14 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                  build_order[i], rc);
       }
       if (err_cap > 0) tmt_utf8_truncate_inplace(err, err_cap - 1);
-      return false;
+      goto done;
     }
   }
-  return true;
+  ok = true;
+done:
+  free(build_order);
+  free(inc_dirs);
+  return ok;
 }
 
 static bool copy_checked_except(const char *src_cache, const char *dst_cache, const char *skip_checked) {
