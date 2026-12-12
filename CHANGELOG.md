@@ -2,6 +2,13 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.17.0] - 2026-12-12
+
+### Changed
+
+- When F* proof trials remain, `--cache-dir` now exits with code 1 if the directory has no readable, nonempty `.checked` file at its top level. Previously an empty directory silently skipped baseline verification and timing. Remove `--cache-dir` to build and measure the baseline, or provide a populated cache.
+- Cache reuse now reports the skipped F* baseline and timeout auto-scaling on stderr along with the effective timeout (30 seconds by default). Use `--timeout` to adjust it or `--quiet` to hide the notice.
+
 ## [0.16.0] - 2026-12-10
 
 ### Added
