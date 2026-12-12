@@ -305,19 +305,22 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                         path, rel, base_to, cfg->kill_grace_sec, &timed_out, NULL,
                                         cmd_err, sizeof(cmd_err)) : -1;
     if (workspace[0]) tmt_rm_rf(workspace);
-    bool abnormal = rc < 0 || rc == 126 || rc == 127 || tmt_shell_rc_is_signal_or_crash(rc);
+    bool crashed = tmt_shell_rc_is_signal_or_crash(rc);
+    bool abnormal = rc < 0 || rc == 126 || rc == 127 || crashed;
     if (timing_out) {
       timing_out->duration_ms = tmt_now_ms() - t0;
       snprintf(timing_out->status, sizeof(timing_out->status), "%s",
                timed_out ? "timeout" : (abnormal || rc == 0 ? "failed" : "ok"));
     }
     if (timed_out || abnormal || rc == 0) {
+      if (abnormal_kind_out) *abnormal_kind_out = timed_out ? 1 : (crashed ? 2 : 0);
       const char *reason = timed_out ? "timed out on deliberately invalid source" :
                            abnormal ? "could not run normally on deliberately invalid source" :
                            "accepted deliberately invalid source";
       snprintf(err, err_cap, "--sanity-check-test-cmd: Layer 2 %s (%s)", reason, sample_file);
       return false;
     }
+    tmt_run_after_failed_trial(cfg, "sanity-check-test-cmd", "failed");
   }
   return true;
 }

@@ -1364,6 +1364,7 @@ int main(int argc, char **argv) {
 
   size_t remaining_proof_trials = 0;
   size_t remaining_layer2_trials = 0;
+  uint32_t layer2_sample_file = 0;
   size_t remaining_l2_only_trials = 0;
   size_t planned_ignored = 0;
   size_t planned_prior_skip = 0;
@@ -1382,6 +1383,7 @@ int main(int argc, char **argv) {
       if (sampled_prior[i]) {
         planned_sampled_prior++;
         remaining_proof_trials++;
+        if (remaining_layer2_trials == 0) layer2_sample_file = mutant_file_idx[i];
         remaining_layer2_trials++;
         if (planned_proof_per_file && mutant_file_idx[i] < file_count) {
           planned_proof_per_file[mutant_file_idx[i]]++;
@@ -1396,11 +1398,13 @@ int main(int argc, char **argv) {
       const tmt_trial_result *prev = find_checkpoint_result(&checkpoint_done, mutants[i].finding_id);
       if (!prev) {
         remaining_proof_trials++;
+        if (remaining_layer2_trials == 0) layer2_sample_file = mutant_file_idx[i];
         remaining_layer2_trials++;
         if (planned_proof_per_file && mutant_file_idx[i] < file_count) {
           planned_proof_per_file[mutant_file_idx[i]]++;
         }
       } else if (needs_retest_layer2(&cfg, prev)) {
+        if (remaining_layer2_trials == 0) layer2_sample_file = mutant_file_idx[i];
         remaining_layer2_trials++;
         remaining_l2_only_trials++;
       } else {
@@ -1569,7 +1573,8 @@ int main(int argc, char **argv) {
                             cfg.test_mode == TMT_TEST_AUTO ? " (auto)" : "");
     tmt_baseline_timing l2_timing;
     int l2_abnormal_kind = 0;
-    if (!tmt_c_check_baseline_test_cmd(&cfg, loaded[0].path, loaded[0].bytes, loaded[0].len,
+    if (!tmt_c_check_baseline_test_cmd(&cfg, loaded[layer2_sample_file].path,
+                                       loaded[layer2_sample_file].bytes, loaded[layer2_sample_file].len,
                                        scratch_dir, &l2_timing, &l2_abnormal_kind, err, sizeof(err))) {
 #ifndef _WIN32
       if (g_tmt_interrupted != 0) {

@@ -62,6 +62,7 @@ jobs:
             build/Custard.o src/c/util.c src/c/config.c src/c/fstar_oracle.c src/c/c_oracle.c src/c/report.c tests/test_core.c \
             -o build/test_core.exe
           ./build/test_core.exe verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+          python tests/test_issue_regressions.py build/targeted-mutation-fstar.exe
           ./build/targeted-mutation-fstar.exe --version
           ./build/targeted-mutation-fstar.exe --list-rules
           ./build/targeted-mutation-fstar.exe list --format json fixtures/ThresholdDemo.fst

@@ -742,7 +742,7 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
   }
 
   for (uint32_t i = 0; i < build_count; i++) {
-    char *argv[128];
+    char *argv[136];
     int argc = 0;
     argv[argc++] = (char *)cfg->fstar_exe;
     argv[argc++] = "--report_assumes";
@@ -758,7 +758,7 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
       argv[argc++] = "--include";
       argv[argc++] = inc_dirs[j];
     }
-    for (int j = 0; j < extra_argc && argc < 120; j++) {
+    for (int j = 0; j < extra_argc; j++) {
       argv[argc++] = extra_argv[j];
     }
     argv[argc++] = build_order[i];
@@ -787,7 +787,7 @@ bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
     if (timings_out && timing_count_out && *timing_count_out < max_timings) {
       tmt_baseline_timing *bt = &timings_out[(*timing_count_out)++];
       memset(bt, 0, sizeof(*bt));
-      tmt_normalize_display_path(cfg->work_root, build_order[i], bt->file, sizeof(bt->file));
+      snprintf(bt->file, sizeof(bt->file), "%s", display_path);
       bt->duration_ms = elapsed_ms;
       snprintf(bt->status, sizeof(bt->status), "%s",
                timed_out ? "timeout" : (rc == 0 ? "ok" : "failed"));
@@ -873,7 +873,7 @@ static int invoke_fstar_trial(const tmt_config *cfg,
   char rlimit_buf[32];
   snprintf(rlimit_buf, sizeof(rlimit_buf), "%u", cfg->z3rlimit);
 
-  char *argv[128];
+  char *argv[136];
   int argc = 0;
   argv[argc++] = (char *)cfg->fstar_exe;
   if (!admit_target || !admit_target[0]) {
@@ -895,7 +895,7 @@ static int invoke_fstar_trial(const tmt_config *cfg,
     argv[argc++] = "--include";
     argv[argc++] = inc_dirs[j];
   }
-  for (int j = 0; j < extra_argc && argc < 120; j++) {
+  for (int j = 0; j < extra_argc; j++) {
     argv[argc++] = extra_argv[j];
   }
   argv[argc++] = (char *)mut_path;

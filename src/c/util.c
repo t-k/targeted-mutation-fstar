@@ -647,13 +647,7 @@ static bool pal_ghost_call(const char *line, const char *end, const char *first)
   return pal_next_token(&line, end).len == 0;
 }
 
-static bool pal_minmax_boundary(const char *input, const char *end, const char *op) {
-  /* Match PAL's same-location reload and identical cleanup in both arms. */
-  static const char pattern[] =
-    "let $0 = uint64_t_read $1 ; if ( ( $2 ` @ ` $0 ) ) "
-    "{ let $3 = uint64_t_read $1 ; uint64_t_forget $1 ; uint64_t_stack_free $1 ; $3 } "
-    "else { uint64_t_forget $1 ; uint64_t_stack_free $1 ; $2 }";
-  const char *q = pattern;
+static bool pal_match_boundary(const char *input, const char *end, const char *op, const char *q) {
   pal_token bindings[4] = {{0}};
   while (*q) {
     const char *space = strchr(q, ' ');
@@ -694,8 +688,17 @@ const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTy
       strstr(header, "\nmodule SizeT = FStar.SizeT\n") &&
       pal_zero_product(line, line_end, first, last)) return "zero-product";
 
-  if (c->rule_id == 1 && row > 1 && strstr(header, "\nmodule UInt64 = FStar.UInt64\n") &&
-      pal_minmax_boundary(src + idx->line_starts[row - 2], end, first)) return "min-max-boundary";
+  if (c->rule_id == 1 && strstr(header, "\nmodule UInt64 = FStar.UInt64\n")) {
+    /* Match the same-location reload and identical cleanup in both arms. */
+    if (row > 1 && pal_match_boundary(src + idx->line_starts[row - 2], end, first,
+        "let $0 = uint64_t_read $1 ; if ( ( $2 ` @ ` $0 ) ) "
+        "{ let $3 = uint64_t_read $1 ; uint64_t_forget $1 ; uint64_t_stack_free $1 ; $3 } "
+        "else { uint64_t_forget $1 ; uint64_t_stack_free $1 ; $2 }")) return "min-max-boundary";
+    /* At the boundary, amount = end - start and start + amount = end. */
+    if (pal_match_boundary(line, end, first,
+        "if ( ( ( $0 ` Pulse.Lib.C.UInt64.sub_wrap ` $1 ) ` @ ` $2 ) ) { $0 } "
+        "else { ( $1 ` Pulse.Lib.C.UInt64.add_wrap ` $2 ) }")) return "clamped-add-boundary";
+  }
 
   if (strstr(header, "\nopen Pulse.Lib.C.Palow.Array\n") &&
       pal_ghost_call(line, line_end, first)) return "ghost-call";
@@ -1444,6 +1447,45 @@ const char *tmt_verdict_name(uint8_t verdict) {
   }
 }
 
+static bool replace_decimal_literal(const TmtPulseTypes_candidate *c, const char *original,
+                                    char *replacement, size_t cap) {
+  if (cap < 2) return false;
+  size_t len = 0;
+  for (const char *p = original; *p; p++) {
+    if (*p == '_' || (len == 0 && *p == '0')) continue;
+    if (len == cap - 1) return false;
+    replacement[len++] = *p;
+  }
+  if (len == 0) replacement[len++] = '0';
+  replacement[len] = '\0';
+
+  bool zero = len == 1 && replacement[0] == '0';
+  if (c->rule_id == 16) {
+    if (len == 1 && replacement[0] <= '1') return false;
+    memcpy(replacement, "0", 2);
+    return true;
+  }
+  if (c->repl_kind == 19) {
+    if (zero) return false;
+    size_t i = len;
+    while (replacement[i - 1] == '0') replacement[--i] = '9';
+    replacement[i - 1]--;
+    if (len > 1 && replacement[0] == '0') memmove(replacement, replacement + 1, len);
+    return true;
+  }
+  if (c->repl_kind != 20) return false;
+  size_t i = len;
+  while (i > 0 && replacement[i - 1] == '9') replacement[--i] = '0';
+  if (i > 0) {
+    replacement[i - 1]++;
+  } else {
+    if (len >= cap - 1) return false;
+    memmove(replacement + 1, replacement, len + 1);
+    replacement[0] = '1';
+  }
+  return true;
+}
+
 bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
                              const char *src, size_t src_len,
                              char *orig_out, size_t orig_cap,
@@ -1557,6 +1599,10 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
   }
 
   if (c->rule_id == 7 || c->rule_id == 16) {
+    if (olen != c->edit.last - c->edit.first) return false;
+    if (strspn(orig_out, "0123456789_") == olen) {
+      return replace_decimal_literal(c, orig_out, repl_out, repl_cap);
+    }
     /* Parse decimal prefix and suffix (e.g. "226uy" -> 226, "uy") */
     size_t i = 0;
     uint64_t val = 0;
