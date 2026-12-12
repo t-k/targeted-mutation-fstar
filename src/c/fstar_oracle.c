@@ -90,11 +90,49 @@ static bool is_under_any_dir(const char *path, char dirs[][TMT_MAX_PATH], uint32
   return false;
 }
 
+#endif
+
 static bool ends_with_str(const char *s, const char *suf) {
   size_t sl = strlen(s), sufl = strlen(suf);
   return sl >= sufl && strcmp(s + sl - sufl, suf) == 0;
 }
+
+static bool usable_checked_file(const char *dir, const char *name) {
+  if (name[0] == '.' || !ends_with_str(name, ".checked")) return false;
+  char path[TMT_MAX_PATH];
+  int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+  if (n < 0 || (size_t)n >= sizeof(path) || !tmt_file_exists(path)) return false;
+  FILE *file = fopen(path, "rb");
+  if (!file) return false;
+  bool nonempty = fgetc(file) != EOF;
+  fclose(file);
+  return nonempty;
+}
+
+bool tmt_fstar_cache_available(const char *dir) {
+  bool found = false;
+#ifdef _WIN32
+  char pattern[TMT_MAX_PATH];
+  int n = snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+  if (n < 0 || (size_t)n >= sizeof(pattern)) return false;
+  WIN32_FIND_DATAA entry;
+  HANDLE handle = FindFirstFileA(pattern, &entry);
+  if (handle == INVALID_HANDLE_VALUE) return false;
+  do {
+    found = usable_checked_file(dir, entry.cFileName);
+  } while (!found && FindNextFileA(handle, &entry));
+  FindClose(handle);
+#else
+  DIR *d = opendir(dir);
+  if (!d) return false;
+  struct dirent *entry;
+  while (!found && (entry = readdir(d)) != NULL) {
+    found = usable_checked_file(dir, entry->d_name);
+  }
+  closedir(d);
 #endif
+  return found;
+}
 
 void tmt_dep_graph_free(tmt_dep_graph *g) {
   if (!g) return;

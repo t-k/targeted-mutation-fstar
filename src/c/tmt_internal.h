@@ -495,6 +495,8 @@ bool tmt_fstar_build_dep_graph(const tmt_config *cfg,
                                tmt_dep_graph *out_graph,
                                int *abnormal_kind_out,
                                char *err, size_t err_cap);
+bool tmt_fstar_cache_available(const char *dir);
+
 bool tmt_fstar_build_baseline_cache(const tmt_config *cfg,
                                     char files[][TMT_MAX_PATH], uint32_t file_count,
                                     const char *cache_dir,

@@ -32,8 +32,8 @@ def check(binary, cache, timeout, quiet):
             (path / "Demo.fst.checked").touch()
         if cache in ("valid", "mixed"):
             (path / "Demo.fst.checked").write_text("fixture")
-        if timeout == "explicit":
-            args.extend(["--timeout", "120"])
+        if timeout != "default":
+            args.extend(["--timeout", "120" if timeout == "explicit" else "0"])
         if quiet == "on":
             args.append("--quiet")
         res = subprocess.run(args, capture_output=True, text=True)
@@ -51,9 +51,9 @@ def check(binary, cache, timeout, quiet):
         assert ("Building baseline F* cache" in res.stderr) == (cache == "absent" and quiet == "off")
         assert ("Reusing" in res.stderr) == reuse, res.stderr
         if reuse:
-            seconds = 120 if timeout == "explicit" else 30
+            limit = {"default": "30s", "explicit": "120s", "disabled": "disabled"}[timeout]
             assert str(path) in res.stderr and "skipping F* baseline" in res.stderr
-            assert "timeout auto-scaling" in res.stderr and f"per-trial timeout: {seconds}s" in res.stderr
+            assert "timeout auto-scaling" in res.stderr and f"per-trial timeout: {limit}" in res.stderr
 
 
 with open("verification/pict/cache-dir.tsv") as table:

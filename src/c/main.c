@@ -1440,14 +1440,25 @@ int main(int argc, char **argv) {
     }
 
     if (cfg.cache_dir[0]) {
-      if (!tmt_dir_exists(cfg.cache_dir)) {
-        snprintf(err, sizeof(err), "--cache-dir '%s' does not exist or is not a directory", cfg.cache_dir);
+      bool is_dir = tmt_dir_exists(cfg.cache_dir);
+      if (!is_dir || !tmt_fstar_cache_available(cfg.cache_dir)) {
+        if (is_dir) {
+          snprintf(err, sizeof(err), "No readable, non-empty .checked file found. Rerun without --cache-dir to build the F* baseline or provide a prebuilt cache. Directory: %s", cfg.cache_dir);
+        } else {
+          snprintf(err, sizeof(err), "--cache-dir '%s' does not exist or is not a directory", cfg.cache_dir);
+        }
         emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
         tmt_wt_snapshot_free(&wt_snap);
         free(planned_proof_per_file);
         free(base_timings);
         tmt_rm_rf(scratch_dir);
         return 1;
+      }
+      if (!cfg.quiet) {
+        fprintf(stderr, "Reusing F* cache '%s', skipping F* baseline verification, timing and timeout auto-scaling. ",
+                cfg.cache_dir);
+        if (cfg.timeout_sec) fprintf(stderr, "F* per-trial timeout: %us\n", cfg.timeout_sec);
+        else fprintf(stderr, "F* per-trial timeout: disabled\n");
       }
 #ifdef _WIN32
       if (!_fullpath(baseline_cache, cfg.cache_dir, sizeof(baseline_cache))) {
