@@ -2,6 +2,20 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.18.0] - 2026-12-13
+
+### Added
+
+- Full mutation mode now generates threshold and zero replacements for unsuffixed decimal literals in executable expressions and integer match patterns. Use `--profile logic` to exclude literal mutations.
+- Layer 2 supports `--test-mode auto|isolated|mutant-file` (`testMode` in JSON config). Both modes expose `TMT_MUTANT_FILE` and `TMT_MUTANT_REL` to the baseline and mutant tests. The optional `--sanity-check-test-cmd` verifies that the command rejects deliberately malformed source before running trials.
+- `--pal-equivalence` reports runtime-equivalence candidates for recognized PAL ghost calls, multiplication by an unchanged zero stride, and UInt64 min/max or clamped-add boundaries. JSON and JSONL expose `palEquivalenceHint`. Text, Markdown, and JSON report an aggregate count. These advisories leave proof and test verdicts and gap gates intact.
+- `--verbose` reports each F* baseline module before verification and prints its duration and status afterward, including dependencies.
+
+### Fixed
+
+- F* baseline cache construction honors `z3rlimit` from config or CLI, with an explicit `--z3rlimit` in `fstarArgs` taking precedence.
+- `--fast-fn` selects the declared name in Pulse `fn rec` functions, so the proof checks the mutated function.
+
 ## [0.17.0] - 2026-12-12
 
 ### Changed

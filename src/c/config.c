@@ -933,7 +933,7 @@ void tmt_print_help(FILE *out) {
     "  --cache-dir DIR         Reuse prebuilt .checked files (must be readable and non-empty)\n"
     "                          Skips F* baseline verification and timeout auto-scaling\n"
     "  --fstar-args ARGS       Extra flags for fstar.exe (e.g. \"--warn_error -288\")\n"
-    "  --z3rlimit N            Z3 rlimit per mutant trial (default: 20)\n"
+    "  --z3rlimit N            Z3 rlimit for baseline verification and mutant trials (default: 20)\n"
     "  --timeout SEC           Per-trial timeout in seconds (default: auto >= 30s / 2x baseline)\n"
     "  --baseline-timeout SEC  Baseline verification / --test-cmd timeout in seconds (default: 6x/2x --timeout)\n"
     "  --kill-grace SEC        Grace period after SIGTERM before SIGKILL on timeout (POSIX; default: 2)\n"
