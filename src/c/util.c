@@ -681,14 +681,15 @@ bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidat
   const char *line = idx->src + idx->line_starts[row - 1];
   const char *end = idx->src + idx->len;
   const char *op = idx->src + c->edit.first;
-  if (!strstr(idx->src, "\nmodule U = FStar.UInt64\n")) return false;
   /* Require a complete expression, including the final operand. */
   const char *p = line;
   pal_token t = pal_next_token(&p, end);
   if (!PAL_TOKEN_IS(t, "if")) return false;
   t = pal_next_token(&p, end);
   if (!PAL_TOKEN_IS(t, "U.lt") || t.start + 2 != op) return false;
-  pal_token a = pal_next_token(&p, end), b = pal_next_token(&p, end);
+  if (!strstr(idx->src, "\nmodule U = FStar.UInt64\n")) return false;
+  pal_token a = pal_next_token(&p, end);
+  pal_token b = pal_next_token(&p, end);
   if (!PAL_TOKEN_IS(pal_next_token(&p, end), "then")) return false;
   const char *arm = p;
   bool nested = PAL_TOKEN_IS(pal_next_token(&p, end), "(");
@@ -710,7 +711,11 @@ bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidat
     }
     if (nested && !PAL_TOKEN_IS(pal_next_token(&p, end), ")")) return false;
   }
-  t = pal_next_token(&p, end);
+  for (;;) {
+    t = pal_next_token(&p, end);
+    if (!PAL_TOKEN_IS(t, "/") || p == end || *p != '/') break;
+    while (p < end && *p != '\n') p++;
+  }
   return !t.len || (t.start[-1] == '\n' && PAL_TOKEN_IS(t, "let"));
 }
 

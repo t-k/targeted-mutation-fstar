@@ -1600,8 +1600,6 @@ static bool can_show_hint(const tmt_trial_result *r) {
   return r->verdict == 2 || r->verdict == 5;
 }
 
-#define ENDPOINT_REASON "equal endpoints give the same value in both branches"
-
 static const char *pal_result_hint(const tmt_trial_result *r) {
   return can_show_hint(r) ? r->mutant.pal_hint : NULL;
 }

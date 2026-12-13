@@ -12,6 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
+#define ENDPOINT_REASON "equal endpoints give the same value in both branches"
 #define TMT_VERSION "0.19.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024

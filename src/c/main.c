@@ -40,6 +40,17 @@ typedef struct {
   size_t len;
 } loaded_file;
 
+static void list_hint_fields(const tmt_mutant *m) {
+  fputs(",\"fileHash\":", stdout);
+  tmt_json_escape(stdout, m->file_hash);
+  if (m->equal_endpoints)
+    fputs(",\"equivalenceHint\":\"" ENDPOINT_REASON "\"", stdout);
+  if (m->pal_hint) {
+    fputs(",\"palEquivalenceHint\":", stdout);
+    tmt_json_escape(stdout, m->pal_hint);
+  }
+}
+
 static int cmp_file_path(const void *a, const void *b) {
   return strcmp((const char *)a, (const char *)b);
 }
@@ -1107,6 +1118,7 @@ int main(int argc, char **argv) {
         tmt_json_escape(stdout, mutants[i].original_text);
         fputs(",\"replacement\":", stdout);
         tmt_json_escape(stdout, mutants[i].replacement_text);
+        list_hint_fields(&mutants[i]);
         if (mutants[i].enclosing_fn[0]) {
           fputs(",\"enclosingFn\":", stdout);
           tmt_json_escape(stdout, mutants[i].enclosing_fn);
@@ -1133,6 +1145,7 @@ int main(int argc, char **argv) {
         tmt_json_escape(stdout, mutants[i].original_text);
         fputs(",\"replacement\":", stdout);
         tmt_json_escape(stdout, mutants[i].replacement_text);
+        list_hint_fields(&mutants[i]);
         if (mutants[i].enclosing_fn[0]) {
           fputs(",\"enclosingFn\":", stdout);
           tmt_json_escape(stdout, mutants[i].enclosing_fn);

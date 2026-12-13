@@ -449,6 +449,11 @@ static void test_v030_dogfood_features(const char *tsv_path) {
     char *good[] = {"tmfstar", "--kill-grace", "5", NULL};
     assert(tmt_config_parse_args(vcfg, 3, good, verr, sizeof(verr)));
     assert(vcfg->kill_grace_sec == 5);
+    char *workers[] = {"tmfstar", "-j2", NULL};
+    assert(tmt_config_parse_args(vcfg, 2, workers, verr, sizeof(verr)));
+    assert(vcfg->concurrency == 2);
+    workers[1] = "-j4294967296";
+    assert(!tmt_config_parse_args(vcfg, 2, workers, verr, sizeof(verr)));
     free(vcfg);
   }
 
