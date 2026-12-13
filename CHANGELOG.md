@@ -2,6 +2,14 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.19.0] - 2026-12-13
+
+### Added
+
+- Use `-j2` as shorthand for `-j 2`.
+- Recognized F* UInt64 endpoint selectors now explain why a strictness change can be equivalent. PAL hints also cover constant one times one changed to division and matching SizeT subtraction clamps. Verdicts and exit gates are unchanged.
+- JSON and JSONL candidate lists include file hashes and available hints for matching against existing reports without repeating verification.
+
 ## [0.18.0] - 2026-12-13
 
 ### Added

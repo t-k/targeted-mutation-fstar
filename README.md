@@ -225,7 +225,21 @@ Project defaults can be stored in `targeted-mutation-fstar.json` at the reposito
 
 Use `--sanity-check-test-cmd` when the Layer 2 command should reject syntactically invalid input. After the unmodified baseline succeeds, it receives an invalid copy of the source of the first scheduled Layer 2 trial and must exit nonzero normally. A command that accepts that copy, crashes, or times out stops the analysis before trials. A configured `--after-failed-trial` runs after the expected rejection with `TMT_MUTANT_ID=sanity-check-test-cmd`. Run Layer 2 tests against isolated or local services and make repeated runs safe when tests update persistent state.
 
-**PAL runtime-equivalence hints.** Pass `--pal-equivalence` when analyzing unmodified PAL-generated Pulse. Surviving mutants can carry a `palEquivalenceHint` of `ghost-call` (known Palow `array_offset_fits` call), `zero-product` (a size literal multiplied by an unchanged zero), `min-max-boundary` (recognized UInt64 comparison whose equal-value branches use the same cleanup and local value), or `clamped-add-boundary` (the equal-value boundary of UInt64 clamping). The JSON summary field `palEquivalenceHints` reports the count when positive. Hints are for triage and preserve normal verdicts and gap gates.
+**Parallel workers.** Use `-j2`, `-j 2`, or `--concurrency 2` for two workers.
+
+**Endpoint hints.** For a standalone `if U.lt a b then a else b` with `module U = FStar.UInt64`, changing strictness only changes the branch when the endpoints are equal. The analyzer also recognizes nested Boolean selectors returning either endpoint. Matching survivors carry an `equivalenceHint`. This is a syntactic check for complete expressions, so other aliases and surrounding expressions may not match.
+
+**PAL runtime-equivalence hints.** Pass `--pal-equivalence` when analyzing unmodified PAL-generated Pulse. Surviving mutants can carry a `palEquivalenceHint` of `ghost-call` (known Palow `array_offset_fits` call), `zero-product` (a size literal multiplied by an unchanged zero), `min-max-boundary` (recognized UInt64 comparison whose equal-value branches use the same cleanup and local value), `clamped-add-boundary` (the equal-value boundary of UInt64 clamping), `unit-product` (changing `1sz` times `1sz` to division), or `clamped-subtract-boundary` (a SizeT clamp whose upper limit minus the offset equals the constant arm). The JSON summary field `palEquivalenceHints` reports the count when positive. Hints are for triage and preserve normal verdicts and gap gates.
+
+**Review an existing report without running F* again.** Run `tmfstar list --no-config --pal-equivalence --format json FILE > candidates.json` on the original sources with the same paths and selection options. JSON and JSONL lists include candidate hints before proof filtering. Match both the finding ID and the file hash to avoid applying a hint to changed source. For example, to display annotated gaps from a JSON report with jq, run
+
+```sh
+jq --slurpfile current candidates.json '
+  INDEX($current[0].candidates[]; .id) as $index
+  | .results[] | select(.verdict == "spec_gap" and .suppressed != true)
+  | .fileHash as $hash | $index[.id] | select(.fileHash == $hash and (.palEquivalenceHint or .equivalenceHint))
+' results.json
+```
 
 **Integer literals.** Full mode also covers unsuffixed nonnegative decimal literals in executable expressions and match patterns with `int-literal-threshold/v1` (neighboring values within the 63-byte source and replacement limits) and `int-literal-zero/v1`. The `logic` profile excludes literal rules.
 
