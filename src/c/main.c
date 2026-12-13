@@ -948,7 +948,8 @@ int main(int argc, char **argv) {
       tmt_hash_source_line_normalized(&fidx, c->edit.line, m->source_line_hash, sizeof(m->source_line_hash));
       m->index_in_file = ci;
       m->cand = *c;
-      if (cfg.pal_equivalence) m->pal_hint = tmt_pal_equivalence_hint(&fidx, c);
+      m->equal_endpoints = tmt_equal_endpoints(&fidx, c);
+      if (cfg.pal_equivalence) m->pal_hint = tmt_pal_equivalence_hint(&fidx, c, repl);
       if (m->cand.ignored) {
         m->cand.ignored = tmt_ignore_matches_candidate(&fidx, c->edit.line, c->edit.col,
                                                        c->rule_id, repl);

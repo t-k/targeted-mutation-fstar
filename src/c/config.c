@@ -757,6 +757,14 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         snprintf(err, err_cap, "too many --fn filters (max 32)");
         return false;
       }
+    } else if (strncmp(a, "-j", 2) == 0 && a[2] && strspn(a + 2, "0123456789") == strlen(a + 2)) {
+      errno = 0;
+      unsigned long long workers = strtoull(a + 2, NULL, 10);
+      if (workers > UINT32_MAX || errno == ERANGE) {
+        snprintf(err, err_cap, "worker count out of range: %s", a);
+        return false;
+      }
+      cfg->concurrency = workers ? (uint32_t)workers : 1;
     } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--concurrency") == 0) && i + 1 < argc) {
       uint32_t c = (uint32_t)strtoul(argv[++i], NULL, 10);
       cfg->concurrency = c > 0 ? c : 1;
@@ -937,7 +945,7 @@ void tmt_print_help(FILE *out) {
     "  --timeout SEC           Per-trial timeout in seconds (default: auto >= 30s / 2x baseline)\n"
     "  --baseline-timeout SEC  Baseline verification / --test-cmd timeout in seconds (default: 6x/2x --timeout)\n"
     "  --kill-grace SEC        Grace period after SIGTERM before SIGKILL on timeout (POSIX; default: 2)\n"
-    "  -j, --concurrency N     Parallel workers (default: auto CPU cores, capped at 8)\n"
+    "  -j N, -jN, --concurrency N Parallel workers (default: auto CPU cores, capped at 8)\n"
     "  --pal-equivalence       Report possible runtime-equivalent mutants in PAL-generated Pulse\n"
     "  --sanity-check-test-cmd Require Layer 2 to reject a deliberately invalid baseline source\n"
     "  --test-mode MODE        Layer 2 workspace: auto (default), isolated, or mutant-file\n"

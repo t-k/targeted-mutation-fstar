@@ -1594,10 +1594,16 @@ static void format_loc(const char *file, uint32_t line, uint32_t col, char *out,
   }
 }
 
-static const char *pal_result_hint(const tmt_trial_result *r) {
+static bool can_show_hint(const tmt_trial_result *r) {
   if (r->unevaluated || r->suppressed_by_baseline || r->infra_error ||
-      !r->proof_passed || r->test_failed || r->test_timed_out) return NULL;
-  return (r->verdict == 2 || r->verdict == 5) ? r->mutant.pal_hint : NULL;
+      !r->proof_passed || r->test_failed || r->test_timed_out) return false;
+  return r->verdict == 2 || r->verdict == 5;
+}
+
+#define ENDPOINT_REASON "equal endpoints give the same value in both branches"
+
+static const char *pal_result_hint(const tmt_trial_result *r) {
+  return can_show_hint(r) ? r->mutant.pal_hint : NULL;
 }
 
 static size_t count_pal_hints(const tmt_result_list *results) {
@@ -1703,6 +1709,8 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
               tmt_verdict_name(r->prior_verdict));
     }
     const char *pal_hint = pal_result_hint(r);
+    if (r->mutant.equal_endpoints && can_show_hint(r))
+      fputs("  Equivalence candidate: " ENDPOINT_REASON "\n", out);
     if (pal_hint) fprintf(out, "  PAL runtime-equivalence candidate: %s\n", pal_hint);
     char ignore_hint[160];
     format_ignore_hint(tmt_rule_name(r->mutant.cand.rule_id),
@@ -2012,6 +2020,8 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
       fputs(") (disagreed with current runner)\n", out);
     }
     const char *pal_hint = pal_result_hint(r);
+    if (r->mutant.equal_endpoints && can_show_hint(r))
+      fputs("  - Equivalence candidate: " ENDPOINT_REASON "\n", out);
     if (pal_hint) fprintf(out, "  - PAL runtime-equivalence candidate: %s\n", pal_hint);
     char ignore_hint[160];
     format_ignore_hint(tmt_rule_name(r->mutant.cand.rule_id),
@@ -2167,6 +2177,8 @@ static void emit_json_item(const tmt_trial_result *r, FILE *out) {
             (long long)r->witness_val, (long long)r->synthesized_threshold);
   }
   const char *pal_hint = pal_result_hint(r);
+  if (r->mutant.equal_endpoints && can_show_hint(r))
+    fputs(",\"equivalenceHint\":\"" ENDPOINT_REASON "\"", out);
   if (pal_hint) {
     fputs(",\"palEquivalenceHint\":", out);
     json_escape(out, pal_hint);

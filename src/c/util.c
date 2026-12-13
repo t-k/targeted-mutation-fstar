@@ -661,6 +661,9 @@ static bool pal_match_boundary(const char *input, const char *end, const char *o
             memchr(got.start, '.', got.len)) return false;
         *binding = got;
       } else if (!pal_token_is(got, binding->start, binding->len)) return false;
+    } else if (*q == '^') {
+      if (!pal_token_is(got, q + 1, len - 1) || got.start + sizeof("SizeT.") - 1 != op)
+        return false;
     } else if (*q == '@') {
       if (got.len <= sizeof("UInt64.") - 1 || got.start + sizeof("UInt64.") - 1 != op ||
           (!PAL_TOKEN_IS(got, "UInt64.lt") && !PAL_TOKEN_IS(got, "UInt64.lte") &&
@@ -672,7 +675,94 @@ static bool pal_match_boundary(const char *input, const char *end, const char *o
   return true;
 }
 
-const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTypes_candidate *c) {
+bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidate *c) {
+  uint32_t row = c->edit.line;
+  if (c->rule_id != 1 || !row || row > idx->line_count) return false;
+  const char *line = idx->src + idx->line_starts[row - 1];
+  const char *end = idx->src + idx->len;
+  const char *op = idx->src + c->edit.first;
+  if (!strstr(idx->src, "\nmodule U = FStar.UInt64\n")) return false;
+  /* Require a complete expression, including the final operand. */
+  const char *p = line;
+  pal_token t = pal_next_token(&p, end);
+  if (!PAL_TOKEN_IS(t, "if")) return false;
+  t = pal_next_token(&p, end);
+  if (!PAL_TOKEN_IS(t, "U.lt") || t.start + 2 != op) return false;
+  pal_token a = pal_next_token(&p, end), b = pal_next_token(&p, end);
+  if (!PAL_TOKEN_IS(pal_next_token(&p, end), "then")) return false;
+  const char *arm = p;
+  bool nested = PAL_TOKEN_IS(pal_next_token(&p, end), "(");
+  p = arm;
+  for (int i = 0; i < 2; i++) {
+    if (i && !PAL_TOKEN_IS(pal_next_token(&p, end), "else")) return false;
+    if (nested) {
+      if (!PAL_TOKEN_IS(pal_next_token(&p, end), "(") ||
+          !PAL_TOKEN_IS(pal_next_token(&p, end), "if")) return false;
+      pal_token flag = pal_next_token(&p, end);
+      if (!flag.len || !isalpha((unsigned char)*flag.start) ||
+          !PAL_TOKEN_IS(pal_next_token(&p, end), "then")) return false;
+    }
+    for (int j = 0; j <= (int)nested; j++) {
+      if (j && !PAL_TOKEN_IS(pal_next_token(&p, end), "else")) return false;
+      t = pal_next_token(&p, end);
+      if (!t.len || !islower((unsigned char)*t.start) || memchr(t.start, '.', t.len) ||
+          (!pal_token_is(t, a.start, a.len) && !pal_token_is(t, b.start, b.len))) return false;
+    }
+    if (nested && !PAL_TOKEN_IS(pal_next_token(&p, end), ")")) return false;
+  }
+  t = pal_next_token(&p, end);
+  return !t.len || (t.start[-1] == '\n' && PAL_TOKEN_IS(t, "let"));
+}
+
+static bool size_value(pal_token t, uint64_t *value) {
+  if (!pal_size_literal(t)) return false;
+  *value = 0;
+  for (size_t i = 0; i < t.len - 2; i++) {
+    unsigned digit = (unsigned)(t.start[i] - '0');
+    if (*value > (UINT64_MAX - digit) / 10) return false;
+    *value = *value * 10 + digit;
+  }
+  return true;
+}
+
+static bool clamped_subtract(const char *line, const char *end, const char *first,
+                             uint32_t rule, const char *replacement) {
+  if (!PAL_TOKEN_IS(pal_next_token(&line, end), "if") ||
+      !PAL_TOKEN_IS(pal_next_token(&line, end), "(") ||
+      !PAL_TOKEN_IS(pal_next_token(&line, end), "(")) return false;
+  pal_token limit = pal_next_token(&line, end);
+  uint64_t upper, result, offset;
+  if (!size_value(limit, &upper) || !PAL_TOKEN_IS(pal_next_token(&line, end), "`")) return false;
+  pal_token cmp = pal_next_token(&line, end);
+  if (!PAL_TOKEN_IS(cmp, "SizeT.lt")) return false;
+  if (rule == 7) {
+    uint64_t changed;
+    if (first != limit.start || !upper ||
+        !size_value((pal_token){replacement, strlen(replacement)}, &changed) ||
+        changed != upper - 1) return false;
+  } else if (first != cmp.start + 6 || strcmp(replacement, "lte")) return false;
+  if (!PAL_TOKEN_IS(pal_next_token(&line, end), "`")) return false;
+  pal_token var = pal_next_token(&line, end);
+  return var.len && isalpha((unsigned char)*var.start) && !memchr(var.start, '.', var.len) &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), ")") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), ")") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "{") &&
+         size_value(pal_next_token(&line, end), &result) &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "}") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "else") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "{") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "(") &&
+         pal_token_is(pal_next_token(&line, end), var.start, var.len) &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "`") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "Pulse.Lib.C.SizeT.sub_wrap") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "`") &&
+         size_value(pal_next_token(&line, end), &offset) &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), ")") &&
+         PAL_TOKEN_IS(pal_next_token(&line, end), "}") &&
+         upper >= offset && upper - offset == result;
+}
+
+const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTypes_candidate *c, const char *replacement) {
   uint32_t row = c->edit.line;
   if (row == 0 || row > idx->line_count) return NULL;
   const char *src = idx->src, *end = src + idx->len;
@@ -683,6 +773,17 @@ const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTy
   const char *header = strchr(src, '\n');
   if (!header || strncmp(header, "\n(* Generated by pal.", sizeof("\n(* Generated by pal.") - 1) != 0)
     return NULL;
+
+  if ((c->rule_id == 1 || c->rule_id == 7 || c->rule_id == 6) &&
+      strstr(header, "\nmodule SizeT = FStar.SizeT\n")) {
+    if (c->rule_id == 6 && strcmp(replacement, "div") == 0) {
+      for (const char *p = line; p < first; p++)
+        if (*p == '(' && pal_match_boundary(p, line_end, first, "( 1sz ` ^SizeT.mul ` 1sz )"))
+          return "unit-product";
+    } else if ((c->rule_id == 1 || c->rule_id == 7) &&
+               clamped_subtract(line, end, first, c->rule_id, replacement))
+      return "clamped-subtract-boundary";
+  }
 
   if ((c->rule_id == 7 || c->rule_id == 16) &&
       strstr(header, "\nmodule SizeT = FStar.SizeT\n") &&

@@ -12,7 +12,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 
 #include "Custard.h"
 
-#define TMT_VERSION "0.18.0"
+#define TMT_VERSION "0.19.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -150,6 +150,7 @@ typedef struct {
   char finding_id[128];
   char file_hash[17];
   bool is_undo_hunk;
+  bool equal_endpoints;
   const char *pal_hint;
 } tmt_mutant;
 
@@ -316,7 +317,8 @@ typedef struct {
 } tmt_file_index;
 
 bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len);
-const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTypes_candidate *c);
+bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidate *c);
+const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTypes_candidate *c, const char *replacement);
 void tmt_file_index_free(tmt_file_index *idx);
 void tmt_file_index_enclosing_fn(const tmt_file_index *idx, uint32_t offset, char *out, size_t cap);
 void tmt_file_index_source_line(const tmt_file_index *idx, uint32_t line_no, char *out, size_t cap);
