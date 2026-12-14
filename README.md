@@ -252,6 +252,8 @@ FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
 make verify-lean
 ```
 
+With a built [PulseEquiv](https://github.com/t-k/pulse-equiv) checkout, run `make verify-simd PULSE_EQUIV=../pulse-equiv`. Checked mode compares the host target’s newline search and two-entry line index against a scalar reference for every 16-byte block, including simultaneous matches. This optional check covers offset zero and one block only. Keep running `make test` for longer inputs and token scanning.
+
 ## License
 
 [Apache-2.0](LICENSE).

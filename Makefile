@@ -71,3 +71,12 @@ uninstall:
 
 clean:
 	rm -rf build
+
+PULSE_EQUIV ?= ../pulse-equiv
+
+.PHONY: verify-simd
+verify-simd:
+	@set -e; for fn in newline index_first; do \
+		python3 "$(PULSE_EQUIV)/tools/pequiv-compare.py" --mode checked \
+			--a verification/scan.c reference --b verification/scan.c $$fn --bytes 16; \
+	done
