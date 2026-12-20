@@ -111,6 +111,12 @@ targeted-mutation-fstar analyze --checkpoint .tmt-checkpoint.jsonl --format json
 targeted-mutation-fstar analyze --checkpoint .tmt-checkpoint.jsonl --report-only --format json src/fstar
 ```
 
+### Boolean right operands in full mode
+
+`boolean-rhs-negate/v1` negates a simple application or comparison as a unit. For example, `b && U.gte x 1ul || c` becomes `b && not (U.gte x 1ul) || c` for the first candidate of this rule. The edit stops before the next top-level boolean connective. A single identifier or parenthesized operand separated by whitespace keeps the short operator edit.
+
+The scanner recognizes a subset of F* syntax. The CLI prints a warning and skips this edit for unsupported syntax or when either edit string would exceed 63 bytes. Try enclosing the right operand in parentheses. When updating from 0.20.0, use `list --mutators full` to refresh affected IDs and exact replacement selectors.
+
 ### Choosing what to check
 
 | Task | Options |

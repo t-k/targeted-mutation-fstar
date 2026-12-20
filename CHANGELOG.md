@@ -2,6 +2,16 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.21.0] - 2026-12-20
+
+### Fixed
+
+- In full mode, `boolean-rhs-negate/v1` now produces `b && not (U.gte x 1ul)` and `b || not (x >= 1)`. Previously, applying `not` to just the function or the first operand could cause a type error that counted as a proof kill.
+
+### Changed
+
+- Compound right operands now appear in the edit text. Re-list candidates and refresh affected baseline IDs and replacement selectors. The CLI warns and skips ambiguous or oversized edits. Parenthesize the right operand to make its scope explicit.
+
 ## [0.20.0] - 2026-12-20
 
 ### Added
