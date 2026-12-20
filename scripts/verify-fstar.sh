@@ -20,6 +20,7 @@ echo "Extracting to KaRaMeL C..."
   --custard_entry TmtPulseTypes.flip_kind \
   --custard_entry TmtPulseTypes.classify_verdict \
   --custard_entry TmtPulseInterval.synthesize_thresholds \
+  --custard_entry TmtPulseInterval.infix_endpoint_flip \
   --custard_entry TmtPulseExtractor.extract_fst \
   --custard_entry TmtPulseCProbe.scan_c_comparisons \
   -o "$scratch/core.krml" src/fstar/TmtPulseCore.fst

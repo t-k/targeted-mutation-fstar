@@ -2418,6 +2418,24 @@ TmtPulseExtractor_extract_fst(
   return count_ref;
 }
 
+bool
+TmtPulseInterval_infix_endpoint_flip(
+  TmtPulseTypes_candidate c,
+  bool then_l,
+  bool then_r,
+  bool else_l,
+  bool else_r
+)
+{
+  return
+    c.rule_id == TmtPulseTypes_rule_infix_cmp_boundary && c.orig_kind >= TmtPulseTypes_kind_lt &&
+      c.orig_kind <= TmtPulseTypes_kind_ge
+    && c.repl_kind == TmtPulseTypes_flip_kind(c.orig_kind)
+    && then_l != then_r
+    && then_l == else_r
+    && then_r == else_l;
+}
+
 int64_t TmtPulseInterval_min_i64 = -9223372036854775807LL;
 
 int64_t TmtPulseInterval_max_i64 = 9223372036854775807LL;

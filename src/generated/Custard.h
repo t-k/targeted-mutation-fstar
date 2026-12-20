@@ -403,6 +403,15 @@ TmtPulseExtractor_extract_fst(
   bool full_mode
 );
 
+bool
+TmtPulseInterval_infix_endpoint_flip(
+  TmtPulseTypes_candidate c,
+  bool then_l,
+  bool then_r,
+  bool else_l,
+  bool else_r
+);
+
 typedef struct TmtPulseInterval_observation_s
 {
   bool has_below;

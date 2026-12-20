@@ -95,6 +95,32 @@ let boundary_flip_diverges_iff_eq (op: U32.t) (x: int) (k: int)
           (ensures (eval_cmp_spec op x k <> eval_cmp_spec (T.flip_kind op) x k) <==> x == k)
   = ()
 
+// The host compares whole identifier tokens. Require each branch to name
+// exactly one operand, and the two branches to select opposite operands.
+let infix_endpoint_flip (c: T.candidate) (then_l then_r else_l else_r: bool)
+  : Tot (ok:bool{ok <==>
+      (c.rule_id == T.rule_infix_cmp_boundary /\
+       U32.v c.orig_kind >= 1 /\ U32.v c.orig_kind <= 4 /\
+       c.repl_kind == T.flip_kind c.orig_kind /\
+       ((then_l /\ ~then_r /\ ~else_l /\ else_r) \/
+        (~then_l /\ then_r /\ else_l /\ ~else_r)))}) =
+  c.rule_id = T.rule_infix_cmp_boundary &&
+  U32.gte c.orig_kind T.kind_lt && U32.lte c.orig_kind T.kind_ge &&
+  c.repl_kind = T.flip_kind c.orig_kind &&
+  then_l <> then_r && then_l = else_r && then_r = else_l
+
+// Equal names denote equal values in the pure integer expression. Distinct
+// names may also have the same value, in particular at the boundary.
+let infix_endpoint_flip_sound (c: T.candidate) (then_l then_r else_l else_r: bool)
+  (x y yes no: int)
+  : Lemma
+      (requires infix_endpoint_flip c then_l then_r else_l else_r /\
+                (then_l ==> yes == x) /\ (then_r ==> yes == y) /\
+                (else_l ==> no == x) /\ (else_r ==> no == y))
+      (ensures (if eval_cmp_spec c.orig_kind x y then yes else no) ==
+               (if eval_cmp_spec c.repl_kind x y then yes else no))
+  = boundary_flip_diverges_iff_eq c.orig_kind x y
+
 // Theorem 2: Lower synthesized threshold agrees with original on every observed input
 // and strictly disagrees on the synthesized witness.
 let lower_threshold_sound (op: U32.t) (k: I64.t) (obs: observation) (x: int)

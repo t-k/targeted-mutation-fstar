@@ -677,23 +677,43 @@ static bool pal_match_boundary(const char *input, const char *end, const char *o
 
 bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidate *c) {
   uint32_t row = c->edit.line;
-  if (c->rule_id != 1 || !row || row > idx->line_count) return false;
+  bool infix = c->rule_id == 2;
+  if ((!infix && c->rule_id != 1) || !row || row > idx->line_count) return false;
   const char *line = idx->src + idx->line_starts[row - 1];
   const char *end = idx->src + idx->len;
   const char *op = idx->src + c->edit.first;
   /* Require a complete expression, including the final operand. */
   const char *p = line;
   pal_token t = pal_next_token(&p, end);
+  if (infix && PAL_TOKEN_IS(t, "let")) {
+    const char *eq = p < op ? memchr(p, '=', (size_t)(op - p)) : NULL;
+    if (!eq) return false;
+    p = eq + 1;
+    t = pal_next_token(&p, end);
+  }
   if (!PAL_TOKEN_IS(t, "if")) return false;
   t = pal_next_token(&p, end);
-  if (!PAL_TOKEN_IS(t, "U.lt") || t.start + 2 != op) return false;
-  if (!strstr(idx->src, "\nmodule U = FStar.UInt64\n")) return false;
-  pal_token a = pal_next_token(&p, end);
+  bool parens = infix && PAL_TOKEN_IS(t, "(");
+  pal_token a;
+  if (infix) {
+    a = parens ? pal_next_token(&p, end) : t;
+    t = pal_next_token(&p, end);
+    if (t.start != op || (!PAL_TOKEN_IS(t, "<") && !PAL_TOKEN_IS(t, ">"))) return false;
+    if (p < end && *p == '=') p++;
+    /* Only plain integer comparisons, never a suffixed operator such as >=^. */
+    if (p != idx->src + c->edit.last) return false;
+  } else {
+    if (!PAL_TOKEN_IS(t, "U.lt") || t.start + 2 != op) return false;
+    if (!strstr(idx->src, "\nmodule U = FStar.UInt64\n")) return false;
+    a = pal_next_token(&p, end);
+  }
   pal_token b = pal_next_token(&p, end);
+  if (parens && !PAL_TOKEN_IS(pal_next_token(&p, end), ")")) return false;
   if (!PAL_TOKEN_IS(pal_next_token(&p, end), "then")) return false;
   const char *arm = p;
-  bool nested = PAL_TOKEN_IS(pal_next_token(&p, end), "(");
+  bool nested = !infix && PAL_TOKEN_IS(pal_next_token(&p, end), "(");
   p = arm;
+  bool left[2], right[2];
   for (int i = 0; i < 2; i++) {
     if (i && !PAL_TOKEN_IS(pal_next_token(&p, end), "else")) return false;
     if (nested) {
@@ -706,11 +726,15 @@ bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidat
     for (int j = 0; j <= (int)nested; j++) {
       if (j && !PAL_TOKEN_IS(pal_next_token(&p, end), "else")) return false;
       t = pal_next_token(&p, end);
-      if (!t.len || !islower((unsigned char)*t.start) || memchr(t.start, '.', t.len) ||
-          (!pal_token_is(t, a.start, a.len) && !pal_token_is(t, b.start, b.len))) return false;
+      if (!t.len || !islower((unsigned char)*t.start) || memchr(t.start, '.', t.len)) return false;
+      left[i] = pal_token_is(t, a.start, a.len);
+      right[i] = pal_token_is(t, b.start, b.len);
+      if (!left[i] && !right[i]) return false;
     }
     if (nested && !PAL_TOKEN_IS(pal_next_token(&p, end), ")")) return false;
   }
+  if (infix && !TmtPulseInterval_infix_endpoint_flip(*c, left[0], right[0], left[1], right[1]))
+    return false;
   for (;;) {
     t = pal_next_token(&p, end);
     if (!PAL_TOKEN_IS(t, "/") || p == end || *p != '/') break;
