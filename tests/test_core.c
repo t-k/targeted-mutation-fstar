@@ -60,6 +60,9 @@ static void test_astra_review_regressions(void) {
     assert(!tmt_equal_endpoints(&idx, &candidate));
     candidate.edit.line = (uint32_t)idx.line_count + 1;
     assert(!tmt_equal_endpoints(&idx, &candidate));
+    memcpy(source, "fn ", 3);
+    assert(!tmt_equal_endpoints(&idx, &out[0]));
+    memcpy(source, "let", 3);
     char *binding = strchr(source, '=');
     *binding = ' ';
     assert(!tmt_equal_endpoints(&idx, &out[0]));
