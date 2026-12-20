@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+python3 scripts/check-proved-c.py
 
 fstar=${FSTAR_EXE:-docs.local/toolchains/fstar/bin/fstar.exe}
 krml=${KARAMEL_EXE:-docs.local/toolchains/fstar/bin/krml}

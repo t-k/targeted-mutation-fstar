@@ -27,9 +27,12 @@ GEN_OBJ = build/Custard.o
 BIN = build/targeted-mutation-fstar$(EXE)
 TEST_BIN = build/test_core$(EXE)
 
-.PHONY: all verify-fstar verify-lean build test install uninstall clean
+.PHONY: all check-proved-c verify-fstar verify-lean build test install uninstall clean
 
 all: build
+
+check-proved-c:
+	python3 scripts/check-proved-c.py
 
 verify-fstar:
 	sh scripts/verify-fstar.sh
@@ -48,7 +51,7 @@ $(BIN): $(GEN_OBJ) $(HOST_SRCS) src/c/main.c $(HEADERS)
 	$(CC) $(CFLAGS) $(GEN_OBJ) $(HOST_SRCS) src/c/main.c -o $(BIN)
 	@if [ -z "$(EXE)" ]; then ln -sf targeted-mutation-fstar build/tmfstar; fi
 
-$(TEST_BIN): $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c $(HEADERS)
+$(TEST_BIN): $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c $(HEADERS) | check-proved-c
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c -o $(TEST_BIN)
 
