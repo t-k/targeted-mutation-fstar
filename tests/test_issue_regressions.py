@@ -430,3 +430,27 @@ fn zero (run:SizeT.t) {
         rows = json.loads(data)["candidates"] if fmt == "json" else list(map(json.loads, data.splitlines()))
         assert sum(r.get("palEquivalenceHint") == "clamped-subtract-boundary" for r in rows) == 2
         assert all(r["id"] and len(r["fileHash"]) == 16 for r in rows)
+
+with tempfile.TemporaryDirectory() as tmp, open("verification/pict/boolean-rhs.tsv") as table:
+    source = Path(tmp, "BoolRhs.fst")
+    args = [str(Path(sys.argv[1]).resolve()), "list", "--no-config", "--mutators", "full",
+            "--only-rule", "boolean-rhs-negate/v1", "--format", "json", source.name]
+    expressions = {"call": "U.gte x 1ul", "cmp": "x >= 1ul", "nested": "f (g x || b)",
+                   "atom": "flag", "grouped": "(U.gte x 1ul)"}
+    endings = {"eof": "", "chain": " && c", "then": " then b else c",
+               "comment": " // || c\r\n", "close": ")", "next": "\nlet next = true\n"}
+    for row in csv.DictReader(table, delimiter="\t"):
+        op = "&&" if row["Op"] == "and" else "||"
+        expr = expressions[row["Expr"]]
+        prefix = {"then": "if ", "close": "("}.get(row["End"], "")
+        source.write_text(f"module BoolRhs\nlet check = {prefix}b {op} {expr}" + endings[row["End"]])
+        first = json.loads(subprocess.check_output(args, cwd=tmp))["candidates"][0]
+        expected = (op, op + " not") if row["Expr"] in ("atom", "grouped") else (
+            op + " " + expr, op + " not (" + expr + ")")
+        assert (first["original"], first["replacement"]) == expected, (row, first)
+
+    for rhs in ("if a then b else c", "f (* comment *) x", "f (x", "f " + "x" * 53):
+        source.write_text("module BoolRhs\nlet check = b && " + rhs)
+        result = subprocess.run(args, cwd=tmp, text=True, capture_output=True, check=True)
+        assert not json.loads(result.stdout)["candidates"], rhs
+        assert "boolean-rhs-negate/v1" in result.stderr, result.stderr
