@@ -480,7 +480,7 @@ static bool match_kw_at(const char *s, size_t len, size_t pos, const char *kw) {
   return true;
 }
 
-static size_t declaration_name_start(const char *src, size_t start, size_t end) {
+static size_t declaration_name_start(const char *src, size_t start, size_t end, bool allow_fn) {
   static const char *const modifiers[] = {"private", "inline_for_extraction", "noextract", "unfold"};
   size_t p = start;
   for (;;) {
@@ -491,7 +491,7 @@ static size_t declaration_name_start(const char *src, size_t start, size_t end) 
     p += strlen(modifiers[i]);
     while (p < end && (src[p] == ' ' || src[p] == '\t')) p++;
   }
-  if (match_kw_at(src, end, p, "fn")) p += 2;
+  if (allow_fn && match_kw_at(src, end, p, "fn")) p += 2;
   else if (match_kw_at(src, end, p, "let")) p += 3;
   else return end;
   while (p < end && (src[p] == ' ' || src[p] == '\t')) p++;
@@ -511,7 +511,7 @@ void tmt_find_enclosing_fn(const char *src, size_t len, size_t offset, char *out
     if (pos < len) pos++;
     if (ls > offset) break;
 
-    size_t p = declaration_name_start(src, ls, le);
+    size_t p = declaration_name_start(src, ls, le, true);
     if (p < le) {
       size_t ns = p;
       while (p < le && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '\'')) p++;
@@ -560,7 +560,7 @@ bool tmt_file_index_build(tmt_file_index *idx, const char *src, size_t len) {
     unsigned char c0 = (unsigned char)src[lstart];
     if (c0 != 'f' && c0 != 'l' && c0 != 'p' && c0 != 'i' && c0 != 'n' && c0 != 'u') continue;
 
-    size_t p = declaration_name_start(src, lstart, lend);
+    size_t p = declaration_name_start(src, lstart, lend, true);
     size_t ns = p;
     while (p < lend && (isalnum((unsigned char)src[p]) || src[p] == '_' || src[p] == '\'')) p++;
     if (p > ns) {
@@ -685,8 +685,9 @@ bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidat
   /* Require a complete expression, including the final operand. */
   const char *p = line;
   pal_token t = pal_next_token(&p, end);
-  if (infix && PAL_TOKEN_IS(t, "let")) {
-    const char *eq = p < op ? memchr(p, '=', (size_t)(op - p)) : NULL;
+  if (infix && !PAL_TOKEN_IS(t, "if")) {
+    size_t name = declaration_name_start(idx->src, (size_t)(t.start - idx->src), c->edit.first, false);
+    const char *eq = memchr(idx->src + name, '=', c->edit.first - name);
     if (!eq) return false;
     p = eq + 1;
     t = pal_next_token(&p, end);
@@ -740,7 +741,10 @@ bool tmt_equal_endpoints(const tmt_file_index *idx, const TmtPulseTypes_candidat
     if (!PAL_TOKEN_IS(t, "/") || p == end || *p != '/') break;
     while (p < end && *p != '\n') p++;
   }
-  return !t.len || (t.start[-1] == '\n' && PAL_TOKEN_IS(t, "let"));
+  if (!t.len) return true;
+  if (t.start[-1] != '\n') return false;
+  if (!infix) return PAL_TOKEN_IS(t, "let");
+  return declaration_name_start(idx->src, (size_t)(t.start - idx->src), idx->len, false) < idx->len;
 }
 
 static bool size_value(pal_token t, uint64_t *value) {

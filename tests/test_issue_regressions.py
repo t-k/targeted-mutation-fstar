@@ -57,12 +57,16 @@ let constrained (a:nat{a >= 1}) = a
 let field a b = if a.x >= b then a.x else b
 let combined a b = if (a >= b && true) then a else b
 let nested a b flag = if a >= b then (if flag then a else b) else (if flag then b else a)
+let indented a b = if a >= b then a else b
+  let tail = 0 in tail
+let applied a b = if a >= b then a else b
+fn argument
 """)
         data = subprocess.check_output([args[0], "list", "--no-config", "--format", "jsonl",
                                         "--only-rule", "infix-cmp-boundary/v1", "Select.fst"], cwd=tmp, text=True)
         rows = list(map(json.loads, data.splitlines()))
         # The comparison in the refinement is outside the executable region.
-        assert len(rows) == 14 and all(r["enclosingFn"] != "constrained" for r in rows), rows
+        assert len(rows) == 16 and all(r["enclosingFn"] != "constrained" for r in rows), rows
         assert all("equivalenceHint" not in r for r in rows), rows
 
 
