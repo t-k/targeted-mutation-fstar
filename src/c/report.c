@@ -1448,6 +1448,8 @@ static void format_ignore_hint(const char *rule_name, uint32_t col, const char *
                                char *out, size_t cap) {
   char short_rule[64];
   tmt_short_rule_name(rule_name, short_rule, sizeof(short_rule));
+  /* A selector is a single line of comma-separated entries. */
+  if (repl && strpbrk(repl, ",]\r\n")) repl = NULL;
   if (col > 0 && repl && repl[0]) {
     snprintf(out, cap, "// tmt:ignore[%s@%u:%s] equivalent", short_rule, col, repl);
   } else if (repl && repl[0]) {

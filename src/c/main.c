@@ -919,7 +919,7 @@ int main(int argc, char **argv) {
     }
 
     for (uint32_t ci = 0; ci < n; ci++) {
-      const TmtPulseTypes_candidate *c = &cand_buf[ci];
+      TmtPulseTypes_candidate *c = &cand_buf[ci];
       if (!tmt_rule_selected(&cfg, c->rule_id)) continue;
       if (!tmt_line_selected(&cfg, files[fi], c->edit.line) &&
           !tmt_line_selected(&cfg, canonical, c->edit.line)) continue;
@@ -931,8 +931,12 @@ int main(int argc, char **argv) {
       char orig[64], repl[64];
       if (!tmt_compute_replacement(c, loaded[fi].bytes, loaded[fi].len,
                                    orig, sizeof(orig), repl, sizeof(repl))) {
+        if (c->rule_id == 18)
+          fprintf(stderr, "%s:%u:%u: warning: skipping boolean-rhs-negate/v1: ambiguous or oversized right operand\n",
+                  files[fi], c->edit.line, c->edit.col);
         continue;
       }
+      if (c->rule_id == 18) c->edit.last = c->edit.first + (uint32_t)strlen(orig);
 
       if (mutant_count >= mutant_cap) {
         size_t ncap = mutant_cap ? mutant_cap * 2 : 128;

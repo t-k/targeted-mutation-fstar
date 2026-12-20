@@ -454,3 +454,26 @@ with tempfile.TemporaryDirectory() as tmp, open("verification/pict/boolean-rhs.t
         result = subprocess.run(args, cwd=tmp, text=True, capture_output=True, check=True)
         assert not json.loads(result.stdout)["candidates"], rhs
         assert "boolean-rhs-negate/v1" in result.stderr, result.stderr
+
+    for tail in ("\nopen M\nlet next = true", " ==> c", " <==> c", " -> true",
+                 "\nassume val k : bool", "\nprivate type t = int", "\nand g x = x"):
+        source.write_text("module BoolRhs\nlet check = b && f x" + tail)
+        first = json.loads(subprocess.check_output(args, cwd=tmp))["candidates"][0]
+        assert first["replacement"] == "&& not (f x)", (tail, first)
+    rhs = "f " + "x" * 52
+    source.write_text("module BoolRhs\nlet check = b || " + rhs)
+    first = json.loads(subprocess.check_output(args, cwd=tmp))["candidates"][0]
+    assert first["replacement"] == f"|| not ({rhs})"
+
+    oracle = Path(tmp, "fstar")
+    oracle.write_text("""#!/bin/sh
+for file do :; done
+grep -Fxq 'let check = b && f (x,y)' "$file" || grep -Fxq 'let check = b && not (f (x,y))' "$file"
+""")
+    oracle.chmod(0o755)
+    source.write_text("module BoolRhs\nlet check = b && f (x,y)\n")
+    analyze = [args[0], "analyze", "--proof-only", "--fstar", str(oracle), "-j1", *args[2:]]
+    result = json.loads(subprocess.check_output(analyze, cwd=tmp))["results"][0]
+    assert result["verdict"] == "spec_gap", result
+    source.write_text("module BoolRhs\n" + result["ignoreSelector"] + "\nlet check = b && f (x,y)\n")
+    assert json.loads(subprocess.check_output(args, cwd=tmp))["candidates"][0]["ignored"]

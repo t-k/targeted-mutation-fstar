@@ -839,8 +839,6 @@ const char *tmt_pal_equivalence_hint(const tmt_file_index *idx, const TmtPulseTy
   return NULL;
 }
 
-#undef PAL_TOKEN_IS
-
 void tmt_file_index_free(tmt_file_index *idx) {
   free(idx->line_starts);
   free(idx->fns);
@@ -1728,9 +1726,64 @@ bool tmt_compute_replacement(const TmtPulseTypes_candidate *c,
   }
 
   if (c->rule_id == 18) {
-    snprintf(repl_out, repl_cap, "%s", c->repl_kind == 36 ? "&& not" : "|| not");
-    return true;
+    /* Look past whitespace and line comments, but leave trailing trivia and
+       the next connective outside the edit. Reject unfamiliar syntax. */
+    const char *op = src + c->edit.first, *end = src + src_len;
+    const char *p = src + c->edit.last, *rhs = NULL, *stop = p;
+    size_t depth = 0, parts = 0;
+    if (olen != 2 || (op > src && op[-1] == *op)) return false;
+    for (;;) {
+      pal_token t = pal_next_token(&p, end);
+      if (!t.len) break;
+      char ch = *t.start;
+      if (ch == '/' && p < end && *p == '/') {
+        while (p < end && *p != '\n') ++p;
+        continue;
+      }
+      if (!depth) {
+        if (ch == ')' || ch == ']' || ch == '}' || ch == ';' || ch == ',' ||
+            (ch == '-' && p < end && *p == '>') ||
+            (ch == '=' && end - p >= 2 && !memcmp(p, "=>", 2)) ||
+            (ch == '<' && end - p >= 3 && !memcmp(p, "==>", 3)) ||
+            ((ch == '&' || ch == '|') && p < end && *p == ch &&
+             (end - p == 1 || p[1] != ch)) ||
+            PAL_TOKEN_IS(t, "then") || PAL_TOKEN_IS(t, "else") || PAL_TOKEN_IS(t, "in") ||
+            PAL_TOKEN_IS(t, "open") || PAL_TOKEN_IS(t, "module") || PAL_TOKEN_IS(t, "type") ||
+            PAL_TOKEN_IS(t, "val") || PAL_TOKEN_IS(t, "include") || PAL_TOKEN_IS(t, "exception") ||
+            PAL_TOKEN_IS(t, "and") || PAL_TOKEN_IS(t, "private") || PAL_TOKEN_IS(t, "noextract") ||
+            PAL_TOKEN_IS(t, "inline_for_extraction") || PAL_TOKEN_IS(t, "unfold") ||
+            PAL_TOKEN_IS(t, "assume") || PAL_TOKEN_IS(t, "fn") ||
+            (PAL_TOKEN_IS(t, "let") && rhs && memchr(stop, '\n', (size_t)(t.start - stop)))) break;
+        if (rhs && t.start[-1] == '\n') return false;
+        if (PAL_TOKEN_IS(t, "if") || PAL_TOKEN_IS(t, "let") || PAL_TOKEN_IS(t, "match") ||
+            PAL_TOKEN_IS(t, "fun") || PAL_TOKEN_IS(t, "with") || PAL_TOKEN_IS(t, "function"))
+          return false;
+        ++parts;
+      }
+      if (ch == '(') {
+        if (p < end && *p == '*') return false;
+        ++depth;
+      } else if (ch == ')') {
+        --depth;
+      } else if (!isalnum((unsigned char)ch) && ch != '_' && !strchr("=<>+-*/%^", ch) &&
+                 !(depth && strchr("&|,", ch))) {
+        return false;
+      }
+      if (!rhs) rhs = t.start;
+      stop = p;
+    }
+    if (!rhs || depth || src_len > UINT32_MAX) return false;
+    uint32_t length = TmtPulseTypes_boolean_edit_length(
+      (uint32_t)(stop - op), (uint32_t)(stop - rhs), parts == 1, rhs > op + 2);
+    if (!length || length >= orig_cap) return false;
+    memcpy(orig_out, op, length);
+    orig_out[length] = '\0';
+    int written = length == 2
+      ? snprintf(repl_out, repl_cap, "%.*s not", 2, op)
+      : snprintf(repl_out, repl_cap, "%.*s not (%.*s)", 2, op, (int)(stop - rhs), rhs);
+    return written >= 0 && (size_t)written < repl_cap;
   }
+#undef PAL_TOKEN_IS
 
   if (c->rule_id == 7 || c->rule_id == 16) {
     if (olen != c->edit.last - c->edit.first) return false;
