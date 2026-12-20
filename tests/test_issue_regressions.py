@@ -8,6 +8,57 @@ import sys
 import tempfile
 
 
+ENDPOINT_HINT = "equal endpoints give the same value in both branches"
+
+
+def check_infix_candidates(binary):
+    operators = {"ge": ">=", "gt": ">", "le": "<=", "lt": "<"}
+    arms = {"direct": "wide else narrow", "reversed": "narrow else wide",
+            "other": "wide else narrower", "repeated": "wide else wide",
+            "expression": "wide else narrow + 1", "call": "f wide else narrow"}
+    endings = {"eof": "", "next": "\nlet next x = x\n", "comment": " // min or max\r\n",
+               "continuation": " // still part of the else arm\n  + 1\n"}
+    with tempfile.TemporaryDirectory() as tmp, open("verification/pict/infix-endpoints.tsv") as table:
+        source = Path(tmp, "Select.fst")
+        args = [str(Path(binary).resolve()), "list", "--no-config", "--fn", "choose", "Select.fst"]
+        for row in csv.DictReader(table, delimiter="\t"):
+            op = operators[row["Op"]]
+            condition = f"wide {op} narrow"
+            if row["Layout"] == "parens":
+                condition = f"(wide{op}narrow)"
+            sep = "\n  " if row["Layout"] == "split" else " "
+            source.write_bytes(("module Select\nlet f (n:nat) = n + 1\nlet narrower = 42\nlet choose (wide narrow:nat) : nat =" + sep +
+                                f"if {condition} then {arms[row['Arms']]}" + endings[row["End"]]).encode())
+            expected = row["Arms"] in ("direct", "reversed") and row["End"] != "continuation"
+            data = subprocess.check_output(args + ["--format", "json", "--mutators", row["Profile"]],
+                                           cwd=tmp, text=True)
+            comparisons = [c for c in json.loads(data)["candidates"] if c["original"] == op]
+            assert len(comparisons) == (2 if row["Profile"] == "full" else 1), (row, data)
+            for c in comparisons:
+                if expected and c["rule"] == "infix-cmp-boundary/v1":
+                    assert c.get("equivalenceHint") == ENDPOINT_HINT, (row, c)
+                else:
+                    assert "equivalenceHint" not in c, (row, c)
+        source.write_text("""module Select
+let choose (a b:nat) = if a + b >= b then a else b
+let call a b = if f a >= b then a else b
+let both a b = if a >= b && b >= a then a else b
+let qualified a b = if M.a >= b then M.a else b
+let literal a = if a >= 0 then a else 0
+let composed a b = if a >= b then a else b + 1
+let custom a b = if a >=^ b then a else b
+let wrong a b = if a >= b then b else b
+let same a = if a >= a then a else a
+""")
+        data = subprocess.check_output([args[0], "list", "--no-config", "--format", "jsonl",
+                                        "--only-rule", "infix-cmp-boundary/v1", "Select.fst"], cwd=tmp, text=True)
+        rows = list(map(json.loads, data.splitlines()))
+        assert len(rows) == 10 and all("equivalenceHint" not in r for r in rows), rows
+
+
+check_infix_candidates(sys.argv[1])
+
+
 def check_windows_test_mode(binary):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -44,6 +95,53 @@ def check_windows_test_mode(binary):
 if sys.platform == "win32":
     check_windows_test_mode(sys.argv[1])
     sys.exit(0)
+
+
+def check_max_stride(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        source = Path(tmp, "MaxStride.fst")
+        source.write_text("module MaxStride\n\nlet largest_stride (wide narrow:nat) : nat = if wide >= narrow then wide else narrow\n")
+        oracle = Path(tmp, "fstar")
+        oracle.write_text('#!/bin/sh\nfor file do :; done\n! grep -q "if wide < narrow" "$file"\n')
+        oracle.chmod(0o755)
+        common = ["--no-config", "--fn", "largest_stride", "--mutators", "full", "MaxStride.fst"]
+        exe = str(Path(binary).resolve())
+        listed = subprocess.check_output([exe, "list", "--format", "jsonl"] + common, cwd=tmp, text=True)
+        candidates = {r["replacement"]: r for r in map(json.loads, listed.splitlines())}
+        assert candidates[">"]["equivalenceHint"] == ENDPOINT_HINT and "equivalenceHint" not in candidates["<"]
+        args = [exe, "analyze", "--fstar", str(oracle), "-j1", "--fail-on-gaps", "--require-candidates"] + common
+        for fmt in ("json", "jsonl", "text", "markdown"):
+            res = subprocess.run(args + ["--proof-only", "--format", fmt], cwd=tmp, capture_output=True, text=True)
+            assert res.returncode == 2 and res.stdout.count(ENDPOINT_HINT) == 1, (res.stderr, res.stdout)
+            if fmt == "json":
+                report = json.loads(res.stdout)
+                summary = report["summary"]
+                assert (summary["total"], summary["proofKilled"], summary["specGap"], summary["ignored"]) == (2, 1, 1, 0)
+                assert report["gate"]["reasons"] == ["unsuppressed_gaps"]
+                rows = report["results"]
+            elif fmt == "jsonl":
+                rows = list(map(json.loads, res.stdout.splitlines()))
+            else:
+                continue
+            assert len(rows) == 2
+            by_edit = {r["replacement"]: r for r in rows}
+            assert by_edit[">"]["verdict"] == "spec_gap" and by_edit[">"]["equivalenceHint"] == ENDPOINT_HINT
+            assert by_edit["<"]["verdict"] == "proof_killed" and "equivalenceHint" not in by_edit["<"]
+            for edit, r in by_edit.items():
+                assert not r["suppressed"] and all(r[k] == candidates[edit][k] for k in ("id", "fileHash"))
+        for cmd, killed in [("true", False), ('grep -q "wide >= narrow" "$TMT_MUTANT_FILE"', True)]:
+            res = subprocess.run(args + ["--format", "json", "--test-cmd", cmd], cwd=tmp, capture_output=True, text=True)
+            assert res.returncode == 2, res.stderr
+            report = json.loads(res.stdout)
+            boundary = next(r for r in report["results"] if r["replacement"] == ">")
+            assert boundary["testRan"] and boundary["testFailed"] == killed
+            assert ("equivalenceHint" in boundary) == (not killed), boundary
+        source.write_text(source.read_text().rstrip() + " // tmt:ignore[infix-cmp-boundary] equivalent\n")
+        ignored = json.loads(subprocess.check_output(args + ["--proof-only", "--format", "json"], cwd=tmp, text=True))
+        assert ignored["summary"]["ignored"] == 1 and all("equivalenceHint" not in r for r in ignored["results"])
+
+
+check_max_stride(sys.argv[1])
 
 
 def check_baseline_and_rec(binary):
