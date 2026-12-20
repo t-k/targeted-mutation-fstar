@@ -1,3 +1,6 @@
+/* Select the Linux feature macros before glibc sees any system header. */
+#include "tmt_internal.h"
+
 #include <assert.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -5,7 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "tmt_internal.h"
 #include "tmt_simd_scan.h"
 #include "tmt_c_probe.h"
 #ifdef _WIN32
