@@ -390,9 +390,16 @@ let different a b c =
 let compound upper a b =
   if U.lt a b then (if upper then b else a + 1)
   else (if upper then a else b)
+let inline_case a b = if U.lt a b then b else a
 """)
     args = [str(Path(sys.argv[1]).resolve()), "analyze", "--no-config", "--proof-only",
             "--fstar", "true", "--fail-on-gaps", "Endpoints.fst"]
+    listing = subprocess.check_output([args[0], "list", "--no-config", "--mutators", "full",
+                                       "--format", "json", "Endpoints.fst"], cwd=tmp, text=True)
+    edits = [r for r in json.loads(listing)["candidates"] if r["original"] == "lt"]
+    assert len(edits) == 12
+    assert [(r["enclosingFn"], r["rule"]) for r in edits if "equivalenceHint" in r] == [
+        ("choose", "mach-cmp-boundary/v1"), ("small", "mach-cmp-boundary/v1")]
     for fmt in ("text", "json", "markdown"):
         result = subprocess.run(args + ["-j2", "--format", fmt], cwd=tmp, capture_output=True, text=True)
         assert result.returncode == 2, result.stderr
