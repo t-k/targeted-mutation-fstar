@@ -2546,3 +2546,22 @@ TmtPulseTypes_classify_verdict(
                                                                                                        has_witness ? TmtPulseTypes_verdict_input_gap
                                                                                                                    : TmtPulseTypes_verdict_survived;
 }
+
+uint32_t
+TmtPulseTypes_boolean_edit_length(
+  uint32_t span_bytes,
+  uint32_t rhs_bytes,
+  bool single,
+  bool separated
+)
+{
+  return
+    span_bytes < 2U || rhs_bytes == 0U || rhs_bytes > span_bytes - 2U ? 0U
+                                                                      : single && separated ? 2U
+                                                                                            : span_bytes
+                                                                                            < 64U
+                                                                                            &&
+                                                                                              rhs_bytes
+                                                                                              <= 54U ? span_bytes
+                                                                                                     : 0U;
+}

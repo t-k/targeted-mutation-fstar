@@ -474,6 +474,14 @@ TmtPulseTypes_classify_verdict(
   bool has_witness
 );
 
+uint32_t
+TmtPulseTypes_boolean_edit_length(
+  uint32_t span_bytes,
+  uint32_t rhs_bytes,
+  bool single,
+  bool separated
+);
+
 
 #define Custard_H_DEFINED
 #endif /* Custard_H */

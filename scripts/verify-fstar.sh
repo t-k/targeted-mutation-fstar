@@ -19,6 +19,7 @@ done
 echo "Extracting to KaRaMeL C..."
 "$fstar" --include src/fstar --cache_dir "$scratch" --codegen KrmlC \
   --custard_entry TmtPulseTypes.flip_kind \
+  --custard_entry TmtPulseTypes.boolean_edit_length \
   --custard_entry TmtPulseTypes.classify_verdict \
   --custard_entry TmtPulseInterval.synthesize_thresholds \
   --custard_entry TmtPulseInterval.infix_endpoint_flip \

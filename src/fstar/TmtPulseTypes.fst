@@ -208,3 +208,19 @@ let is_c_ident_continue (ch: U8.t) : bool =
 
 let is_space (ch: U8.t) : bool =
   ch = 32uy || ch = 9uy || ch = 10uy || ch = 13uy
+
+// The host stores both spellings in 64 bytes including the terminator.
+// Keep the original two-byte edit for a single, separated operand.
+let boolean_edit_length (span_bytes rhs_bytes: U32.t) (single separated: bool)
+  : Tot (n:U32.t{
+      (U32.v n == 0 <==>
+        (U32.v rhs_bytes == 0 \/ U32.v span_bytes < U32.v rhs_bytes + 2 \/
+         (~(single /\ separated) /\ (U32.v span_bytes >= 64 \/ U32.v rhs_bytes + 9 >= 64)))) /\
+      (U32.v n > 0 ==> (U32.v n < 64 /\
+        (if single && separated then U32.v n == 2
+         else U32.v n == U32.v span_bytes /\ U32.v rhs_bytes + 9 < 64)))}) =
+  if U32.lt span_bytes 2ul || rhs_bytes = 0ul ||
+     U32.gt rhs_bytes (U32.sub span_bytes 2ul) then 0ul
+  else if single && separated then 2ul
+  else if U32.lt span_bytes 64ul && U32.lte rhs_bytes 54ul then span_bytes
+  else 0ul
