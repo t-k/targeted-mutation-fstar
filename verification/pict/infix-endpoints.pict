@@ -1,5 +1,5 @@
 Op: ge, gt, le, lt
 Arms: direct, reversed, other, repeated, expression, call
-Layout: inline, split, parens
-End: eof, next, comment, continuation
+Layout: inline, split, parens, private
+End: eof, next, comment, continuation, private, lookalike
 Profile: full, targeted

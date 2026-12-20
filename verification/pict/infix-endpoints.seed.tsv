@@ -7,3 +7,7 @@ lt	reversed	inline	next	targeted
 ge	other	inline	eof	full
 ge	expression	split	comment	full
 ge	direct	inline	continuation	full
+ge	direct	inline	private	full
+gt	reversed	private	next	targeted
+lt	direct	private	private	full
+le	direct	inline	lookalike	targeted

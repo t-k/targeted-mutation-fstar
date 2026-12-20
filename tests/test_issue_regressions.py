@@ -17,6 +17,7 @@ def check_infix_candidates(binary):
             "other": "wide else narrower", "repeated": "wide else wide",
             "expression": "wide else narrow + 1", "call": "f wide else narrow"}
     endings = {"eof": "", "next": "\nlet next x = x\n", "comment": " // min or max\r\n",
+               "private": "\nprivate let next x = x\n", "lookalike": "\nprivate_value x\n",
                "continuation": " // still part of the else arm\n  + 1\n"}
     with tempfile.TemporaryDirectory() as tmp, open("verification/pict/infix-endpoints.tsv") as table:
         source = Path(tmp, "Select.fst")
@@ -27,9 +28,11 @@ def check_infix_candidates(binary):
             if row["Layout"] == "parens":
                 condition = f"(wide{op}narrow)"
             sep = "\n  " if row["Layout"] == "split" else " "
-            source.write_bytes(("module Select\nlet f (n:nat) = n + 1\nlet narrower = 42\nlet choose (wide narrow:nat) : nat =" + sep +
-                                f"if {condition} then {arms[row['Arms']]}" + endings[row["End"]]).encode())
-            expected = row["Arms"] in ("direct", "reversed") and row["End"] != "continuation"
+            prefix = "private " if row["Layout"] == "private" else ""
+            source.write_bytes(("module Select\nlet f (n:nat) = n + 1\nlet narrower = 42\n"
+                                f"{prefix}let choose (wide narrow:nat) : nat ={sep}if {condition} then {arms[row['Arms']]}"
+                                + endings[row["End"]]).encode())
+            expected = row["Arms"] in ("direct", "reversed") and row["End"] not in ("continuation", "lookalike")
             data = subprocess.check_output(args + ["--format", "json", "--mutators", row["Profile"]],
                                            cwd=tmp, text=True)
             comparisons = [c for c in json.loads(data)["candidates"] if c["original"] == op]
