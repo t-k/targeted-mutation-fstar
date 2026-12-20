@@ -31,6 +31,23 @@ assert s["specGap"] >= 2, f"expected >=2 specGap on is_adult_weak, got {s}"
 assert s["ignored"] >= 1, f"expected >=1 ignored on clamped_step, got {s}"
 ' "$SCRATCH/out.json"
 
+echo "=== CLI Test 2b: F* distinguishes max boundary and negation at the same site ==="
+python3 - "$BIN" <<'PY'
+import json, subprocess, sys
+
+result = subprocess.run([sys.argv[1], "analyze", "--no-config", "--fail-on-gaps", "--require-candidates",
+                         "--proof-only", "--fstar-args", "--report_assumes error", "-j1",
+                         "--fn", "largest_stride", "--mutators", "full", "--format", "json",
+                         "fixtures/MaxStrideDemo.fst"], capture_output=True, text=True)
+assert result.returncode == 2, (result.stderr, result.stdout)
+report = json.loads(result.stdout)
+assert report["summary"]["total"] == 2, report
+edits = {r["replacement"]: r for r in report["results"]}
+assert edits[">"]["verdict"] == "spec_gap" and not edits[">"]["suppressed"], edits
+assert "equal endpoints" in edits[">"]["equivalenceHint"], edits
+assert edits["<"]["verdict"] == "proof_killed" and "equivalenceHint" not in edits["<"], edits
+PY
+
 echo "=== CLI Test 3: PICT orchestrator-cli matrix ==="
 python3 -c '
 import subprocess, sys, json, os, tempfile

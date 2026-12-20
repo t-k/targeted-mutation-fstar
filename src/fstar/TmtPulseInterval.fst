@@ -95,8 +95,7 @@ let boundary_flip_diverges_iff_eq (op: U32.t) (x: int) (k: int)
           (ensures (eval_cmp_spec op x k <> eval_cmp_spec (T.flip_kind op) x k) <==> x == k)
   = ()
 
-// The host compares whole identifier tokens. Require each branch to name
-// exactly one operand, and the two branches to select opposite operands.
+// Each branch must name a different operand. The host compares whole identifiers.
 let infix_endpoint_flip (c: T.candidate) (then_l then_r else_l else_r: bool)
   : Tot (ok:bool{ok <==>
       (c.rule_id == T.rule_infix_cmp_boundary /\
@@ -104,13 +103,12 @@ let infix_endpoint_flip (c: T.candidate) (then_l then_r else_l else_r: bool)
        c.repl_kind == T.flip_kind c.orig_kind /\
        ((then_l /\ ~then_r /\ ~else_l /\ else_r) \/
         (~then_l /\ then_r /\ else_l /\ ~else_r)))}) =
-  c.rule_id = T.rule_infix_cmp_boundary &&
-  U32.gte c.orig_kind T.kind_lt && U32.lte c.orig_kind T.kind_ge &&
-  c.repl_kind = T.flip_kind c.orig_kind &&
-  then_l <> then_r && then_l = else_r && then_r = else_l
+  (c.rule_id = T.rule_infix_cmp_boundary) &&
+  (U32.gte c.orig_kind T.kind_lt) && (U32.lte c.orig_kind T.kind_ge) &&
+  (c.repl_kind = T.flip_kind c.orig_kind) &&
+  (then_l <> then_r) && (then_l = else_r) && (then_r = else_l)
 
-// Equal names denote equal values in the pure integer expression. Distinct
-// names may also have the same value, in particular at the boundary.
+// Distinct names can denote the same integer at the boundary.
 let infix_endpoint_flip_sound (c: T.candidate) (then_l then_r else_l else_r: bool)
   (x y yes no: int)
   : Lemma

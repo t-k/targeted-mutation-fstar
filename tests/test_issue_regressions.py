@@ -99,12 +99,12 @@ if sys.platform == "win32":
 
 def check_max_stride(binary):
     with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp, "MaxStride.fst")
-        source.write_text("module MaxStride\n\nlet largest_stride (wide narrow:nat) : nat = if wide >= narrow then wide else narrow\n")
+        source = Path(tmp, "MaxStrideDemo.fst")
+        source.write_text(Path("fixtures", source.name).read_text())
         oracle = Path(tmp, "fstar")
         oracle.write_text('#!/bin/sh\nfor file do :; done\n! grep -q "if wide < narrow" "$file"\n')
         oracle.chmod(0o755)
-        common = ["--no-config", "--fn", "largest_stride", "--mutators", "full", "MaxStride.fst"]
+        common = ["--no-config", "--fn", "largest_stride", "--mutators", "full", source.name]
         exe = str(Path(binary).resolve())
         listed = subprocess.check_output([exe, "list", "--format", "jsonl"] + common, cwd=tmp, text=True)
         candidates = {r["replacement"]: r for r in map(json.loads, listed.splitlines())}
@@ -136,7 +136,7 @@ def check_max_stride(binary):
             boundary = next(r for r in report["results"] if r["replacement"] == ">")
             assert boundary["testRan"] and boundary["testFailed"] == killed
             assert ("equivalenceHint" in boundary) == (not killed), boundary
-        source.write_text(source.read_text().rstrip() + " // tmt:ignore[infix-cmp-boundary] equivalent\n")
+        source.write_text(source.read_text().replace("else narrow", "else narrow // tmt:ignore[infix-cmp-boundary] equivalent"))
         ignored = json.loads(subprocess.check_output(args + ["--proof-only", "--format", "json"], cwd=tmp, text=True))
         assert ignored["summary"]["ignored"] == 1 and all("equivalenceHint" not in r for r in ignored["results"])
 
