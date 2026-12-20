@@ -1,6 +1,11 @@
 #ifndef TMT_INTERNAL_H
 #define TMT_INTERNAL_H
 
+/* musl exposes realpath through the XSI interface in strict C11 mode. */
+#if defined(__linux__) && !defined(_XOPEN_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
