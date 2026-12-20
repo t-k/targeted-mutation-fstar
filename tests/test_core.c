@@ -42,6 +42,32 @@ static void test_astra_review_regressions(void) {
     }
   }
   assert(saw_lt_line5 && saw_us_inc_rejected);
+  /* A selector hint must be tied to the exact edit, even for a stale candidate. */
+  {
+    char source[] = "let choose a b = if a >= b then a else b";
+    tmt_file_index idx;
+    assert(tmt_file_index_build(&idx, source, strlen(source)));
+    n = TmtPulseExtractor_extract_fst((uint8_t *)source, (uint32_t)strlen(source), out, 16, false, false);
+    assert(n == 1 && tmt_equal_endpoints(&idx, &out[0]));
+    TmtPulseTypes_candidate candidate = out[0];
+    candidate.edit.first++;
+    assert(!tmt_equal_endpoints(&idx, &candidate));
+    candidate = out[0];
+    candidate.edit.last--;
+    assert(!tmt_equal_endpoints(&idx, &candidate));
+    candidate = out[0];
+    candidate.edit.line = 0;
+    assert(!tmt_equal_endpoints(&idx, &candidate));
+    candidate.edit.line = (uint32_t)idx.line_count + 1;
+    assert(!tmt_equal_endpoints(&idx, &candidate));
+    char *binding = strchr(source, '=');
+    *binding = ' ';
+    assert(!tmt_equal_endpoints(&idx, &out[0]));
+    *binding = '=';
+    source[out[0].edit.first] = '!';
+    assert(!tmt_equal_endpoints(&idx, &out[0]));
+    tmt_file_index_free(&idx);
+  }
   puts("PASS: Astra 6.2 regressions (u64 probe, multiline string line tracking, u16 max bound)");
 }
 

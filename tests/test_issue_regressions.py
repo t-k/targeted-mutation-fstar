@@ -49,11 +49,18 @@ let composed a b = if a >= b then a else b + 1
 let custom a b = if a >=^ b then a else b
 let wrong a b = if a >= b then b else b
 let same a = if a >= a then a else a
+let bare a b = a >= b
+let constrained (a:nat{a >= 1}) = a
+let field a b = if a.x >= b then a.x else b
+let combined a b = if (a >= b && true) then a else b
+let nested a b flag = if a >= b then (if flag then a else b) else (if flag then b else a)
 """)
         data = subprocess.check_output([args[0], "list", "--no-config", "--format", "jsonl",
                                         "--only-rule", "infix-cmp-boundary/v1", "Select.fst"], cwd=tmp, text=True)
         rows = list(map(json.loads, data.splitlines()))
-        assert len(rows) == 10 and all("equivalenceHint" not in r for r in rows), rows
+        # The comparison in the refinement is outside the executable region.
+        assert len(rows) == 14 and all(r["enclosingFn"] != "constrained" for r in rows), rows
+        assert all("equivalenceHint" not in r for r in rows), rows
 
 
 check_infix_candidates(sys.argv[1])
@@ -137,7 +144,8 @@ def check_max_stride(binary):
             assert boundary["testRan"] and boundary["testFailed"] == killed
             assert ("equivalenceHint" in boundary) == (not killed), boundary
         source.write_text(source.read_text().replace("else narrow", "else narrow // tmt:ignore[infix-cmp-boundary] equivalent"))
-        ignored = json.loads(subprocess.check_output(args + ["--proof-only", "--format", "json"], cwd=tmp, text=True))
+        ignored = json.loads(subprocess.check_output(args + ["--proof-only", "--format", "json"],
+                                                     cwd=tmp, text=True, stderr=subprocess.PIPE))
         assert ignored["summary"]["ignored"] == 1 and all("equivalenceHint" not in r for r in ignored["results"])
 
 
@@ -379,6 +387,9 @@ let more a b =
   if U.lt a b then a else b + 1
 let different a b c =
   if U.lt a b then a else c
+let compound upper a b =
+  if U.lt a b then (if upper then b else a + 1)
+  else (if upper then a else b)
 """)
     args = [str(Path(sys.argv[1]).resolve()), "analyze", "--no-config", "--proof-only",
             "--fstar", "true", "--fail-on-gaps", "Endpoints.fst"]
