@@ -475,5 +475,7 @@ grep -Fxq 'let check = b && f (x,y)' "$file" || grep -Fxq 'let check = b && not 
     analyze = [args[0], "analyze", "--proof-only", "--fstar", str(oracle), "-j1", *args[2:]]
     result = json.loads(subprocess.check_output(analyze, cwd=tmp))["results"][0]
     assert result["verdict"] == "spec_gap", result
-    source.write_text("module BoolRhs\n" + result["ignoreSelector"] + "\nlet check = b && f (x,y)\n")
+    sarif = json.loads(subprocess.check_output(analyze[:-2] + ["sarif", source.name], cwd=tmp))
+    selector = sarif["runs"][0]["results"][0]["properties"]["ignoreSelector"]
+    source.write_text("module BoolRhs\n" + selector + "\nlet check = b && f (x,y)\n")
     assert json.loads(subprocess.check_output(args, cwd=tmp))["candidates"][0]["ignored"]
