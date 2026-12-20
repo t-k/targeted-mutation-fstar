@@ -2,6 +2,19 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.20.0] - 2026-12-20
+
+### Added
+
+- Infix min and max selectors such as `if wide >= narrow then wide else narrow` now carry an `equivalenceHint` for strictness changes. Both branches must return the compared identifiers in either order. The separate comparison negation stays visible without the hint. Verdicts, counts, and exit gates are unchanged.
+- `make verify-simd` optionally checks the newline search and line index against a scalar reference for a single 16-byte block using PulseEquiv.
+- `make check-proved-c` detects additions to the handwritten C function inventory under `src/`. The core test build and F* verification run the check.
+
+### Fixed
+
+- Linux builds with musl now expose the declaration of `realpath` under strict C11.
+- The Nix package version matches the CLI version again.
+
 ## [0.19.0] - 2026-12-13
 
 ### Added

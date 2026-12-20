@@ -14,15 +14,15 @@ In proof-carrying code, *"F\* verified it"* only proves that the implementation 
 1. **Layer 1 — Incremental F\* Proof Oracle (`SPEC GAP` detection):**
    - Mutates executable code inside Pulse `fn` bodies and pure F\* `let`/`let rec` bodies while automatically skipping specification/proof regions (`requires`, `ensures`, `invariant`, `decreases`, `Lemma`, `Ghost`, `GTot`, `prop`, `slprop`, `type`, `val`, Pulse `fold`/`unfold`/`rewrite`/`assert`, comments, strings).
    - Resolves local `.fst` dependencies in topological order (`fstar.exe --dep full`), builds a baseline `.checked` cache once in an isolated temporary directory, and uses a **sound 2-stage `--admit_except` oracle** (proved equivalent in Lean 4) with process-group timeout cleanup.
-   - Mutants rejected by F\* are **`PROOF KILLED`**; mutants accepted by F\* reveal a **`SPEC GAP`** where the contract is too weak to reject the wrong implementation.
+   - When F\* rejects a mutant, the tool reports **`PROOF KILLED`**. If F\* accepts a mutant, check whether it changes the result before strengthening the contract. Equivalent mutants can satisfy even a precise specification.
 2. **Layer 2 — Extracted-C Test & Operand Trace Oracle (`INPUT GAP` / `ASSERTION GAP`):**
    - For mutants that survive F\*'s proof, runs `--test-cmd` in an isolated workspace copy (with baseline pre-check, never modifying your checkout) and optionally records runtime comparison operands via `tmt_c_probe.h`.
    - Feeds recorded extrema into `TmtPulseInterval.synthesize_thresholds` (proved sound in both F\* and Lean 4) to distinguish **`INPUT GAP`** (naming the exact missing boundary witness) from **`ASSERTION GAP`** (a test diverged at runtime without failing).
 
 | Verdict | Meaning |
 |---|---|
-| `PROOF KILLED` | F\* typechecker / SMT rejected the mutant — your specification protects this site |
-| `SPEC GAP` | F\* accepted the mutant (and either no Layer 2 test ran, or Layer 2 caught it) — strengthen `ensures` / refinement types. The ones Layer 2 caught (`testRan: true`, `testFailed: true`) are counted separately as `specGapKilledByTest` in the JSON `summary`, `spec_gap_killed_by_test` in the text summary, and `Spec gap (killed by --test-cmd)` in the Markdown summary |
+| `PROOF KILLED` | F\* rejected the mutant. Check the diagnostic to distinguish a failed proof from a type error. |
+| `SPEC GAP` | F\* accepted the mutant and either no Layer 2 test ran or Layer 2 caught it. Review any [equivalence hint](#endpoint-hints) before strengthening `ensures` or refinement types. The ones Layer 2 caught (`testRan: true`, `testFailed: true`) are counted separately as `specGapKilledByTest` in the JSON `summary`, `spec_gap_killed_by_test` in the text summary, and `Spec gap (killed by --test-cmd)` in the Markdown summary |
 | `INPUT GAP` | Both F\* and Layer 2 tests accepted the mutant; no test passed the separating witness input |
 | `ASSERTION GAP` | Both F\* and Layer 2 tests accepted the mutant even though a test's operand trace diverged |
 | `SURVIVED` | Both F\* and Layer 2 tests accepted the mutant (non-traced site) |
@@ -62,7 +62,7 @@ make install PREFIX=/usr/local
 Every core algorithm lives in `src/fstar/`, verifies with `fstar.exe --report_assumes error` (zero `admit`, zero `assume`), and extracts via KaRaMeL (`krml -minimal`) to zero-dependency C11 in `src/generated/Custard.{c,h}` with no shared mutable globals:
 
 - `src/fstar/TmtPulseTypes.fst` — 18 mutation rules, verdict taxonomy, involution & soundness lemmas.
-- `src/fstar/TmtPulseInterval.fst` — $O(1)$ overflow-safe threshold synthesizer with F\* soundness proofs.
+- `src/fstar/TmtPulseInterval.fst` — $O(1)$ overflow-safe threshold synthesis and a proof that changing comparison strictness preserves an integer endpoint selection.
 - `src/fstar/TmtPulseLexer.fst` — Pulse (`#lang-pulse`) bounds-proved, terminating byte scanner.
 - `src/fstar/TmtPulseExtractor.fst` — Pulse (`#lang-pulse`) single-pass candidate extractor for `--mutators targeted` (12 rules) and `--mutators full` (18 rules).
 - `src/fstar/TmtPulseCProbe.fst` — Pulse (`#lang-pulse`) C comparison scanner for Layer 2 KaRaMeL-extracted C instrumentation.
@@ -110,6 +110,16 @@ targeted-mutation-fstar analyze --since origin/main \
 targeted-mutation-fstar analyze --checkpoint .tmt-checkpoint.jsonl --format json src/fstar
 targeted-mutation-fstar analyze --checkpoint .tmt-checkpoint.jsonl --report-only --format json src/fstar
 ```
+
+### Choosing what to check
+
+| Task | Options |
+|---|---|
+| Inspect the installation or preview candidates | `--version`, `--help`, `list` or its alias `--list` |
+| Select tools and modules | `--fstar PATH` selects the verifier. Repeat `--include DIR` or `-I DIR` for module search paths. The CLI accepts `--krml PATH` for the KaRaMeL path. Use `KARAMEL_EXE` for `make verify-fstar`. |
+| Limit the source and rules | Repeat `--fn NAME`, `--lines FILE:START-END`, `--only-rule RULE`, or `--exclude-rule RULE`. Use `--include-specs` to include proof regions. |
+| Select the proof scope | `--proof-only` skips Layer 2. `--fast-fn` can skip the full module check after the enclosing binding passes when no dependents need checking. Omit it to check later lemmas in the same module. |
+| Keep stored results current | Repeat `--checkpoint-input PATH` and `--checkpoint-env KEY` to include extra inputs in the checkpoint fingerprint. `--replace-baseline` replaces the entire baseline on `--write-baseline`, even for a filtered run. |
 
 ### Minimal CI Setup
 
@@ -227,11 +237,27 @@ Use `--sanity-check-test-cmd` when the Layer 2 command should reject syntactical
 
 **Parallel workers.** Use `-j2`, `-j 2`, or `--concurrency 2` for two workers.
 
-**Endpoint hints.** For a standalone `if U.lt a b then a else b` with `module U = FStar.UInt64`, changing strictness only changes the branch when the endpoints are equal. The analyzer also recognizes nested Boolean selectors returning either endpoint. Matching survivors carry an `equivalenceHint`. This is a syntactic check for complete expressions, so other aliases and surrounding expressions may not match.
+### Endpoint hints
 
-**PAL runtime-equivalence hints.** Pass `--pal-equivalence` when analyzing unmodified PAL-generated Pulse. Surviving mutants can carry a `palEquivalenceHint` of `ghost-call` (known Palow `array_offset_fits` call), `zero-product` (a size literal multiplied by an unchanged zero), `min-max-boundary` (recognized UInt64 comparison whose equal-value branches use the same cleanup and local value), `clamped-add-boundary` (the equal-value boundary of UInt64 clamping), `unit-product` (changing `1sz` times `1sz` to division), or `clamped-subtract-boundary` (a SizeT clamp whose upper limit minus the offset equals the constant arm). The JSON summary field `palEquivalenceHints` reports the count when positive. Hints are for triage and preserve normal verdicts and gap gates.
+In [MaxStrideDemo.fst](fixtures/MaxStrideDemo.fst), the expression `if wide >= narrow then wide else narrow` returns the same value after replacing `>=` with `>`. The branch changes only when the two inputs are equal. Try it from the source checkout with F\* installed.
 
-**Review an existing report without running F* again.** Run `tmfstar list --no-config --pal-equivalence --format json FILE > candidates.json` on the original sources with the same paths and selection options. JSON and JSONL lists include candidate hints before proof filtering. Match both the finding ID and the file hash to avoid applying a hint to changed source. For example, to display annotated gaps from a JSON report with jq, run
+```sh
+tmfstar analyze --no-config --proof-only --mutators full --fn largest_stride --format json fixtures/MaxStrideDemo.fst
+```
+
+The boundary mutant carries `"equivalenceHint":"equal endpoints give the same value in both branches"`. The `<` mutant fails the lemma and receives `proof_killed`. The hint leaves the boundary mutant visible as `spec_gap`, so `--fail-on-gaps` still exits with code 2. After checking equivalence, use a [rule-scoped ignore](#suppressing-equivalent-mutants-tmtignore) to suppress only the boundary change.
+
+The matcher recognizes plain `<`, `<=`, `>`, and `>=` in a complete `if` expression when the two branches return the two compared identifiers in either order. A call, a third identifier, or an expression such as `else narrow + 1` falls outside this pattern. The F\* proof assumes standard integer comparisons. The source matcher checks tokens and cannot resolve redefined operators. No flag is required.
+
+Standalone `if U.lt a b then a else b` with `module U = FStar.UInt64` and nested Boolean selectors returning either endpoint also qualify. JSON and JSONL candidate lists include hints before verification. Analysis reports show them in text, Markdown, JSON, and JSONL only for unsuppressed surviving candidates.
+
+### PAL runtime-equivalence hints
+
+Pass `--pal-equivalence` when analyzing unmodified PAL-generated Pulse. Surviving mutants can carry a `palEquivalenceHint` of `ghost-call` (known Palow `array_offset_fits` call), `zero-product` (a size literal multiplied by an unchanged zero), `min-max-boundary` (recognized UInt64 comparison whose equal-value branches use the same cleanup and local value), `clamped-add-boundary` (the equal-value boundary of UInt64 clamping), `unit-product` (changing `1sz` times `1sz` to division), or `clamped-subtract-boundary` (a SizeT clamp whose upper limit minus the offset equals the constant arm). The JSON summary field `palEquivalenceHints` reports the count when positive. Hints are for triage and preserve normal verdicts and gap gates.
+
+### Reviewing an existing report without running F\* again
+
+Run `tmfstar list --no-config --pal-equivalence --format json FILE > candidates.json` on the original sources with the same paths and selection options. JSON and JSONL lists include candidate hints before proof filtering. Match both the finding ID and the file hash to avoid applying a hint to changed source. For example, to display annotated gaps from a JSON report with jq, run
 
 ```sh
 jq --slurpfile current candidates.json '
@@ -241,8 +267,9 @@ jq --slurpfile current candidates.json '
 ' results.json
 ```
 
-**Integer literals.** Full mode also covers unsuffixed nonnegative decimal literals in executable expressions and match patterns with `int-literal-threshold/v1` (neighboring values within the 63-byte source and replacement limits) and `int-literal-zero/v1`. The `logic` profile excludes literal rules.
+### Integer literals
 
+Full mode also covers unsuffixed nonnegative decimal literals in executable expressions and match patterns with `int-literal-threshold/v1` (neighboring values within the 63-byte source and replacement limits) and `int-literal-zero/v1`. The `logic` profile excludes literal rules.
 
 ## Development & Verification
 
@@ -251,6 +278,8 @@ make build && make test
 FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
 make verify-lean
 ```
+
+Run `make check-proved-c` to check handwritten C definitions under `src/` against the pre-0.20 inventory in `verification/unproved-c-legacy.txt`. The core test build and `make verify-fstar` run this check. The inventory tracks names by file. It does not verify function bodies. The verification script separately checks `src/generated/Custard.c` and `Custard.h` against a fresh extraction.
 
 With a built [PulseEquiv](https://github.com/t-k/pulse-equiv) checkout, run `make verify-simd PULSE_EQUIV=../pulse-equiv`. Checked mode compares the host target’s newline search and two-entry line index against a scalar reference for every 16-byte block, including simultaneous matches. This optional check covers offset zero and one block only. Keep running `make test` for longer inputs and token scanning.
 
