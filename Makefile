@@ -26,8 +26,9 @@ HEADERS = \
 GEN_OBJ = build/Custard.o
 BIN = build/targeted-mutation-fstar$(EXE)
 TEST_BIN = build/test_core$(EXE)
+SIGNAL_BIN = build/signal_at_exit
 
-.PHONY: all check-proved-c verify-fstar verify-lean build test install uninstall clean
+.PHONY: all check-proved-c verify-fstar verify-tla verify-lean build test test-core test-host test-cli test-layer2 install uninstall clean
 
 all: build
 
@@ -36,6 +37,9 @@ check-proved-c:
 
 verify-fstar:
 	sh scripts/verify-fstar.sh
+
+verify-tla:
+	sh scripts/verify-tla.sh
 
 verify-lean:
 	cd proof/lean && ~/.elan/bin/lake build && ./.lake/build/bin/tmt-pulse-decide --self-test
@@ -55,11 +59,27 @@ $(TEST_BIN): $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c $(HEADERS) | check-proved
 	@mkdir -p build
 	$(CC) $(CFLAGS) $(GEN_OBJ) $(HOST_SRCS) tests/test_core.c -o $(TEST_BIN)
 
-test: $(BIN) $(TEST_BIN)
+$(SIGNAL_BIN): $(GEN_OBJ) $(HOST_SRCS) src/c/main.c tests/signal_at_exit.c $(HEADERS)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(GEN_OBJ) $(HOST_SRCS) tests/signal_at_exit.c -o $(SIGNAL_BIN)
+
+# The suites are independent: `make -j3 test` runs them in parallel.
+# test-cli and test-layer2 need F* (FSTAR_EXE).
+test: test-core test-host test-cli test-layer2
+
+test-core: $(TEST_BIN)
 	$(TEST_BIN) verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+
+test-host: $(BIN) $(SIGNAL_BIN)
 	python3 tests/test_cache_dir.py $(BIN)
 	python3 tests/test_issue_regressions.py $(BIN)
+	python3 tests/test_exit_codes.py $(BIN) $(SIGNAL_BIN)
+	python3 tests/test_verify_script.py
+
+test-cli: $(BIN)
 	sh tests/test_cli.sh $(BIN) verification/pict/orchestrator-cli.tsv
+
+test-layer2: $(BIN)
 	sh tests/test_layer2.sh $(BIN)
 
 install: $(BIN)

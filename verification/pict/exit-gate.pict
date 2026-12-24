@@ -1,0 +1,17 @@
+Mode: Run, ReportOnly, ReportPartial
+Crash: No, Yes
+Timeout: No, Yes
+Gap: None, Open, Suppressed
+GapFlag: Default, FailOnGaps, NoFailOnGaps
+SpecFlag: Off, On
+TimeoutFlag: Off, On
+MinRate: None, Met, Missed
+BaselineIn: None, Missing, Damaged, Directory, Fifo, Dangling
+BaselineOut: None, Ok, Unwritable
+Checkpoint: None, Ok, Unwritable, Unreadable, Damaged, Directory, Fifo, Dangling, ResetFailed
+Format: Json, Sarif
+Workers: 1, 2
+
+IF [MinRate] = "Missed" THEN [Crash] = "Yes" OR [Timeout] = "Yes" OR [Mode] = "ReportPartial";
+IF [Mode] <> "Run" THEN [Checkpoint] IN {"Ok", "Unreadable", "Damaged", "Directory", "Fifo", "Dangling"};
+IF [Gap] = "Suppressed" THEN [BaselineIn] = "None";

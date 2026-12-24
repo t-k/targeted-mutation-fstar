@@ -1,0 +1,8 @@
+File	Command	Quiet	Defect	Place	Bypass	Neighbor
+fstar	list	Off	None	First	No	None
+fstar	analyze	On	UnknownKey	First	No	None
+fstar	analyze	On	Negative	First	No	None
+fstar	analyze	Off	WrongType	Last	No	String
+fstar	analyze	Off	UnknownKey	First	NoConfig	None
+pulse	list	Off	UnknownKey	Last	No	List
+fstar	explain	Off	TooLarge	First	No	None

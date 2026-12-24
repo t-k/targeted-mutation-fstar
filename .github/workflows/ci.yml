@@ -33,14 +33,16 @@ jobs:
 
       - name: Run verified core SIMD, 18-rule, and PICT unit tests (Unix)
         if: runner.os != 'Windows'
-        run: build/test_core verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
+        run: make test-core
+
+      - name: Run host tests that use a stub F* (Unix)
+        if: runner.os != 'Windows'
+        run: make test-host
 
       - name: Verify CLI commands and install target (Unix)
         if: runner.os != 'Windows'
         run: |
           build/targeted-mutation-fstar --version
-          python3 tests/test_cache_dir.py build/targeted-mutation-fstar
-          python3 tests/test_issue_regressions.py build/targeted-mutation-fstar
           build/targeted-mutation-fstar --help
           build/targeted-mutation-fstar --list-rules
           build/targeted-mutation-fstar list --format json fixtures/ThresholdDemo.fst
@@ -66,6 +68,74 @@ jobs:
           ./build/targeted-mutation-fstar.exe --version
           ./build/targeted-mutation-fstar.exe --list-rules
           ./build/targeted-mutation-fstar.exe list --format json fixtures/ThresholdDemo.fst
+
+  # These suites run POSIX shell scripts and signals, so Windows keeps the native tests above.
+  fstar:
+    name: F* ${{ matrix.suite }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+        suite: [test-cli, test-layer2, verify-fstar]
+        include:
+          - os: ubuntu-24.04
+            platform: Linux-x86_64
+            sha256: 375b811af042d36c38641995799c4d4146a521b1db4014efc9d018c713e5177b
+          - os: macos-15
+            platform: Darwin-arm64
+            sha256: 0037a54bc92fdd30e2393392b5b30cc9d1db86be72baa55718f187e4afd576c4
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned F* release (includes Pulse, KaRaMeL, and Z3)
+        env:
+          FSTAR_VERSION: v2026.11.15
+          PLATFORM: ${{ matrix.platform }}
+          SHA256: ${{ matrix.sha256 }}
+        run: |
+          archive="$RUNNER_TEMP/fstar.tar.gz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/FStarLang/FStar/releases/download/$FSTAR_VERSION/fstar-$FSTAR_VERSION-$PLATFORM.tar.gz"
+          echo "$SHA256  $archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/toolchain"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/toolchain"
+          rm "$archive"
+          bin="$RUNNER_TEMP/toolchain/fstar/bin"
+          "$bin/fstar.exe" --version
+          {
+            echo "FSTAR_EXE=$bin/fstar.exe"
+            echo "KARAMEL_EXE=$bin/krml"
+          } >> "$GITHUB_ENV"
+
+      - name: Run make ${{ matrix.suite }}
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: make "$SUITE"
+
+  verify-tla:
+    name: Check TLA+ models
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run TLC on every model with the pinned release
+        env:
+          SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+        run: |
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          curl -fsSL --retry 3 -o "$jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+          echo "$SHA256  $jar" | shasum -a 256 -c -
+          TLA2TOOLS="java -jar $jar" make verify-tla
 
   verify-lean:
     name: Verify Lean 4 Proofs

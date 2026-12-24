@@ -5,11 +5,23 @@ BIN="$1"
 SCRATCH=$(mktemp -d /tmp/tmt-pulse-l2-XXXXXX)
 trap 'rm -rf "$SCRATCH"' EXIT
 
+# expect CODE COMMAND...: run the command and require exactly this exit code.
+expect() {
+  want=$1
+  shift
+  rc=0
+  "$@" || rc=$?
+  if [ "$rc" -ne "$want" ]; then
+    echo "FAIL: expected exit $want, got $rc: $*" >&2
+    exit 1
+  fi
+}
+
 echo "=== Layer 2 Test 1: --test-cmd separating SPEC GAP (test killed) vs SURVIVED ==="
 # A test command that checks whether `18ul` is still present in the mutated file:
 # - When `18ul` is mutated to `17ul` or `19ul`, test fails -> SPEC GAP (testFailed: true)
 # - When `gte` is mutated to `gt`, test passes -> SURVIVED (testFailed: false)
-"$BIN" analyze --quiet --format json --z3rlimit 20 -j 2 \
+expect 2 "$BIN" analyze --quiet --format json --z3rlimit 20 -j 2 \
   --lines fixtures/ThresholdDemo.fst:9-10 \
   --test-cmd 'sed -n "10p" "$TMT_MUTANT_FILE" | grep -q "18ul"' \
   fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.json"
@@ -35,16 +47,16 @@ assert by_orig[("gte", "gt")]["detail"].endswith("; --test-cmd passed"), by_orig
 ' "$SCRATCH/l2_cmd.json"
 
 echo "=== Layer 2 Test 1b: text and Markdown summaries show spec_gap killed by --test-cmd ==="
-"$BIN" analyze --quiet --format text --z3rlimit 20 -j 2 \
+expect 2 "$BIN" analyze --quiet --format text --z3rlimit 20 -j 2 \
   --lines fixtures/ThresholdDemo.fst:9-10 \
   --test-cmd 'sed -n "10p" "$TMT_MUTANT_FILE" | grep -q "18ul"' \
-  fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.txt" || true
+  fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.txt"
 grep -q "| 2 spec_gap | 2 spec_gap_killed_by_test |" "$SCRATCH/l2_cmd.txt" || {
   echo "FAIL: text summary lacks spec_gap_killed_by_test" >&2; cat "$SCRATCH/l2_cmd.txt" >&2; exit 1; }
-"$BIN" analyze --quiet --format markdown --z3rlimit 20 -j 2 \
+expect 2 "$BIN" analyze --quiet --format markdown --z3rlimit 20 -j 2 \
   --lines fixtures/ThresholdDemo.fst:9-10 \
   --test-cmd 'sed -n "10p" "$TMT_MUTANT_FILE" | grep -q "18ul"' \
-  fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.md" || true
+  fixtures/ThresholdDemo.fst > "$SCRATCH/l2_cmd.md"
 grep -q "^| Spec gap (killed by --test-cmd) | 2 |$" "$SCRATCH/l2_cmd.md" || {
   echo "FAIL: Markdown summary lacks Spec gap (killed by --test-cmd)" >&2; cat "$SCRATCH/l2_cmd.md" >&2; exit 1; }
 
@@ -69,7 +81,7 @@ EOF
 
 "${CC:-cc}" -std=c11 -O2 -Isrc/runtime "$SCRATCH/harness.c" -o "$SCRATCH/harness"
 
-"$BIN" analyze --quiet --format json --z3rlimit 20 -j 2 \
+expect 2 "$BIN" analyze --quiet --format json --z3rlimit 20 -j 2 \
   --lines fixtures/ThresholdDemo.fst:9-10 \
   --test-cmd 'true' \
   --c-file "$SCRATCH/harness.c" \
@@ -104,7 +116,7 @@ EOF
 
 "${CC:-cc}" -std=c11 -O2 -Isrc/runtime "$SCRATCH/harness_assert.c" -o "$SCRATCH/harness_assert"
 
-"$BIN" analyze --quiet --format json --z3rlimit 20 -j 2 \
+expect 2 "$BIN" analyze --quiet --format json --z3rlimit 20 -j 2 \
   --lines fixtures/ThresholdDemo.fst:9-10 \
   --test-cmd 'true' \
   --c-file "$SCRATCH/harness_assert.c" \
@@ -133,24 +145,15 @@ python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); assert d["count"
 # Missing fstar executable with pre-existing cache-dir must fail (exit 1), NOT report proof_killed!
 mkdir -p "$SCRATCH/fake_cache"
 printf fixture > "$SCRATCH/fake_cache/Dep.fst.checked"
-if "$BIN" analyze --quiet --fstar /nonexistent/fstar.exe --cache-dir "$SCRATCH/fake_cache" \
-     --lines fixtures/ThresholdDemo.fst:10-10 fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
-  echo "FAIL: missing fstar.exe returned exit 0" >&2
-  exit 1
-fi
+expect 1 "$BIN" analyze --quiet --fstar /nonexistent/fstar.exe --cache-dir "$SCRATCH/fake_cache" \
+  --lines fixtures/ThresholdDemo.fst:10-10 fixtures/ThresholdDemo.fst > "$SCRATCH/no_fstar.txt" 2>&1
 
 # Unknown --only-rule must fail with exit 1
-if "$BIN" list --only-rule nonexistent-rule fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
-  echo "FAIL: unknown --only-rule succeeded" >&2
-  exit 1
-fi
+expect 1 "$BIN" list --only-rule nonexistent-rule fixtures/ThresholdDemo.fst > "$SCRATCH/bad_rule.txt" 2>&1
 
 # Broken --test-cmd must fail baseline pre-check with exit 1
-if "$BIN" analyze --quiet --z3rlimit 20 --lines fixtures/ThresholdDemo.fst:10-10 \
-     --test-cmd 'exit 1' fixtures/ThresholdDemo.fst >/dev/null 2>&1; then
-  echo "FAIL: broken --test-cmd succeeded" >&2
-  exit 1
-fi
+expect 1 "$BIN" analyze --quiet --z3rlimit 20 --lines fixtures/ThresholdDemo.fst:10-10 \
+  --test-cmd 'exit 1' fixtures/ThresholdDemo.fst > "$SCRATCH/bad_test_cmd.txt" 2>&1
 
 # Relative vs absolute path must produce identical finding IDs
 ID_REL=$("$BIN" list --format json --fn is_adult_weak fixtures/ThresholdDemo.fst | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["count"]==3; print(d["candidates"][0]["id"])')
@@ -170,7 +173,7 @@ exit 0
 EOF
 chmod +x "$CP_DIR/check.sh"
 
-(cd "$CP_DIR" && "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
+(cd "$CP_DIR" && expect 2 "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
   --fstar "$FSTAR_ABS" \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd 'sh check.sh' --checkpoint run.jsonl \
@@ -188,7 +191,7 @@ sed -n '10p' ThresholdDemo.fst | grep -q "U32.gte"
 EOF
 
 # Re-running with same checkpoint must invalidate stale survived and report spec_gap!
-(cd "$CP_DIR" && "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
+(cd "$CP_DIR" && expect 2 "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
   --fstar "$FSTAR_ABS" \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd 'sh check.sh' --checkpoint run.jsonl \
@@ -200,7 +203,7 @@ assert d["summary"]["specGap"] == 1 and d["summary"]["survived"] == 0, d
 ' "$SCRATCH/cp_after_edit.json"
 
 # --retest reuses Layer 1 proof verdict without running F* (verified by passing invalid --fstar!)
-(cd "$CP_DIR" && "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
+(cd "$CP_DIR" && expect 2 "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
   --fstar /nonexistent/fstar.exe \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd 'sh check.sh' --checkpoint run.jsonl --retest \
@@ -211,33 +214,31 @@ d = json.load(open(sys.argv[1]))
 assert d["summary"]["specGap"] == 1, d
 ' "$SCRATCH/cp_retest.json"
 
-# 5b. ISSUE-007: --fail-on-timeout and --min-completion-rate exit 2 when mutant times out
+# 5b. ISSUE-007: --fail-on-timeout and --min-completion-rate exit 3 when a mutant times out.
+# A stub F* accepts every proof at once, so the short timeout can only hit Layer 2.
+cat > "$SCRATCH/fast_ok_fstar.sh" <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x "$SCRATCH/fast_ok_fstar.sh"
 cat > "$SCRATCH/slow_test.sh" <<'EOF'
 #!/bin/sh
 if sed -n '10p' fixtures/ThresholdDemo.fst | grep -q "U32.gt "; then
-  sleep 10
+  sleep 30
 fi
 exit 0
 EOF
 chmod +x "$SCRATCH/slow_test.sh"
 
-set +e
-"$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 --timeout 2 --kill-grace 1 \
+expect 3 "$BIN" analyze --quiet --format json --fstar "$SCRATCH/fast_ok_fstar.sh" -j 1 --timeout 2 --kill-grace 1 \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd "sh $SCRATCH/slow_test.sh" --fail-on-timeout \
-  fixtures/ThresholdDemo.fst > "$SCRATCH/to_out.json" 2>"$SCRATCH/to_err.txt"
-RC_TO=$?
-set -e
-test "$RC_TO" -eq 2
+  fixtures/ThresholdDemo.fst > "$SCRATCH/to_out.json"
 
-set +e
-"$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 --timeout 2 --kill-grace 1 \
+expect 3 "$BIN" analyze --quiet --format json --fstar "$SCRATCH/fast_ok_fstar.sh" -j 1 --timeout 2 --kill-grace 1 \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd "sh $SCRATCH/slow_test.sh" --min-completion-rate 100 \
   fixtures/ThresholdDemo.fst > "$SCRATCH/mcr_out.json" 2>"$SCRATCH/mcr_err.txt"
-RC_MCR=$?
-set -e
-test "$RC_MCR" -eq 2
 grep -q "completion rate" "$SCRATCH/mcr_err.txt"
 
 # 5c. ISSUE-008: Failing --c-test-cmd surfaces exit code, stderr excerpt, and JSON traceBaselineFailed
@@ -248,7 +249,7 @@ exit 17
 EOF
 chmod +x "$SCRATCH/fail_trace.sh"
 
-"$BIN" analyze --format json --z3rlimit 20 -j 1 \
+expect 2 "$BIN" analyze --format json --z3rlimit 20 -j 1 \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd 'true' --c-file "$SCRATCH/harness.c" --c-test-cmd "sh $SCRATCH/fail_trace.sh" \
   fixtures/ThresholdDemo.fst > "$SCRATCH/trace_fail.json" 2>"$SCRATCH/trace_fail.stderr"
@@ -275,18 +276,13 @@ assert "Layer 2 --test-cmd timed out" in det and "setup " in det and "exec " in 
 ' "$SCRATCH/to_out.json"
 
 # 6b. --c-test-cmd respects --baseline-timeout and invokes --after-abnormal-exit
-cat > "$SCRATCH/fast_ok_fstar.sh" <<'EOF'
-#!/bin/sh
-exit 0
-EOF
-chmod +x "$SCRATCH/fast_ok_fstar.sh"
 cat > "$SCRATCH/slow_trace.sh" <<'EOF'
 #!/bin/sh
 sleep 5
 EOF
 chmod +x "$SCRATCH/slow_trace.sh"
 TRACE_HOOK_LOG="$SCRATCH/trace_hook.log"
-"$BIN" analyze --quiet --format json --fstar "$SCRATCH/fast_ok_fstar.sh" -j 1 \
+expect 2 "$BIN" analyze --quiet --format json --fstar "$SCRATCH/fast_ok_fstar.sh" -j 1 \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --baseline-timeout 1 --kill-grace 1 \
   --after-abnormal-exit "echo \"\$TMT_MUTANT_ID:\$TMT_ABNORMAL_REASON\" >> \"$TRACE_HOOK_LOG\"" \

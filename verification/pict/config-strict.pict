@@ -1,0 +1,7 @@
+File: fstar, pulse
+Command: list, analyze, explain
+Quiet: Off, On
+Defect: None, UnknownKey, DuplicateKey, WrongType, Negative, TooLarge, Null, Nested, BadEnum, TrailingComma, TrailingData, Truncated, Empty, ShortEscape, LoneSurrogate, InvalidUtf8, Surrogates, Bom, Directory
+Place: First, Last
+Bypass: No, NoConfig
+Neighbor: None, String, List

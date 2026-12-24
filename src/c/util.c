@@ -71,8 +71,9 @@ char *tmt_read_stream_all(FILE *fp, size_t max_bytes, size_t *out_len, bool *ove
     if (len + 1 >= cap) {
       if (len >= max_bytes) {
         char probe = 0;
-        if (fread(&probe, 1, 1, fp) > 0) {
-          if (overflow_out) *overflow_out = true;
+        bool more = fread(&probe, 1, 1, fp) > 0;
+        if (more || ferror(fp)) {
+          if (overflow_out) *overflow_out = more;
           free(buf);
           return NULL;
         }
@@ -333,10 +334,10 @@ const char *tmt_suggest_option_name(const char *input) {
     "--list", "--list-rules", "--proof-only", "--no-config",
     "--audit-ignores", "--clean-created", "--markdown-summary", "--test-timeout-as-killed",
     "--fast-fn", "--no-fast-stage", "--pal-equivalence", "--sanity-check-test-cmd",
-    "--include-specs", "--fail-on-gaps", "--fail-on-spec-gaps",
+    "--include-specs", "--fail-on-gaps", "--no-fail-on-gaps", "--fail-on-spec-gaps",
     "--fail-on-timeout", "--min-completion-rate", "--require-candidates",
     "--check-dependents", "--retest", "--report-only", "--replace-baseline",
-    "--checkpoint-input", "--checkpoint-env", "--undo-changes", "--fstar", "--krml",
+    "--checkpoint-input", "--checkpoint-env", "--fstar", "--krml",
     "--cache-dir", "--fstar-args", "--test-cmd", "--test-mode",
     "--after-abnormal-exit", "--after-failed-trial",
     "--c-file", "--c-test-cmd", "--z3rlimit", "--timeout",

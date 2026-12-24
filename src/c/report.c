@@ -2,10 +2,18 @@
 #include "tmt_internal.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 void tmt_json_escape(FILE *out, const char *s) {
   fputc('"', out);
@@ -155,15 +163,6 @@ static bool read_json_quoted_alloc(const char **pp, char **out_str) {
   if (*p == '"') p++;
   *pp = p;
   if (out_str) *out_str = buf;
-  return true;
-}
-
-static bool read_json_quoted(const char **pp, char *out, size_t cap) {
-  if (!out || cap == 0) return read_json_quoted_alloc(pp, NULL);
-  char *tmp = NULL;
-  if (!read_json_quoted_alloc(pp, &tmp)) return false;
-  snprintf(out, cap, "%s", tmp ? tmp : "");
-  free(tmp);
   return true;
 }
 
@@ -802,26 +801,44 @@ bool tmt_baseline_save(const char *path, const tmt_result_list *results,
   return tmt_baseline_save_ex(path, results, existing, existing_count, false, NULL, NULL);
 }
 
+/* The longest record that tmt_checkpoint_append_ex writes is below 3 KiB. */
+#define CHECKPOINT_LINE_MAX 4096
+
+/* Keeps the intact records of expected_ctx, chosen by the same reader that loads them. */
 bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx) {
-  FILE *in = fopen(path, "r");
-  if (!in) return false;
+  struct stat st;
+  if (stat(path, &st) != 0) return false;
+  /* O_EXCL never opens, follows, or waits on something that already has the name. */
   char tmp_path[TMT_MAX_PATH];
-  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-  FILE *out = fopen(tmp_path, "w");
+  int fd = -1;
+  for (unsigned attempt = 0; fd < 0; attempt++) {
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.%u.tmp", path, attempt);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) return false;
+#ifdef _WIN32
+    fd = _open(tmp_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_TEXT, _S_IREAD | _S_IWRITE);
+#else
+    fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+#endif
+    if (fd < 0 && (errno != EEXIST || attempt >= 99)) return false;
+  }
+#ifdef _WIN32
+  FILE *out = _fdopen(fd, "w");
+  if (!out) _close(fd);
+#else
+  FILE *out = fdopen(fd, "w");
+  if (!out) close(fd);
+#endif
   if (!out) {
-    fclose(in);
+    remove(tmp_path);
     return false;
   }
-  char ctx_pat[96];
-  snprintf(ctx_pat, sizeof(ctx_pat), "\"ctx\":\"%s\"", expected_ctx ? expected_ctx : "");
-  char line[2048];
-  bool ok = true;
-  while (fgets(line, sizeof(line), in)) {
-    if (expected_ctx && expected_ctx[0] && strstr(line, ctx_pat) != NULL) {
-      if (fputs(line, out) == EOF) { ok = false; break; }
-    }
-  }
-  fclose(in);
+  tmt_result_list kept = {0};
+  bool ok = tmt_checkpoint_load_ex(path, expected_ctx, NULL, false, &kept, NULL, NULL, out);
+  free(kept.items);
+  if (ferror(out)) ok = false;
+#ifndef _WIN32
+  if (ok && (fflush(out) != 0 || fchmod(fileno(out), st.st_mode & 0777) != 0)) ok = false;
+#endif
   if (fclose(out) != 0) ok = false;
   if (!ok) {
     remove(tmp_path);
@@ -837,85 +854,185 @@ bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx) {
   return true;
 }
 
+/* Returns false when the path is not a regular file or cannot be read to the end. A record is
+   one physical line, ended by LF or CR LF. It is counted in damaged_out and not loaded, so that
+   its mutant runs again, when it is cut short, too long, or not a flat JSON object, when a key
+   is repeated, or when a known field is missing or has the wrong type. TmtPulseConfig,
+   TmtPulseRecord, and TmtPulseText (verified) decide tokens, grammar, numbers, and characters.
+   The lines whose context matches are copied to matching_out if it is not NULL. */
 bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
                             const char *expected_proof_ctx, bool reuse_proof_only,
-                            tmt_result_list *done, size_t *mismatched_out) {
+                            tmt_result_list *done, size_t *mismatched_out, size_t *damaged_out,
+                            FILE *matching_out) {
+#define TEXT(k, f) { k, &TmtPulseConfig_ty_string, offsetof(tmt_trial_result, f), sizeof(done->items->f) }
+#define BOOL(k, f) { k, &TmtPulseConfig_ty_bool, offsetof(tmt_trial_result, f), 0 }
+  static const struct {
+    const char *key;
+    const uint8_t *type;
+    size_t offset, cap;
+  } fields[] = {
+    TEXT("id", mutant.finding_id), TEXT("detail", detail),
+    BOOL("proofPassed", proof_passed), BOOL("testRan", test_ran), BOOL("testFailed", test_failed),
+    BOOL("testTimedOut", test_timed_out), BOOL("hasTrace", has_trace), BOOL("reached", reached),
+    BOOL("diverged", diverged), BOOL("hasWitness", has_witness), BOOL("graceExited", grace_exited),
+    BOOL("graceEscalated", grace_escalated), BOOL("ignoredKillable", ignored_killable)
+  };
+#undef TEXT
+#undef BOOL
   if (mismatched_out) *mismatched_out = 0;
-  FILE *fp = fopen(path, "r");
+  if (damaged_out) *damaged_out = 0;
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false; /* opening a FIFO would block */
+  FILE *fp = fopen(path, "rb"); /* a Windows text stream would end at the first Ctrl-Z */
   if (!fp) return false;
-  char line[2048];
-  char ctx_pat[96];
-  char pctx_pat[96];
-  snprintf(ctx_pat, sizeof(ctx_pat), "\"ctx\":\"%s\"", expected_ctx ? expected_ctx : "");
-  snprintf(pctx_pat, sizeof(pctx_pat), "\"proofCtx\":\"%s\"", expected_proof_ctx ? expected_proof_ctx : "");
-  while (fgets(line, sizeof(line), fp)) {
-    bool ctx_match = (!expected_ctx || !expected_ctx[0] || strstr(line, ctx_pat) != NULL);
-    bool pctx_match = (reuse_proof_only && expected_proof_ctx && expected_proof_ctx[0] &&
-                       strstr(line, pctx_pat) != NULL);
-    if (!ctx_match && !pctx_match) {
-      if (strstr(line, "\"ctx\":\"") != NULL && mismatched_out) (*mismatched_out)++;
+  const bool any_ctx = !expected_ctx || !expected_ctx[0];
+  bool ok = true;
+  int c = 0;
+  while (c != EOF) {
+    char line[CHECKPOINT_LINE_MAX + 1]; /* with room for the CR of a CR LF */
+    uint32_t len = 0;
+    bool intact = true;
+    while ((c = fgetc(fp)) != EOF && c != '\n') {
+      if (len < sizeof(line) - 1) line[len++] = (char)c;
+      else intact = false;
+    }
+    if (ferror(fp)) { ok = false; break; }
+    if (c == '\n' && len > 0 && line[len - 1] == '\r') len--;
+    if (len >= CHECKPOINT_LINE_MAX) intact = false;
+    line[len] = '\0';
+    if (intact && strspn(line, " \t\r") == len) continue;
+
+    tmt_trial_result r;
+    memset(&r, 0, sizeof(r));
+    char keys[CHECKPOINT_LINE_MAX]; /* every key so far, each with its NUL */
+    keys[0] = '\0';
+    size_t keys_len = 0;
+    const char *key = keys;
+    char verdict_name[32] = "";
+    bool has_ctx = false, ctx_match = false, proof_ctx_match = false, has_test_timed_out = false;
+    uint32_t pos = 0;
+    uint8_t state = TmtPulseConfig_st_start;
+    while (intact && state != TmtPulseConfig_st_accepted) {
+      TmtPulseConfig_token tok = TmtPulseConfig_next_token((uint8_t *)line, len, pos);
+      const bool in_key = state == TmtPulseConfig_st_first_key || state == TmtPulseConfig_st_key;
+      const bool in_value = state == TmtPulseConfig_st_value;
+      const bool is_string = tok.kind == TmtPulseConfig_tok_string;
+      state = TmtPulseRecord_record_step(state, tok.kind);
+      pos = tok.stop;
+      intact = state != TmtPulseConfig_st_error;
+      if (!intact || !(in_value || (in_key && is_string))) continue;
+
+      /* A decoded string is never longer than its token, so neither buffer can overflow. */
+      char text[CHECKPOINT_LINE_MAX];
+      text[0] = '\0';
+      bool overflow = false;
+      if (is_string) {
+        intact = cfg_read_json_string(line, len, tok, text, sizeof(text), &overflow) && !overflow;
+        if (!intact) break;
+      }
+      if (in_key) {
+        for (size_t at = 0; intact && at < keys_len; at += strlen(keys + at) + 1) {
+          intact = strcmp(keys + at, text) != 0;
+        }
+        key = memcpy(keys + keys_len, text, strlen(text) + 1);
+        keys_len += strlen(text) + 1;
+        continue;
+      }
+
+      const bool is_uint = tok.kind == TmtPulseConfig_tok_uint;
+      const bool is_num = is_uint || (tok.kind == TmtPulseConfig_tok_other &&
+        TmtPulseRecord_is_number((uint8_t *)line, len, tok.first, tok.stop));
+      if (tok.kind == TmtPulseConfig_tok_other && !is_num) intact = false;
+      if (strcmp(key, "ctx") == 0) {
+        if (!is_string) intact = false;
+        has_ctx = true;
+        ctx_match = any_ctx || strcmp(text, expected_ctx) == 0;
+      } else if (strcmp(key, "proofCtx") == 0) {
+        if (!is_string) intact = false;
+        proof_ctx_match = expected_proof_ctx && expected_proof_ctx[0] && strcmp(text, expected_proof_ctx) == 0;
+      } else if (strcmp(key, "verdict") == 0) {
+        if (!is_string || strlen(text) >= sizeof(verdict_name)) intact = false;
+        else memcpy(verdict_name, text, strlen(text) + 1);
+      } else if (strcmp(key, "verdictCode") == 0) {
+        TmtPulseConfig_bounded_uint code = { false, 0 };
+        if (is_uint) {
+          code = TmtPulseConfig_read_uint((uint8_t *)line, len, tok.first, tok.stop,
+                                          TmtPulseTypes_verdict_proof_killed, TmtPulseTypes_verdict_ignored);
+        }
+        if (!code.in_range) intact = false;
+        r.verdict = (uint8_t)code.value;
+      } else if (strcmp(key, "witness") == 0 || strcmp(key, "synthesizedThreshold") == 0) {
+        char *end = NULL;
+        errno = 0;
+        long long n = strtoll(line + tok.first, &end, 10);
+        if (!is_num || errno != 0 || end != line + tok.stop) intact = false;
+        if (key[0] == 'w') r.witness_val = (int64_t)n;
+        else r.synthesized_threshold = (int64_t)n;
+      } else if (strcmp(key, "durationMs") == 0) {
+        r.duration_ms = strtod(line + tok.first, NULL);
+        if (!is_num || !(r.duration_ms >= 0.0 && r.duration_ms < 1e15)) intact = false;
+      } else if (strcmp(key, "detail") == 0) {
+        /* The writer replaces each invalid byte with U+FFFD, which can exceed the buffer. */
+        tmt_utf8_truncate_inplace(text, sizeof(r.detail) - 1);
+      }
+      for (size_t f = 0; intact && f < sizeof(fields) / sizeof(fields[0]); f++) {
+        if (strcmp(key, fields[f].key) != 0) continue;
+        char *field = (char *)&r + fields[f].offset;
+        const bool on = tok.kind == TmtPulseConfig_tok_true;
+        if (!TmtPulseConfig_value_has_type(*fields[f].type, tok.kind)) intact = false;
+        else if (!is_string) memcpy(field, &on, sizeof(on));
+        else if (strlen(text) >= fields[f].cap) intact = false;
+        else memcpy(field, text, strlen(text) + 1);
+        if (strcmp(key, "testTimedOut") == 0) has_test_timed_out = true;
+      }
+    }
+    if (!intact || !has_ctx || !r.mutant.finding_id[0] || r.verdict == 0 ||
+        (verdict_name[0] && strcmp(verdict_name, tmt_verdict_name(r.verdict)) != 0)) {
+      if (damaged_out) (*damaged_out)++;
       continue;
     }
-    const char *id_key = strstr(line, "\"id\":\"");
-    const char *v_key = strstr(line, "\"verdictCode\":");
-    if (!id_key || !v_key) continue;
-    id_key += 6;
-    const char *id_end = strchr(id_key, '"');
-    if (!id_end) continue;
+    if (!ctx_match && !(reuse_proof_only && proof_ctx_match)) {
+      if (mismatched_out) (*mismatched_out)++;
+      continue;
+    }
+    if (matching_out) fprintf(matching_out, "%s\n", line);
+    /* Records from before 0.12.0 do not say whether the Layer 2 test timed out. */
+    if (!has_test_timed_out) {
+      r.test_timed_out = r.verdict == TmtPulseTypes_verdict_timeout && r.proof_passed && r.test_ran;
+    }
     if (done->count >= done->capacity) {
       size_t ncap = done->capacity ? done->capacity * 2 : 64;
       tmt_trial_result *ni = (tmt_trial_result *)realloc(done->items, ncap * sizeof(*ni));
-      if (!ni) break;
+      if (!ni) { ok = false; break; }
       done->items = ni;
       done->capacity = ncap;
     }
-    tmt_trial_result *r = &done->items[done->count++];
-    memset(r, 0, sizeof(*r));
-    size_t n = (size_t)(id_end - id_key);
-    if (n >= sizeof(r->mutant.finding_id)) n = sizeof(r->mutant.finding_id) - 1;
-    memcpy(r->mutant.finding_id, id_key, n);
-    r->verdict = (uint8_t)atoi(v_key + 14);
-    r->proof_passed = (strstr(line, "\"proofPassed\":true") != NULL);
-    r->test_ran = (strstr(line, "\"testRan\":true") != NULL);
-    r->test_failed = (strstr(line, "\"testFailed\":true") != NULL);
-    if (strstr(line, "\"testTimedOut\":true") != NULL) {
-      r->test_timed_out = true;
-    } else if (strstr(line, "\"testTimedOut\":false") == NULL &&
-               r->verdict == 7 && r->proof_passed && r->test_ran) {
-      r->test_timed_out = true;
-    }
-    r->has_trace = (strstr(line, "\"hasTrace\":true") != NULL);
-    r->reached = (strstr(line, "\"reached\":true") != NULL);
-    r->diverged = (strstr(line, "\"diverged\":true") != NULL);
-    r->has_witness = (strstr(line, "\"hasWitness\":true") != NULL);
-    r->grace_exited = (strstr(line, "\"graceExited\":true") != NULL);
-    r->grace_escalated = (strstr(line, "\"graceEscalated\":true") != NULL);
-    r->ignored_killable = (strstr(line, "\"ignoredKillable\":true") != NULL);
-    const char *wk = strstr(line, "\"witness\":");
-    if (wk) r->witness_val = (int64_t)strtoll(wk + 10, NULL, 10);
-    const char *sk = strstr(line, "\"synthesizedThreshold\":");
-    if (sk) r->synthesized_threshold = (int64_t)strtoll(sk + 23, NULL, 10);
-    const char *dk = strstr(line, "\"durationMs\":");
-    if (dk) r->duration_ms = strtod(dk + 13, NULL);
-    const char *detk = strstr(line, "\"detail\":");
-    if (detk) {
-      const char *dp = detk + 9;
-      if (*dp == '"') read_json_quoted(&dp, r->detail, sizeof(r->detail));
-    }
+    done->items[done->count++] = r;
   }
   fclose(fp);
-  return true;
+  return ok;
 }
 
 bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
                          tmt_result_list *done, size_t *mismatched_out) {
-  return tmt_checkpoint_load_ex(path, expected_ctx, NULL, false, done, mismatched_out);
+  return tmt_checkpoint_load_ex(path, expected_ctx, NULL, false, done, mismatched_out, NULL, NULL);
 }
 
 bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *proof_ctx,
                               const tmt_trial_result *res) {
+  /* Never open a FIFO, which would block, or create the target of a dangling link. */
+  struct stat st;
+  if (lstat(path, &st) == 0 && (stat(path, &st) != 0 || !S_ISREG(st.st_mode))) return false;
+  /* A crash can leave a partial last line. End it so that this record stays readable. */
+  bool partial_line = false;
+  FILE *tail = fopen(path, "rb");
+  if (tail) {
+    partial_line = fseek(tail, -1, SEEK_END) == 0 && fgetc(tail) != '\n';
+    fclose(tail);
+  }
   FILE *fp = fopen(path, "a");
   if (!fp) return false;
+  if (partial_line) fputc('\n', fp);
   fprintf(fp, "{\"ctx\":");
   json_escape(fp, ctx ? ctx : "");
   if (proof_ctx && proof_ctx[0]) {
@@ -950,7 +1067,8 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
     json_escape(fp, res->detail);
   }
   fputs("}\n", fp);
-  return fclose(fp) == 0;
+  bool written = !ferror(fp);
+  return fclose(fp) == 0 && written;
 }
 
 bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res) {
@@ -1376,6 +1494,7 @@ typedef struct {
   size_t ignored;
   size_t baselined;
   size_t unevaluated;
+  size_t infra_error;
   size_t other_rendered;
 } tmt_file_summary;
 
@@ -1413,6 +1532,11 @@ static tmt_file_summary *build_file_summaries(const tmt_result_list *results, si
     fs->total++;
     if (r->suppressed_by_baseline) {
       fs->baselined++;
+      continue;
+    }
+    if (r->infra_error) {
+      fs->infra_error++;
+      fs->other_rendered++;
       continue;
     }
     switch (r->verdict) {
@@ -1619,7 +1743,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
-  size_t spec_gaps_killed_by_test = 0;
+  size_t spec_gaps_killed_by_test = 0, infra_errors = 0;
   bool layer2_ran = false;
   bool verbose = (cfg && cfg->verbose);
 
@@ -1669,7 +1793,8 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
       continue;
     }
     if (r->verdict == 2 && r->test_failed) spec_gaps_killed_by_test++;
-    switch (r->verdict) {
+    if (r->infra_error) infra_errors++; /* its verdict says nothing about the mutant */
+    else switch (r->verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
       case 3: input_gaps++; break;
@@ -1691,6 +1816,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
     else if (r->verdict == 3) label = "INPUT GAP";
     else if (r->verdict == 4) label = "ASSERTION GAP";
     else if (r->verdict == 6) label = "UNREACHED";
+    else if (r->infra_error) label = "INFRA ERROR";
     else if (r->verdict == 7) label = "TIMEOUT";
     else if (r->verdict == 8 && r->ignored_killable) label = "IGNORED (KILL)";
 
@@ -1768,6 +1894,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
               fs->file, fs->total, fs->proof_killed, fs->gaps);
       if (fs->unreached > 0) fprintf(out, ", %zu unreached", fs->unreached);
       if (fs->timeout > 0) fprintf(out, ", %zu timeout", fs->timeout);
+      if (fs->infra_error > 0) fprintf(out, ", %zu infra_error", fs->infra_error);
       if (fs->ignored > 0) fprintf(out, ", %zu ignored", fs->ignored);
       if (fs->baselined > 0) fprintf(out, ", %zu baselined", fs->baselined);
       if (fs->unevaluated > 0) fprintf(out, ", %zu unevaluated", fs->unevaluated);
@@ -1785,6 +1912,7 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out,
           " | %zu input_gap | %zu assertion_gap | %zu survived | %zu unreached | %zu timeout | %zu ignored",
           input_gaps, assertion_gaps, survived, unreached, timeouts, ignored);
+  if (infra_errors > 0) fprintf(out, " | %zu infra_error", infra_errors);
   size_t pal_hints = count_pal_hints(results);
   if (pal_hints > 0) fprintf(out, " | %zu pal_equivalence_hints", pal_hints);
   if (ignored_killable > 0) fprintf(out, " | %zu ignored_killable", ignored_killable);
@@ -1797,7 +1925,11 @@ static void emit_text(const tmt_config *cfg, const tmt_result_list *results,
   if (grace_escalated > 0) fprintf(out, " | %zu forced_kill", grace_escalated);
   if (suppressed > 0) fprintf(out, " | %zu baselined", suppressed);
   if (meta && meta->baseline_mismatched > 0) fprintf(out, " | %zu baseline_mismatched", meta->baseline_mismatched);
-  if ((meta && meta->incomplete) || total_uneval > 0) {
+  if (total_uneval == 0 && meta && meta->incomplete && meta->gate_reason_count > 0) {
+    fputs(" | incomplete (", out);
+    for (size_t i = 0; i < meta->gate_reason_count; i++) fprintf(out, "%s%s", i ? ", " : "", meta->gate_reasons[i]);
+    fputs(")", out);
+  } else if ((meta && meta->incomplete) || total_uneval > 0) {
     fprintf(out, " | %zu unevaluated (incomplete)", total_uneval);
   }
   if (meta && meta->baseline_skipped) {
@@ -1839,7 +1971,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0, suppressed = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
-  size_t spec_gaps_killed_by_test = 0;
+  size_t spec_gaps_killed_by_test = 0, infra_errors = 0;
   bool layer2_ran = false;
   for (size_t i = 0; i < results->count; i++) {
     const tmt_trial_result *r = &results->items[i];
@@ -1853,7 +1985,8 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
     if (r->test_ran) layer2_ran = true;
     if (r->suppressed_by_baseline) { suppressed++; continue; }
     if (r->verdict == 2 && r->test_failed) spec_gaps_killed_by_test++;
-    switch (r->verdict) {
+    if (r->infra_error) infra_errors++; /* its verdict says nothing about the mutant */
+    else switch (r->verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
       case 3: input_gaps++; break;
@@ -1870,7 +2003,11 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   size_t total_gaps = spec_gaps + input_gaps + assertion_gaps + survived;
 
   fprintf(out, "# Targeted Mutation Report\n\n");
-  if (is_incomplete) {
+  if (total_uneval == 0 && meta && meta->incomplete && meta->gate_reason_count > 0) {
+    fputs("> **Incomplete run:** ", out);
+    for (size_t i = 0; i < meta->gate_reason_count; i++) fprintf(out, "%s`%s`", i ? ", " : "", meta->gate_reasons[i]);
+    fputs("\n\n", out);
+  } else if (is_incomplete) {
     fprintf(out, "> **Incomplete run:** %zu mutant(s) were not evaluated.\n\n", total_uneval);
   }
   if (meta && meta->trace_baseline_failed && meta->trace_warning[0]) {
@@ -1899,6 +2036,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
   fprintf(out, "| Unreached | %zu |\n", unreached);
   fprintf(out, "| Timeout | %zu |\n", timeouts);
   if (test_timeouts > 0) fprintf(out, "| Test timeout | %zu |\n", test_timeouts);
+  if (infra_errors > 0) fprintf(out, "| Infrastructure error | %zu |\n", infra_errors);
   fprintf(out, "| Ignored | %zu |\n", ignored);
   size_t pal_hints = count_pal_hints(results);
   if (pal_hints > 0) fprintf(out, "| PAL runtime-equivalence candidates | %zu |\n", pal_hints);
@@ -1989,6 +2127,7 @@ static void emit_markdown(const tmt_config *cfg, const tmt_result_list *results,
     else if (r->verdict == 3) label = "INPUT GAP";
     else if (r->verdict == 4) label = "ASSERTION GAP";
     else if (r->verdict == 6) label = "UNREACHED";
+    else if (r->infra_error) label = "INFRA ERROR";
     else if (r->verdict == 7) label = "TIMEOUT";
     else if (r->verdict == 8 && r->ignored_killable) label = "IGNORED (KILL)";
 
@@ -2195,7 +2334,7 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
   size_t evaluated = 0, proof_killed = 0, spec_gaps = 0, input_gaps = 0, assertion_gaps = 0;
   size_t survived = 0, unreached = 0, timeouts = 0, test_timeouts = 0, ignored = 0;
   size_t grace_exited = 0, grace_escalated = 0, ignored_killable = 0, skipped_prior = 0, unevaluated = 0;
-  size_t spec_gaps_killed_by_test = 0;
+  size_t spec_gaps_killed_by_test = 0, infra_errors = 0;
   for (size_t i = 0; i < results->count; i++) {
     if (results->items[i].unevaluated) { unevaluated++; continue; }
     evaluated++;
@@ -2205,7 +2344,8 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
     if (results->items[i].test_timed_out) test_timeouts++;
     if (results->items[i].ignored_killable) ignored_killable++;
     if (results->items[i].skipped_from_prior) skipped_prior++;
-    switch (results->items[i].verdict) {
+    if (results->items[i].infra_error) infra_errors++;
+    else switch (results->items[i].verdict) {
       case 1: proof_killed++; break;
       case 2: spec_gaps++; break;
       case 3: input_gaps++; break;
@@ -2251,7 +2391,7 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
       fprintf(out, ", \"minCompletionRate\": %u", meta->gate_min_completion_rate);
     }
     fprintf(out, ", \"reasons\": [");
-    for (size_t gi = 0; gi < meta->gate_reason_count && gi < 6; gi++) {
+    for (size_t gi = 0; gi < meta->gate_reason_count; gi++) {
       if (gi > 0) fprintf(out, ", ");
       json_escape(out, meta->gate_reasons[gi]);
     }
@@ -2310,6 +2450,7 @@ static void emit_json(const tmt_config *cfg, const tmt_result_list *results,
     grace_exited, grace_escalated);
   size_t pal_hints = count_pal_hints(results);
   if (pal_hints > 0) fprintf(out, ", \"palEquivalenceHints\": %zu", pal_hints);
+  if (infra_errors > 0) fprintf(out, ", \"infraError\": %zu", infra_errors);
   if (test_timeouts > 0) {
     fprintf(out, ", \"testTimeout\": %zu", test_timeouts);
   }
@@ -2460,12 +2601,34 @@ bool tmt_sarif_encode_uri(const char *path, char *out, size_t cap) {
 }
 
 static void emit_sarif(const tmt_result_list *results, const tmt_report_meta *meta, FILE *out) {
-  bool exec_ok = !(meta && (meta->incomplete || meta->baseline_failed || meta->unevaluated_count > 0));
-  for (size_t i = 0; exec_ok && i < results->count; i++) {
-    if (results->items[i].unevaluated || results->items[i].infra_error) {
-      exec_ok = false;
+  /* Gate failures other than gaps also mean that the run did not do what was asked. */
+  static const struct { const char *reason, *id, *text; } failures[] = {
+    { "interrupted", "tmt/interrupted", "The run was interrupted by a signal." },
+    { "baseline_read_failed", "tmt/baseline-read-failed", "Failed to read the baseline file." },
+    { "baseline_write_failed", "tmt/baseline-write-failed", "Failed to write the baseline file." },
+    { "checkpoint_read_failed", "tmt/checkpoint-read-failed", "Failed to read the checkpoint file." },
+    { "checkpoint_write_failed", "tmt/checkpoint-write-failed", "Failed to write the checkpoint file." },
+    { "timeout", "tmt/timeout", "A trial timed out and --fail-on-timeout is set." },
+    { "min_completion_rate", "tmt/min-completion-rate", "The completion rate is below --min-completion-rate." }
+  };
+  const size_t failure_count = sizeof(failures) / sizeof(failures[0]);
+  size_t item_uneval = 0;
+  bool item_infra = false;
+  for (size_t i = 0; i < results->count; i++) {
+    if (results->items[i].unevaluated) item_uneval++;
+    else if (results->items[i].infra_error) item_infra = true;
+  }
+  const size_t uneval = (meta && meta->unevaluated_count > item_uneval) ? meta->unevaluated_count : item_uneval;
+  bool gate_failure = false;
+  for (size_t gi = 0; meta && gi < meta->gate_reason_count; gi++) {
+    for (size_t f = 0; f < failure_count; f++) {
+      if (strcmp(meta->gate_reasons[gi], failures[f].reason) == 0) gate_failure = true;
     }
   }
+  const bool baseline_failed = meta && meta->baseline_failed;
+  const bool incomplete = !baseline_failed &&
+    (uneval > 0 || item_infra || (meta && meta->incomplete && !gate_failure));
+  const bool exec_ok = !(baseline_failed || incomplete || gate_failure);
   fprintf(out,
     "{\n"
     "  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\",\n"
@@ -2480,30 +2643,40 @@ static void emit_sarif(const tmt_result_list *results, const tmt_report_meta *me
     "    },\n"
     "    \"invocations\": [{\"executionSuccessful\": %s",
     TMT_VERSION, exec_ok ? "true" : "false");
-  if (meta && meta->baseline_failed) {
-    char notif[768];
-    snprintf(notif, sizeof(notif), "Baseline failed (%s): %s",
-             meta->baseline_stage[0] ? meta->baseline_stage : "unknown",
-             meta->baseline_error[0] ? meta->baseline_error : "baseline failed");
-    tmt_utf8_truncate_inplace(notif, sizeof(notif) - 1);
-    fprintf(out, ", \"toolExecutionNotifications\": [{\"descriptor\": {\"id\": \"tmt/baseline-failed\"}, \"level\": \"error\", \"message\": {\"text\": ");
-    json_escape(out, notif);
-    fprintf(out, "}}]");
-  } else if (!exec_ok) {
-    size_t item_uneval = 0;
-    for (size_t i = 0; i < results->count; i++) {
-      if (results->items[i].unevaluated) item_uneval++;
+  if (!exec_ok) {
+    fputs(", \"toolExecutionNotifications\": [", out);
+    const char *separator = "";
+    if (baseline_failed) {
+      char notif[768];
+      snprintf(notif, sizeof(notif), "Baseline failed (%s): %s",
+               meta->baseline_stage[0] ? meta->baseline_stage : "unknown",
+               meta->baseline_error[0] ? meta->baseline_error : "baseline failed");
+      tmt_utf8_truncate_inplace(notif, sizeof(notif) - 1);
+      fprintf(out, "{\"descriptor\": {\"id\": \"tmt/baseline-failed\"}, \"level\": \"error\", \"message\": {\"text\": ");
+      json_escape(out, notif);
+      fputs("}}", out);
+      separator = ", ";
+    } else if (incomplete) {
+      char notif[256];
+      if (uneval > 0) {
+        snprintf(notif, sizeof(notif), "Evaluation incomplete (%zu unevaluated mutant(s)).", uneval);
+      } else {
+        snprintf(notif, sizeof(notif), "Evaluation incomplete due to infrastructure error(s).");
+      }
+      fprintf(out, "{\"descriptor\": {\"id\": \"tmt/incomplete\"}, \"level\": \"warning\", \"message\": {\"text\": ");
+      json_escape(out, notif);
+      fputs("}}", out);
+      separator = ", ";
     }
-    size_t uneval = (meta && meta->unevaluated_count > item_uneval) ? meta->unevaluated_count : item_uneval;
-    char notif[256];
-    if (uneval > 0) {
-      snprintf(notif, sizeof(notif), "Evaluation incomplete (%zu unevaluated mutant(s)).", uneval);
-    } else {
-      snprintf(notif, sizeof(notif), "Evaluation incomplete due to infrastructure error(s).");
+    for (size_t gi = 0; meta && gi < meta->gate_reason_count; gi++) {
+      for (size_t f = 0; f < failure_count; f++) {
+        if (strcmp(meta->gate_reasons[gi], failures[f].reason) != 0) continue;
+        fprintf(out, "%s{\"descriptor\": {\"id\": \"%s\"}, \"level\": \"error\", \"message\": {\"text\": \"%s\"}}",
+                separator, failures[f].id, failures[f].text);
+        separator = ", ";
+      }
     }
-    fprintf(out, ", \"toolExecutionNotifications\": [{\"descriptor\": {\"id\": \"tmt/incomplete\"}, \"level\": \"warning\", \"message\": {\"text\": ");
-    json_escape(out, notif);
-    fprintf(out, "}}]");
+    fputc(']', out);
   }
   fprintf(out, "}],\n    \"results\": [\n");
 

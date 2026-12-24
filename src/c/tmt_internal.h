@@ -13,12 +13,14 @@
 #ifndef _WIN32
 #include <signal.h>
 extern volatile sig_atomic_t g_tmt_interrupted;
+#else
+#define lstat stat /* links are followed */
 #endif
 
 #include "Custard.h"
 
 #define ENDPOINT_REASON "equal endpoints give the same value in both branches"
-#define TMT_VERSION "0.21.0"
+#define TMT_VERSION "0.22.0"
 #define TMT_SCHEMA_VERSION 1
 #define TMT_MAX_PATH 1024
 #define TMT_MAX_INCLUDES 32
@@ -29,6 +31,7 @@ extern volatile sig_atomic_t g_tmt_interrupted;
 #define TMT_MAX_PRIOR_REPORTS 32
 #define TMT_MAX_FILES 1024
 #define TMT_MAX_LINE_FILTERS 1024
+#define TMT_MAX_GATE_REASONS 16
 
 typedef enum {
   TMT_FMT_AUTO = 0,
@@ -64,7 +67,6 @@ typedef struct {
   bool retest;
   bool report_only;
   bool replace_baseline;
-  bool undo_changes;
   bool quiet;
   bool verbose;
   bool timeout_explicit;
@@ -126,7 +128,7 @@ typedef struct {
   char checkpoint_envs[TMT_MAX_CHECKPOINT_ENVS][128];
   uint32_t checkpoint_env_count;
   bool config_load_failed;
-  char config_load_error[256];
+  char config_load_error[512];
 
   char skip_killed_from[TMT_MAX_PRIOR_REPORTS][TMT_MAX_PATH];
   uint32_t skip_killed_from_count;
@@ -276,7 +278,7 @@ typedef struct {
   bool gate_fail_on_timeout;
   bool gate_has_min_completion_rate;
   uint32_t gate_min_completion_rate;
-  char gate_reasons[6][96];
+  char gate_reasons[TMT_MAX_GATE_REASONS][96];
   size_t gate_reason_count;
 } tmt_report_meta;
 
@@ -558,6 +560,10 @@ size_t tmt_c_run_trace_baseline(const tmt_config *cfg,
 void tmt_c_enrich_with_trace(tmt_trial_result *res,
                              const tmt_trace_entry *entries, size_t entry_count);
 
+/* config.c */
+bool cfg_read_json_string(char *json, uint32_t len, TmtPulseConfig_token tok,
+                          char *out, size_t cap, bool *overflow_out);
+
 /* report.c */
 bool tmt_baseline_load(const char *path, tmt_baseline_entry *entries, size_t *count, size_t max_entries);
 void tmt_baseline_free(tmt_baseline_entry *entries, size_t count);
@@ -578,7 +584,8 @@ bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
                          tmt_result_list *done, size_t *mismatched_out);
 bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
                             const char *expected_proof_ctx, bool reuse_proof_only,
-                            tmt_result_list *done, size_t *mismatched_out);
+                            tmt_result_list *done, size_t *mismatched_out, size_t *damaged_out,
+                            FILE *matching_out);
 bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx);
 bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res);
 bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *proof_ctx,

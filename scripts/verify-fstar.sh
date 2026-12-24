@@ -8,26 +8,64 @@ krml=${KARAMEL_EXE:-docs.local/toolchains/fstar/bin/krml}
 build=build/fstar
 mkdir -p "$build"
 scratch=$(mktemp -d "$build/.verify-XXXXXX")
-trap 'rm -rf "$scratch"' EXIT
 
-for module in TmtPulseTypes TmtPulseInterval TmtPulseLexer TmtPulseExtractor TmtPulseCProbe TmtPulseCore; do
-  echo "Verifying src/fstar/$module.fst ..."
-  "$fstar" --report_assumes error --warn_error -288 --include src/fstar \
-    --cache_checked_modules --cache_dir "$scratch" "src/fstar/$module.fst"
+. scripts/cleanup-on-exit.sh
+
+# Runs one command in the background so that a trapped signal is handled at once.
+run() {
+  "$@" &
+  wait "$!"
+}
+
+# Modules in one group depend only on earlier groups, so each group verifies in parallel.
+for group in \
+  'TmtPulseTypes' \
+  'TmtPulseInterval TmtPulseLexer' \
+  'TmtPulseExtractor TmtPulseCProbe TmtPulseConfig TmtPulseText' \
+  'TmtPulseRecord' \
+  'TmtPulseCore'; do
+  jobs=
+  for module in $group; do
+    "$fstar" --report_assumes error --warn_error -288 --include src/fstar \
+      --cache_checked_modules --cache_dir "$scratch" "src/fstar/$module.fst" \
+      > "$scratch/$module.log" 2>&1 &
+    jobs="$jobs $module:$!"
+  done
+  failed=0
+  for job in $jobs; do
+    module=${job%%:*}
+    echo "Verifying src/fstar/$module.fst ..."
+    wait "${job##*:}" || failed=1
+    cat "$scratch/$module.log"
+  done
+  [ "$failed" -eq 0 ] || exit 1
 done
 
 echo "Extracting to KaRaMeL C..."
-"$fstar" --include src/fstar --cache_dir "$scratch" --codegen KrmlC \
+run "$fstar" --include src/fstar --cache_dir "$scratch" --codegen KrmlC \
   --custard_entry TmtPulseTypes.flip_kind \
   --custard_entry TmtPulseTypes.boolean_edit_length \
   --custard_entry TmtPulseTypes.classify_verdict \
+  --custard_entry TmtPulseTypes.gap_fails_gate \
+  --custard_entry TmtPulseTypes.exit_code \
   --custard_entry TmtPulseInterval.synthesize_thresholds \
   --custard_entry TmtPulseInterval.infix_endpoint_flip \
   --custard_entry TmtPulseExtractor.extract_fst \
   --custard_entry TmtPulseCProbe.scan_c_comparisons \
+  --custard_entry TmtPulseConfig.next_token \
+  --custard_entry TmtPulseConfig.grammar_step \
+  --custard_entry TmtPulseConfig.value_has_type \
+  --custard_entry TmtPulseConfig.read_uint \
+  --custard_entry TmtPulseConfig.read_arg \
+  --custard_entry TmtPulseText.next_character \
+  --custard_entry TmtPulseText.utf8_encode \
+  --custard_entry TmtPulseText.document_start \
+  --custard_entry TmtPulseText.is_unprintable \
+  --custard_entry TmtPulseRecord.record_step \
+  --custard_entry TmtPulseRecord.is_number \
   -o "$scratch/core.krml" src/fstar/TmtPulseCore.fst
 
-"$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
+run "$krml" -minimal -drop Prims -ftail-calls -add-early-include '"tmt_krml_runtime.h"' \
   -skip-compilation -tmpdir "$scratch" "$scratch/core.krml"
 
 if grep -q 'custard_init_globals' "$scratch/Custard.h"; then

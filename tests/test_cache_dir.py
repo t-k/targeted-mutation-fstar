@@ -46,7 +46,7 @@ def check(binary, cache, timeout, quiet):
             if cache != "missing":
                 assert ".checked" in message and "without --cache-dir" in message
             return
-        assert res.returncode == 0 and calls.exists(), res.stderr
+        assert res.returncode == 2 and calls.exists(), res.stderr  # the gap fails by default
         reuse = cache != "absent" and quiet == "off"
         assert ("Building baseline F* cache" in res.stderr) == (cache == "absent" and quiet == "off")
         assert ("Reusing" in res.stderr) == reuse, res.stderr

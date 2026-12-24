@@ -15,10 +15,12 @@ SCRATCH=$(mktemp -d /tmp/tmt-pulse-cli-test-XXXXXX)
 trap 'rm -rf "$SCRATCH"' EXIT
 
 # Verify strong spec kills mutations and weak spec surfaces SPEC GAP!
+rc=0
 "$BIN" analyze --quiet --format json --z3rlimit 20 --timeout 30 -j 2 \
   --checkpoint "$SCRATCH/cp.jsonl" \
   --write-baseline "$SCRATCH/base.json" \
-  fixtures/ThresholdDemo.fst > "$SCRATCH/out.json"
+  fixtures/ThresholdDemo.fst > "$SCRATCH/out.json" || rc=$?
+test "$rc" -eq 2 # gaps fail by default
 
 python3 -c '
 import json, sys
@@ -53,7 +55,9 @@ python3 -c '
 import subprocess, sys, json, os, tempfile
 
 bin_path, tsv_path, scratch = sys.argv[1], sys.argv[2], sys.argv[3]
-cp_full = os.path.join(scratch, "cp.jsonl")
+# The records of the full run. Rows copy them and never write to the shared file.
+with open(os.path.join(scratch, "cp.jsonl")) as f:
+    full_records = f.readlines()
 base_match = os.path.join(scratch, "base.json")
 base_nomatch = os.path.join(scratch, "base_nomatch.json")
 with open(base_nomatch, "w") as f:
@@ -62,47 +66,64 @@ with open(base_nomatch, "w") as f:
 with open(tsv_path) as f:
     lines = [l.strip().split("\t") for l in f if l.strip()][1:]
 
+# Exact expectation per row: the gaps of the full run that fall into the row shard.
+with open(os.path.join(scratch, "out.json")) as f:
+    verdicts = {r["id"]: r["verdict"] for r in json.load(f)["results"]}
+gap_verdicts = {"spec_gap", "input_gap", "assertion_gap", "survived"}
+
+def shard_ids(shard_args):
+    listed = json.loads(subprocess.check_output(
+        [bin_path, "list", "--format", "json", *shard_args, "fixtures/ThresholdDemo.fst"]))
+    return {c["id"] for c in listed["candidates"]}
+
+def record_ids(records):
+    return [json.loads(r)["id"] for r in records]
+
 for idx, (fmt, shard, base, cp, gate) in enumerate(lines):
-    args = [bin_path, "analyze", "--quiet", "--format", fmt.lower(), "--z3rlimit", "20", "-j", "2"]
-    if shard == "FirstHalf":
-        args += ["--shard", "0/2"]
-    elif shard == "SecondHalf":
-        args += ["--shard", "1/2"]
+    args = [bin_path, "analyze", "--quiet", "--format", fmt.lower(),
+            "--z3rlimit", "20", "--timeout", "30", "-j", "2"]
+    shard_args = {"All": [], "FirstHalf": ["--shard", "0/2"], "SecondHalf": ["--shard", "1/2"]}[shard]
+    args += shard_args
     if base == "Match":
         args += ["--baseline", base_match]
     elif base == "NoMatch":
         args += ["--baseline", base_nomatch]
 
-    # Reuse complete or partial checkpoint to keep matrix fast and test resume!
+    # Every row starts from its own checkpoint file, so rows cannot affect each other.
+    ids = shard_ids(shard_args)
+    own = [r for r in full_records if json.loads(r)["id"] in ids]
+    assert len(own) == len(ids) >= 2, (own, ids)
+    start = {"Fresh": [], "ResumePartial": own[::2], "ResumeComplete": own}[cp]
     row_cp = os.path.join(scratch, f"cp_{idx}.jsonl")
-    if cp == "ResumeComplete":
-        with open(cp_full) as src, open(row_cp, "w") as dst:
-            dst.write(src.read())
-        args += ["--checkpoint", row_cp]
-    elif cp == "ResumePartial":
-        with open(cp_full) as src, open(row_cp, "w") as dst:
-            all_lines = src.readlines()
-            dst.writelines(all_lines[:max(1, len(all_lines)//2)])
-        args += ["--checkpoint", row_cp]
-    else:
-        # Fresh run using pre-built checkpoint only for speed? No, test real fresh on 1 shard!
-        args += ["--checkpoint", cp_full]
+    if cp != "Fresh":
+        with open(row_cp, "w") as dst:
+            dst.writelines(start)
+    args += ["--checkpoint", row_cp]
 
     if gate == "FailOnGaps":
         args += ["--fail-on-gaps"]
-    elif gate == "FailOnSpecGaps":
-        args += ["--fail-on-spec-gaps"]
+    elif gate == "NoFailOnGaps":
+        args += ["--no-fail-on-gaps"]
+    elif gate == "OnlySpecGaps":
+        args += ["--no-fail-on-gaps", "--fail-on-spec-gaps"]
 
     args += ["fixtures/ThresholdDemo.fst"]
     res = subprocess.run(args, capture_output=True, text=True)
-    if base == "Match" or gate == "Off":
-        assert res.returncode == 0, f"Row {idx} ({fmt},{shard},{base},{cp},{gate}) rc={res.returncode}: {res.stderr}"
-    else:
-        assert res.returncode in (0, 2), f"Row {idx} unexpected rc={res.returncode}: {res.stderr}"
+    failing = {"NoFailOnGaps": set(), "OnlySpecGaps": {"spec_gap"}}.get(gate, gap_verdicts)
+    expected = 2 if base != "Match" and {verdicts[i] for i in ids} & failing else 0
+    assert res.returncode == expected, f"Row {idx} ({fmt},{shard},{base},{cp},{gate}) rc={res.returncode}, expected {expected}: {res.stderr}"
+
+    # Only the candidates without a record are evaluated and appended.
+    with open(row_cp) as f:
+        records = f.readlines()
+    assert records[:len(start)] == start, (idx, records)
+    appended = record_ids(records[len(start):])
+    assert sorted(appended) == sorted(ids - set(record_ids(start))), (idx, cp, appended)
 
     if fmt == "Json":
         d = json.loads(res.stdout)
         assert d["schemaVersion"] == 1
+        assert d["summary"]["reusedFromCheckpoint"] == len(start), (idx, cp, d["summary"])
     elif fmt == "Sarif":
         d = json.loads(res.stdout)
         assert d["version"] == "2.1.0"
@@ -169,7 +190,7 @@ res = subprocess.run([
     "--checkpoint", stale_cp, "--checkpoint-reset-on-mismatch",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res.returncode == 0, res.stderr
+assert res.returncode == 2, res.stderr
 assert "stale entries" in res.stderr, res.stderr
 assert "0000000000000000" not in open(stale_cp).read()
 
@@ -279,7 +300,7 @@ res_mod = subprocess.run([
     "--only-rule", "mach-cmp-boundary/v1",
     os.path.join(dep_dir, "Policy.fst"), os.path.join(dep_dir, "Caller.fst")
 ], capture_output=True, text=True)
-assert res_mod.returncode == 0, res_mod.stderr
+assert res_mod.returncode == 2, res_mod.stderr
 d_mod = json.loads(res_mod.stdout)
 assert d_mod["verificationScope"] == "module"
 assert d_mod["summary"]["specGap"] == 1, d_mod
@@ -316,15 +337,15 @@ import json, os, signal, stat, subprocess, sys, time
 bin_path = os.path.abspath(sys.argv[1])
 scratch = os.path.abspath(sys.argv[2])
 
-# 1. Unknown config key warns with tool version
-cfg_dir = os.path.join(scratch, "cfg_warn_case")
+# 1. Unknown config key stops the run and names the tool version, also with --quiet
+cfg_dir = os.path.join(scratch, "cfg_unknown_case")
 os.makedirs(cfg_dir, exist_ok=True)
 with open(os.path.join(cfg_dir, "targeted-mutation-fstar.json"), "w") as f:
     json.dump({"z3rlimit": 20, "bogusOptionKey": True}, f)
 with open(os.path.join(cfg_dir, "M.fst"), "w") as f:
     f.write("module M\nlet f (x: int) : bool = x >= 10\n")
-res = subprocess.run([bin_path, "list", "--format", "json", "M.fst"], cwd=cfg_dir, capture_output=True, text=True)
-assert res.returncode == 0, res.stderr
+res = subprocess.run([bin_path, "list", "--quiet", "--format", "json", "M.fst"], cwd=cfg_dir, capture_output=True, text=True)
+assert res.returncode == 1 and not res.stdout, (res.returncode, res.stdout)
 assert "unknown config key \"bogusOptionKey\"" in res.stderr, res.stderr
 assert "targeted-mutation-fstar " in res.stderr, res.stderr
 
@@ -359,7 +380,7 @@ res_run = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
     "--checkpoint", cp_full, "-j", "1", "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_run.returncode == 0, res_run.stderr
+assert res_run.returncode == 2, res_run.stderr
 cp_lines = [l for l in open(cp_full).read().splitlines() if l.strip()]
 assert len(cp_lines) == 3, cp_lines
 
@@ -372,20 +393,20 @@ res_ro = subprocess.run([
     "--fstar", "/nonexistent/fstar-must-not-run",
     "--checkpoint", cp_partial, "--report-only", "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_ro.returncode == 0, res_ro.stderr
+assert res_ro.returncode == 3, res_ro.stderr
 d_ro = json.loads(res_ro.stdout)
 assert d_ro.get("incomplete") is True, d_ro
 assert d_ro.get("unevaluated") == 2, d_ro
 assert d_ro["summary"]["total"] == 1 and len(d_ro["results"]) == 1, d_ro
 
-# 3b. --report-only with --min-completion-rate 95 must fail (exit 2) when 2/3 are unevaluated
+# 3b. --report-only with --min-completion-rate 95 must fail (exit 3) when 2/3 are unevaluated
 res_ro_gate = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
     "--fstar", "/nonexistent/fstar-must-not-run",
     "--checkpoint", cp_partial, "--report-only", "--min-completion-rate", "95",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_ro_gate.returncode == 2, (res_ro_gate.returncode, res_ro_gate.stderr)
+assert res_ro_gate.returncode == 3, (res_ro_gate.returncode, res_ro_gate.stderr)
 
 # 3c. --report-only --write-baseline must preserve unevaluated entries in existing baseline
 ro_base = os.path.join(scratch, "ro_base.json")
@@ -399,7 +420,7 @@ res_ro_bl = subprocess.run([
     "--baseline", ro_base, "--write-baseline", ro_base,
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_ro_bl.returncode == 0, res_ro_bl.stderr
+assert res_ro_bl.returncode == 3, res_ro_bl.stderr
 after_cnt = len(json.load(open(ro_base))["findings"])
 assert after_cnt == before_cnt, (before_cnt, after_cnt)
 
@@ -502,7 +523,7 @@ res_cr = subprocess.run([
     "-j", "1", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_cr.returncode == 1, (res_cr.returncode, res_cr.stderr)
+assert res_cr.returncode == 3, (res_cr.returncode, res_cr.stderr)
 assert "infrastructure failure on tmt-" in res_cr.stderr, res_cr.stderr
 assert "fixtures/ThresholdDemo.fst:" in res_cr.stderr, res_cr.stderr
 d_cr = json.loads(res_cr.stdout)
@@ -627,7 +648,7 @@ res_sig_l2 = subprocess.run([
     "-j", "1", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_sig_l2.returncode == 0, res_sig_l2.stderr
+assert res_sig_l2.returncode == 2, res_sig_l2.stderr
 sig_lines = open(sig_hook_log).read().strip().splitlines()
 assert len(sig_lines) == 1 and sig_lines[0].endswith(":signal"), sig_lines
 
@@ -649,7 +670,7 @@ res_e134 = subprocess.run([
     "-j", "1", "--fn", "is_adult_weak", "--only-rule", "mach-cmp-boundary/v1",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_e134.returncode == 1, res_e134.stderr
+assert res_e134.returncode == 3, res_e134.stderr
 assert not os.path.exists(no_hook_log), "direct exit 134 must not trigger signal hook"
 
 # 5. Unused tmt:ignore warning without false positives on scoped --lines runs
@@ -780,7 +801,7 @@ res_aud_to = subprocess.run([
     "--audit-ignores", "--timeout", "1", "--kill-grace", "1", "--fail-on-timeout",
     "--checkpoint", cp_aud_to, "--only-rule", "infix-cmp-boundary/v1", "-j", "1", ign_fst
 ], capture_output=True, text=True)
-assert res_aud_to.returncode == 2, (res_aud_to.returncode, res_aud_to.stderr)
+assert res_aud_to.returncode == 3, (res_aud_to.returncode, res_aud_to.stderr)
 d_aud_to = json.loads(res_aud_to.stdout)
 assert d_aud_to["summary"]["timeout"] == 1 and d_aud_to["summary"]["ignored"] == 0, d_aud_to
 assert "stage 1: --admit_except" in d_aud_to["results"][0].get("detail", ""), d_aud_to
@@ -907,7 +928,7 @@ res_unit = subprocess.run([
     "--test-cmd", "sed -n \"10p\" \"$TMT_MUTANT_FILE\" | grep -q \"18ul\"",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_unit.returncode == 0, res_unit.stderr
+assert res_unit.returncode == 2, res_unit.stderr
 with open(unit_json, "w") as f:
     f.write(res_unit.stdout)
 d_unit = json.loads(res_unit.stdout)
@@ -924,7 +945,7 @@ for jobs in ["1", "2"]:
         "--test-cmd", f"echo run >> \"{e2e_log}\"; sed -n \"10p\" \"$TMT_MUTANT_FILE\" | grep -q \"U32.gte\"",
         "fixtures/ThresholdDemo.fst"
     ], capture_output=True, text=True)
-    assert res_e2e.returncode == 0, (jobs, res_e2e.stderr)
+    assert res_e2e.returncode == 2, (jobs, res_e2e.stderr)
     d_e2e = json.loads(res_e2e.stdout)
     assert d_e2e["summary"].get("skippedFromPriorReport") == 2, (jobs, d_e2e)
     assert d_e2e["summary"]["specGap"] == 3 and d_e2e["summary"]["survived"] == 0, (jobs, d_e2e)
@@ -946,7 +967,7 @@ res_all_skip = subprocess.run([
     "--skip-killed-from", e2e_json,
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_all_skip.returncode == 0, res_all_skip.stderr
+assert res_all_skip.returncode == 2, res_all_skip.stderr
 d_all_skip = json.loads(res_all_skip.stdout)
 assert d_all_skip["summary"].get("skippedFromPriorReport") == 3, d_all_skip
 
@@ -957,7 +978,7 @@ res_po = subprocess.run([
     "--proof-only", "-j", "1", "--lines", "fixtures/ThresholdDemo.fst:9-10",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_po.returncode == 0, res_po.stderr
+assert res_po.returncode == 2, res_po.stderr
 with open(po_json, "w") as f:
     f.write(res_po.stdout)
 res_po_next = subprocess.run([
@@ -966,7 +987,7 @@ res_po_next = subprocess.run([
     "--skip-killed-from", po_json, "--test-cmd", "true",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_po_next.returncode == 0, res_po_next.stderr
+assert res_po_next.returncode == 2, res_po_next.stderr
 d_po_next = json.loads(res_po_next.stdout)
 assert d_po_next["summary"].get("skippedFromPriorReport") == 0, d_po_next
 assert d_po_next["summary"]["survived"] == 3, d_po_next
@@ -995,7 +1016,7 @@ res_pre_ign = subprocess.run([
     "--test-cmd", "grep -q \"x >= 18\" \"$TMT_MUTANT_FILE\"",
     ign_override_fst
 ], capture_output=True, text=True)
-assert res_pre_ign.returncode == 0, res_pre_ign.stderr
+assert res_pre_ign.returncode == 2, res_pre_ign.stderr
 pre_ign_json = os.path.join(scratch, "pre_ign_v080.json")
 with open(pre_ign_json, "w") as f:
     f.write(res_pre_ign.stdout)
@@ -1023,7 +1044,7 @@ res_stale1 = subprocess.run([
     "--test-cmd", "grep -q \"x >= 18\" \"$TMT_MUTANT_FILE\"",
     stale_src_fst
 ], capture_output=True, text=True)
-assert res_stale1.returncode == 0, res_stale1.stderr
+assert res_stale1.returncode == 2, res_stale1.stderr
 stale1_json = os.path.join(scratch, "stale1_v080.json")
 with open(stale1_json, "w") as f:
     f.write(res_stale1.stdout)
@@ -1036,7 +1057,7 @@ res_stale2 = subprocess.run([
     "--skip-killed-from", stale1_json, "--test-cmd", "test -f \"$TMT_MUTANT_FILE\"",
     stale_src_fst
 ], capture_output=True, text=True)
-assert res_stale2.returncode == 0, res_stale2.stderr
+assert res_stale2.returncode == 2, res_stale2.stderr
 d_stale2 = json.loads(res_stale2.stdout)
 assert d_stale2["summary"].get("skippedFromPriorReport") == 0, d_stale2
 assert d_stale2["summary"]["survived"] == 1, d_stale2
@@ -1110,7 +1131,7 @@ res_resume = subprocess.run([
     "--test-cmd", f"sh \"{l2_sig_script}\" \"$TMT_MUTANT_FILE\"",
     "fixtures/ThresholdDemo.fst"
 ], env=env_resume, capture_output=True, text=True, timeout=15)
-assert res_resume.returncode == 0, res_resume.stderr
+assert res_resume.returncode == 2, res_resume.stderr
 d_resume = json.loads(res_resume.stdout)
 assert d_resume.get("evaluation") == "complete" and d_resume["summary"]["total"] == 3, d_resume
 resume_runs = open(l2_run_log).read().strip().splitlines()
@@ -1200,7 +1221,7 @@ res1 = subprocess.run([
     "--test-cmd", "mkdir -p testdata/rapid && echo fail > testdata/rapid/case.fail && grep -q \">=\" \"$TMT_MUTANT_FILE\"",
     "Demo.fst"
 ], cwd=ws1, capture_output=True, text=True)
-assert res1.returncode == 0, res1.stderr
+assert res1.returncode == 2, res1.stderr
 assert "warning: tests (or another process) created 1 working-tree file(s) during campaign: testdata/rapid/case.fail" in res1.stderr, res1.stderr
 assert "--clean-created" in res1.stderr, res1.stderr
 d1 = json.loads(res1.stdout)
@@ -1218,7 +1239,7 @@ with open(out_json_path, "w") as out_f:
         "--test-cmd", "mkdir -p testdata/rapid && echo fail > testdata/rapid/case.fail && grep -q \">=\" \"$TMT_MUTANT_FILE\"",
         "Demo.fst"
     ], cwd=ws2, stdout=out_f, stderr=subprocess.PIPE, text=True)
-assert res2.returncode == 0, res2.stderr
+assert res2.returncode == 2, res2.stderr
 assert "cleaned 1 newly created working-tree file(s) and 2 empty directory(ies) (--clean-created)" in res2.stderr, res2.stderr
 assert not os.path.exists(os.path.join(ws2, "testdata")), "testdata dir should have been removed"
 assert os.path.exists(os.path.join(ws2, ".tmt-cp.jsonl")), "checkpoint must not be deleted"
@@ -1237,7 +1258,7 @@ res3 = subprocess.run([
     "--test-cmd", "echo extra > extra.fail && echo modified-content > keep.txt && grep -q \">=\" \"$TMT_MUTANT_FILE\"",
     "Demo.fst"
 ], cwd=ws3, capture_output=True, text=True)
-assert res3.returncode == 0, res3.stderr
+assert res3.returncode == 2, res3.stderr
 assert not os.path.exists(os.path.join(ws3, "extra.fail"))
 assert os.path.exists(os.path.join(ws3, "keep.txt"))
 assert open(os.path.join(ws3, "keep.txt")).read().strip() == "modified-content"
@@ -1337,7 +1358,7 @@ res_json = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", mf_a, mf_b
 ], capture_output=True, text=True)
-assert res_json.returncode == 0, res_json.stderr
+assert res_json.returncode == 2, res_json.stderr
 d_json = json.loads(res_json.stdout)
 assert d_json["summary"]["total"] == 2 and d_json["summary"]["specGap"] == 2, d_json
 
@@ -1345,7 +1366,7 @@ res_md = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "markdown", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", mf_a, mf_b
 ], capture_output=True, text=True)
-assert res_md.returncode == 0, res_md.stderr
+assert res_md.returncode == 2, res_md.stderr
 assert "| Total evaluated | 2 |" in res_md.stdout, res_md.stdout
 assert "| Spec gap | 2 |" in res_md.stdout, res_md.stdout
 assert "## Per-File Summary" in res_md.stdout, res_md.stdout
@@ -1356,7 +1377,7 @@ res_txt = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "text", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", mf_a, mf_b
 ], capture_output=True, text=True)
-assert res_txt.returncode == 0, res_txt.stderr
+assert res_txt.returncode == 2, res_txt.stderr
 assert "Per-file summary:" in res_txt.stdout, res_txt.stdout
 assert "// tmt:ignore[infix-cmp-boundary@" in res_txt.stdout, res_txt.stdout
 
@@ -1366,7 +1387,7 @@ res_wb = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--write-baseline", base_v100, mf_a
 ], capture_output=True, text=True)
-assert res_wb.returncode == 0, res_wb.stderr
+assert res_wb.returncode == 2, res_wb.stderr
 res_v = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "text", "--verbose", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--baseline", base_v100, mf_a
@@ -1423,7 +1444,7 @@ res_pk_gen = subprocess.run([
     "--test-cmd", "sed -n \"10p\" \"$TMT_MUTANT_FILE\" | grep -q \"18ul\"",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
-assert res_pk_gen.returncode == 0, res_pk_gen.stderr
+assert res_pk_gen.returncode == 2, res_pk_gen.stderr
 with open(prior_l2_json, "w") as f:
     f.write(res_pk_gen.stdout)
 
@@ -1484,7 +1505,7 @@ res_sarif = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", special_rel
 ], cwd=ws_uri, capture_output=True, text=True)
-assert res_sarif.returncode == 0, res_sarif.stderr
+assert res_sarif.returncode == 2, res_sarif.stderr
 d_sarif = json.loads(res_sarif.stdout)
 sarif_uri = d_sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
 assert sarif_uri == "src/transfer%20%231.fst", sarif_uri
@@ -1494,12 +1515,12 @@ res_json_u = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", special_rel
 ], cwd=ws_uri, capture_output=True, text=True)
-assert res_json_u.returncode == 0, res_json_u.stderr
+assert res_json_u.returncode == 2, res_json_u.stderr
 res_txt_u = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "text", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", special_rel
 ], cwd=ws_uri, capture_output=True, text=True)
-assert res_txt_u.returncode == 0, res_txt_u.stderr
+assert res_txt_u.returncode == 2, res_txt_u.stderr
 m_id = re.search(r"\[(tmt-[0-9a-f]{16})\]", res_txt_u.stdout)
 assert m_id, f"missing full finding ID in text output: {res_txt_u.stdout}"
 res_exp = subprocess.run([
@@ -1517,7 +1538,7 @@ res_base_pk = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_base_pk.returncode == 0, res_base_pk.stderr
+assert res_base_pk.returncode == 2, res_base_pk.stderr
 d_base_pk = json.loads(res_base_pk.stdout)
 assert len(d_base_pk["results"]) == 2
 fresh_id = d_base_pk["results"][0]["id"]
@@ -1547,12 +1568,12 @@ res_cp1 = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_cp1.returncode == 0, res_cp1.stderr
+assert res_cp1.returncode == 2, res_cp1.stderr
 res_cp2 = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_cp2.returncode == 0, res_cp2.stderr
+assert res_cp2.returncode == 2, res_cp2.stderr
 d_cp2 = json.loads(res_cp2.stdout)
 assert d_cp2["summary"]["reusedFromCheckpoint"] == 2, d_cp2
 assert d_cp2.get("baselineSkipped") is True and d_cp2.get("baselineSkipReason") == "checkpoint", d_cp2
@@ -1562,7 +1583,7 @@ res_cp2_txt = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "text", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_cp2_txt.returncode == 0, res_cp2_txt.stderr
+assert res_cp2_txt.returncode == 2, res_cp2_txt.stderr
 assert "reused 2 from checkpoint" in res_cp2_txt.stdout and "baseline skipped (checkpoint)" in res_cp2_txt.stdout, res_cp2_txt.stdout
 
 # Adding -I changes checkpoint fingerprint so stale entries are NOT reused, and -I a -I b != -I aI:b
@@ -1578,13 +1599,13 @@ res_cp_inc = subprocess.run([
     "-I", inc_a, "-I", inc_b, "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--checkpoint", cp_inc_ab, "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_cp_inc.returncode == 0, res_cp_inc.stderr
+assert res_cp_inc.returncode == 2, res_cp_inc.stderr
 res_cp_inc_collide = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fake_ok_fstar,
     "-I", inc_ab, "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--checkpoint", cp_inc_ab, "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_cp_inc_collide.returncode == 0, res_cp_inc_collide.stderr
+assert res_cp_inc_collide.returncode == 2, res_cp_inc_collide.stderr
 d_cp_inc = json.loads(res_cp_inc_collide.stdout)
 assert d_cp_inc["summary"]["reusedFromCheckpoint"] == 0, d_cp_inc
 assert "baselineSkipped" not in d_cp_inc, d_cp_inc
@@ -1594,7 +1615,7 @@ res_mds = subprocess.run([
     bin_path, "analyze", "--quiet", "--markdown-summary", "--fstar", fake_ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_mds.returncode == 0, res_mds.stderr
+assert res_mds.returncode == 2, res_mds.stderr
 assert "<details>" in res_mds.stdout and "<summary>Findings (2)</summary>" in res_mds.stdout, res_mds.stdout
 assert "</details>" in res_mds.stdout, res_mds.stdout
 
@@ -1626,7 +1647,7 @@ res_cp_check = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", log_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_cp_check.returncode == 0, res_cp_check.stderr
+assert res_cp_check.returncode == 2, res_cp_check.stderr
 assert json.loads(res_cp_check.stdout)["summary"]["reusedFromCheckpoint"] == 2
 assert not os.path.exists(fstar_log), "checkpoint-only run must not invoke fstar"
 
@@ -1636,7 +1657,7 @@ res_samp = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--skip-killed-from", fresh_rep, "--checkpoint", cp_v110, "--sample-prior-killed", "1", "Demo.fst"
 ], cwd=ws_pk, capture_output=True, text=True)
-assert res_samp.returncode == 0, res_samp.stderr
+assert res_samp.returncode == 2, res_samp.stderr
 d_samp = json.loads(res_samp.stdout)
 assert d_samp["summary"]["skippedFromPriorReport"] == 1, d_samp
 assert d_samp["summary"]["sampledPriorKilled"] == 1, d_samp
@@ -1722,7 +1743,7 @@ os.chmod(l2_test, 0o755)
 
 cp_to = os.path.join(ws_to, "cp_v120.jsonl")
 
-# 2a. Default mode: Layer 2 timeout -> verdict=timeout, testTimedOut=true, summary.testTimeout=1, --fail-on-timeout exit 2
+# 2a. Default mode: Layer 2 timeout -> verdict=timeout, testTimedOut=true, summary.testTimeout=1, --fail-on-timeout exit 3
 res_def = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
     "-j", "1", "--timeout", "1", "--kill-grace", "0",
@@ -1730,7 +1751,7 @@ res_def = subprocess.run([
     "--test-cmd", f"sh {l2_test} \"$TMT_MUTANT_FILE\"",
     "--checkpoint", cp_to, "--fail-on-timeout", "Loop.fst"
 ], cwd=ws_to, capture_output=True, text=True)
-assert res_def.returncode == 2, (res_def.returncode, res_def.stderr)
+assert res_def.returncode == 3, (res_def.returncode, res_def.stderr)
 d_def = json.loads(res_def.stdout)
 assert d_def["summary"]["timeout"] == 1 and d_def["summary"]["testTimeout"] == 1, d_def
 assert d_def["results"][0]["verdict"] == "timeout" and d_def["results"][0].get("testTimedOut") is True, d_def["results"][0]
@@ -1745,7 +1766,7 @@ res_k = subprocess.run([
     "--test-timeout-as-killed", "--checkpoint", cp_to,
     "--fail-on-timeout", "--min-completion-rate", "100", "Loop.fst"
 ], cwd=ws_to, capture_output=True, text=True)
-assert res_k.returncode == 0, (res_k.returncode, res_k.stderr)
+assert res_k.returncode == 2, (res_k.returncode, res_k.stderr)
 d_k = json.loads(res_k.stdout)
 assert d_k["summary"]["timeout"] == 0 and d_k["summary"]["specGap"] == 1 and d_k["summary"]["testTimeout"] == 1, d_k
 assert d_k["results"][0]["verdict"] == "spec_gap" and d_k["results"][0]["testFailed"] is True and d_k["results"][0].get("testTimedOut") is True, d_k["results"][0]
@@ -1779,7 +1800,7 @@ res_l1 = subprocess.run([
     "--only-rule", "infix-cmp-boundary/v1",
     "--test-cmd", "true", "--test-timeout-as-killed", "--fail-on-timeout", "Loop.fst"
 ], cwd=ws_to, capture_output=True, text=True)
-assert res_l1.returncode == 2, (res_l1.returncode, res_l1.stderr)
+assert res_l1.returncode == 3, (res_l1.returncode, res_l1.stderr)
 d_l1 = json.loads(res_l1.stdout)
 assert d_l1["summary"]["timeout"] == 1 and "testTimeout" not in d_l1["summary"], d_l1
 assert d_l1["results"][0]["verdict"] == "timeout" and not d_l1["results"][0].get("testTimedOut"), d_l1["results"][0]
@@ -1818,7 +1839,7 @@ res_surv = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--test-cmd", "true", "Loop.fst"
 ], cwd=ws_to, capture_output=True, text=True)
-assert res_surv.returncode == 0, res_surv.stderr
+assert res_surv.returncode == 2, res_surv.stderr
 assert "SURVIVED" in res_surv.stdout and "// tmt:ignore[infix-cmp-boundary@" in res_surv.stdout, res_surv.stdout
 
 print("PASS: v0.12.0 cross-language dogfood CLI tests")
@@ -1845,7 +1866,7 @@ res_j = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "GuardDemo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_j.returncode == 0, res_j.stderr
+assert res_j.returncode == 2, res_j.stderr
 dj = json.loads(res_j.stdout)
 assert dj["capabilities"]["runner"] == "fstar-proof-only", dj["capabilities"]
 assert dj["capabilities"]["operandRecording"] is False
@@ -1858,7 +1879,7 @@ res_s = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", ok_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "GuardDemo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_s.returncode == 0, res_s.stderr
+assert res_s.returncode == 2, res_s.stderr
 ds = json.loads(res_s.stdout)
 sr = ds["runs"][0]["results"][0]
 assert sr["partialFingerprints"]["tmt/findingId/v1"] == fid, sr
@@ -1947,7 +1968,7 @@ res_sp_json = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--skip-killed-from", prior_file, "--sample-prior-killed", "1", "GuardDemo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_sp_json.returncode == 0, res_sp_json.stderr
+assert res_sp_json.returncode == 2, res_sp_json.stderr
 dsp = json.loads(res_sp_json.stdout)
 assert dsp["summary"]["sampledPriorKilled"] == 1, dsp["summary"]
 assert dsp["summary"]["sampledPriorDisagreed"] == 1, dsp["summary"]
@@ -1963,7 +1984,7 @@ res_sp_txt = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--skip-killed-from", prior_file, "--sample-prior-killed", "1", "GuardDemo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_sp_txt.returncode == 0, res_sp_txt.stderr
+assert res_sp_txt.returncode == 2, res_sp_txt.stderr
 assert "prior report: killed (proof_killed) (disagreed with current runner)" in res_sp_txt.stdout, res_sp_txt.stdout
 assert "1 sampled_prior_disagreed" in res_sp_txt.stdout, res_sp_txt.stdout
 
@@ -1983,7 +2004,7 @@ res_inf = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", crash_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--audit-ignores", "GuardIgn.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_inf.returncode == 1, (res_inf.returncode, res_inf.stderr)
+assert res_inf.returncode == 3, (res_inf.returncode, res_inf.stderr)
 dinf = json.loads(res_inf.stdout)
 assert dinf["evaluation"] == "incomplete" and dinf.get("incomplete") is True, dinf
 assert dinf["results"][0].get("infraError") is True, dinf["results"][0]
@@ -1994,7 +2015,7 @@ res_sp_inf = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--skip-killed-from", prior_file, "--sample-prior-killed", "1", "GuardDemo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_sp_inf.returncode == 1, (res_sp_inf.returncode, res_sp_inf.stderr)
+assert res_sp_inf.returncode == 3, (res_sp_inf.returncode, res_sp_inf.stderr)
 dsp_inf = json.loads(res_sp_inf.stdout)
 assert dsp_inf["evaluation"] == "incomplete"
 assert dsp_inf["results"][0].get("priorKilled", {}).get("verdict") == "proof_killed", dsp_inf["results"][0]
@@ -2006,7 +2027,7 @@ res_s_inf = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "sarif", "--fstar", crash_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "GuardDemo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_s_inf.returncode == 1, res_s_inf.stderr
+assert res_s_inf.returncode == 3, res_s_inf.stderr
 ds_inf = json.loads(res_s_inf.stdout)
 assert ds_inf["runs"][0]["invocations"][0]["executionSuccessful"] is False, ds_inf["runs"][0]["invocations"]
 
@@ -2078,7 +2099,7 @@ res_e1 = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--test-cmd", "true", "--checkpoint", cp_env, "--checkpoint-env", "TMT_TEST_STRICT", "Demo.fst"
 ], cwd=ws, env=env1, capture_output=True, text=True)
-assert res_e1.returncode == 0, res_e1.stderr
+assert res_e1.returncode == 2, res_e1.stderr
 assert env_secret not in open(cp_env).read(), "env value must not be stored in plaintext in checkpoint"
 
 # Same env -> reused
@@ -2087,7 +2108,7 @@ res_e2 = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--test-cmd", "true", "--checkpoint", cp_env, "--checkpoint-env", "TMT_TEST_STRICT", "Demo.fst"
 ], cwd=ws, env=env1, capture_output=True, text=True)
-assert res_e2.returncode == 0
+assert res_e2.returncode == 2
 assert json.loads(res_e2.stdout)["summary"]["reusedFromCheckpoint"] == 1
 
 # Changed env -> invalidated
@@ -2097,7 +2118,7 @@ res_e3 = subprocess.run([
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1",
     "--test-cmd", "true", "--checkpoint", cp_env, "--checkpoint-env", "TMT_TEST_STRICT", "Demo.fst"
 ], cwd=ws, env=env2, capture_output=True, text=True)
-assert res_e3.returncode == 0
+assert res_e3.returncode == 2
 assert json.loads(res_e3.stdout)["summary"]["reusedFromCheckpoint"] == 0
 
 # 3. Git --since with .gitattributes marking *.fst binary still extracts changed lines
@@ -2130,7 +2151,7 @@ res_bl_full = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fstar", ok_fstar,
     "-j", "1", "--mutators", "full", "--write-baseline", bl_narrow
 ], cwd=ws, capture_output=True, text=True)
-assert res_bl_full.returncode == 0, res_bl_full.stderr
+assert res_bl_full.returncode == 2, res_bl_full.stderr
 bl1 = json.load(open(bl_narrow))
 full_only_before = [f for f in bl1["findings"] if f["rule"] in ("cmp-negation/v1", "int-literal-zero/v1")]
 assert len(full_only_before) >= 1, bl1
@@ -2158,7 +2179,7 @@ res_jsonl = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "jsonl", "--fstar", ok_fstar,
     "-j", "1", "--mutators", "full", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_jsonl.returncode == 0, res_jsonl.stderr
+assert res_jsonl.returncode == 2, res_jsonl.stderr
 jlines = [l for l in res_jsonl.stdout.splitlines() if l.strip()]
 assert len(jlines) >= 2, jlines
 first_rec = json.loads(jlines[0])
@@ -2307,7 +2328,7 @@ os.chmod(fast_fstar, 0o755)
 res_j1 = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", slow_fstar, "-j", "1", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_j1.returncode == 0, res_j1.stderr
+assert res_j1.returncode == 2, res_j1.stderr
 m1 = re.search(r"with 1 worker\(s\) \(est\. ~([0-9]+\.[0-9]+)s\)\.\.\.", res_j1.stderr)
 assert m1, f"expected initial ETA in stderr, got: {res_j1.stderr}"
 eta1 = float(m1.group(1))
@@ -2316,7 +2337,7 @@ assert eta1 >= 0.5, (eta1, res_j1.stderr)
 res_j2 = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", slow_fstar, "-j", "2", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_j2.returncode == 0, res_j2.stderr
+assert res_j2.returncode == 2, res_j2.stderr
 m2 = re.search(r"with 2 worker\(s\) \(est\. ~([0-9]+\.[0-9]+)s\)\.\.\.", res_j2.stderr)
 assert m2, f"expected initial ETA with 2 workers in stderr, got: {res_j2.stderr}"
 eta2 = float(m2.group(1))
@@ -2326,7 +2347,7 @@ assert eta2 < eta1 * 0.75, (eta1, eta2, res_j1.stderr, res_j2.stderr)
 res_q = subprocess.run([
     bin_path, "analyze", "-q", "--format", "json", "--fstar", fast_fstar, "-j", "1", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_q.returncode == 0, res_q.stderr
+assert res_q.returncode == 2, res_q.stderr
 assert "est. ~" not in res_q.stderr and "Evaluating " not in res_q.stderr, res_q.stderr
 
 # 3. --cache-dir skips F* baseline, so no fabricated ETA is printed
@@ -2337,7 +2358,7 @@ with open(os.path.join(cache_dir, "Dep.fst.checked"), "wb") as checked:
 res_cd = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "--cache-dir", cache_dir, "-j", "1", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_cd.returncode == 0, res_cd.stderr
+assert res_cd.returncode == 2, res_cd.stderr
 assert "Evaluating " in res_cd.stderr and "est. ~" not in res_cd.stderr, res_cd.stderr
 
 # 4. Full checkpoint reuse (0 to run) omits ETA; --retest with Layer 2 --test-cmd shows L2-based ETA
@@ -2348,21 +2369,21 @@ res_cp1 = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
     "--checkpoint", cp_path, "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_cp1.returncode == 0, res_cp1.stderr
+assert res_cp1.returncode == 2, res_cp1.stderr
 assert "est. ~" in res_cp1.stderr, res_cp1.stderr
 
 res_cp2 = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
     "--checkpoint", cp_path, "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_cp2.returncode == 0, res_cp2.stderr
+assert res_cp2.returncode == 2, res_cp2.stderr
 assert "0 to run" in res_cp2.stderr and "est. ~" not in res_cp2.stderr, res_cp2.stderr
 
 res_retest = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", "/nonexistent/fstar_must_not_run", "-j", "1",
     "--checkpoint", cp_path, "--retest", "--test-cmd", "sleep 0.1", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_retest.returncode == 0, res_retest.stderr
+assert res_retest.returncode == 2, res_retest.stderr
 assert re.search(r"with 1 worker\(s\) \(est\. ~[0-9]+\.[0-9]+s\)\.\.\.", res_retest.stderr), res_retest.stderr
 
 # 4b. Normal proof + --test-cmd run displays min..max ETA range reflecting Layer 2 cost
@@ -2370,7 +2391,7 @@ res_l2_range = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
     "--test-cmd", "sleep 0.2", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_l2_range.returncode == 0, res_l2_range.stderr
+assert res_l2_range.returncode == 2, res_l2_range.stderr
 m_rng = re.search(r"with 1 worker\(s\) \(est\. ~([0-9]+\.[0-9]+)s\.\.([0-9]+\.[0-9]+)s\)\.\.\.", res_l2_range.stderr)
 assert m_rng, f"expected min..max ETA range with --test-cmd, got: {res_l2_range.stderr}"
 assert float(m_rng.group(2)) > float(m_rng.group(1)), (m_rng.groups(), res_l2_range.stderr)
@@ -2530,7 +2551,7 @@ res_a_l2 = subprocess.run([
     "--test-cmd", "test -f src/build/helper.txt",
     "-j", "1", "src/Other.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_a_l2.returncode == 0, (res_a_l2.returncode, res_a_l2.stderr, res_a_l2.stdout)
+assert res_a_l2.returncode == 2, (res_a_l2.returncode, res_a_l2.stderr, res_a_l2.stdout)
 d_a_l2 = json.loads(res_a_l2.stdout)
 assert d_a_l2["evaluation"] == "complete" and d_a_l2["summary"]["survived"] >= 1, d_a_l2
 
@@ -2543,7 +2564,7 @@ res_b1 = subprocess.run([
     "--test-cmd", "grep -q pass .fixtures/expected.txt",
     "--checkpoint", cp_file, "-j", "1", "src/Other.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_b1.returncode == 0, res_b1.stderr
+assert res_b1.returncode == 2, res_b1.stderr
 d_b1 = json.loads(res_b1.stdout)
 assert d_b1["summary"]["survived"] >= 1, d_b1
 
@@ -2554,7 +2575,7 @@ res_b2 = subprocess.run([
     "--test-cmd", "grep -q pass .fixtures/expected.txt",
     "--checkpoint", cp_file, "-j", "1", "src/Other.fst"
 ], cwd=ws, capture_output=True, text=True)
-assert res_b2.returncode == 0, res_b2.stderr
+assert res_b2.returncode == 2, res_b2.stderr
 assert "from a different context" in res_b2.stderr, res_b2.stderr
 
 # E: POSIX literal --exclude with ? or backslash must not exclude distinct files
@@ -2623,7 +2644,7 @@ if os.name != "nt":
         "--c-file", probe_tu2, "--c-test-cmd", probe_bin,
         "-j", "1", "src/Other.fst", "src/build/Logic.fst"
     ], cwd=ws, capture_output=True, text=True)
-    assert res_i.returncode == 0, res_i.stderr
+    assert res_i.returncode == 2, res_i.stderr
     d_i = json.loads(res_i.stdout)
     assert d_i.get("traceBaselineFailed") is True, d_i
     assert "recovered 2 trace site(s)" in d_i.get("traceWarning", ""), d_i
@@ -2643,7 +2664,7 @@ if os.name != "nt":
         "--checkpoint", cp_partial,
         "-j", "1", "src/Other.fst", "src/build/Logic.fst"
     ], cwd=ws, capture_output=True, text=True)
-    assert res_i2.returncode == 0, res_i2.stderr
+    assert res_i2.returncode == 2, res_i2.stderr
     d_i2 = json.loads(res_i2.stdout)
     assert d_i2.get("traceBaselineFailed") is True, d_i2
     assert "incomplete trace" in d_i2.get("traceWarning", ""), d_i2

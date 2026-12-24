@@ -7,17 +7,25 @@
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
+/* UCRT stat() follows symlinks and returns ENOENT for a broken symlink;
+ * GetFileAttributesA() inspects the link entry itself without following it. */
+#define TMT_PATH_ABSENT(p, st_var) \
+  (GetFileAttributesA(p) == INVALID_FILE_ATTRIBUTES && \
+   (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND) && \
+   stat((p), &(st_var)) != 0 && errno == ENOENT)
 #else
-#include <errno.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#define TMT_PATH_ABSENT(p, st_var) (lstat((p), &(st_var)) != 0 && errno == ENOENT)
 
 static void handle_interrupt_signal(int sig) {
   g_tmt_interrupted = sig;
@@ -396,6 +404,7 @@ typedef struct {
   size_t baseline_mismatched;
   double start_ms;
   bool any_infra_error;
+  bool checkpoint_write_failed;
   CRITICAL_SECTION lock;
 } win_pool_ctx;
 
@@ -456,8 +465,13 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
               p->mutants[idx].finding_id, p->mutants[idx].file, p->mutants[idx].cand.edit.line,
               tr.detail[0] ? tr.detail : "unknown error");
     } else if (!pk && (!prev || retest_l2) && p->allow_checkpoint_write && p->config->checkpoint_path[0]) {
-      tmt_checkpoint_append_ex(p->config->checkpoint_path, p->ctx_hex, p->proof_ctx_hex,
-                               &p->results->items[idx]);
+      if (!tmt_checkpoint_append_ex(p->config->checkpoint_path, p->ctx_hex, p->proof_ctx_hex,
+                                    &p->results->items[idx])) {
+        if (!p->checkpoint_write_failed) {
+          fprintf(stderr, "\nerror: failed to write checkpoint '%s'\n", p->config->checkpoint_path);
+        }
+        p->checkpoint_write_failed = true;
+      }
     }
     apply_baseline_guard(p->baseline_entries, p->baseline_count, &p->results->items[idx],
                          &p->baseline_mismatched, p->config->quiet);
@@ -519,7 +533,7 @@ static bool flush_stdout_checked(void) {
 }
 
 static void add_gate_reason(tmt_report_meta *meta, const char *reason) {
-  if (!meta || !reason || !reason[0] || meta->gate_reason_count >= 6) return;
+  if (!meta || !reason || !reason[0] || meta->gate_reason_count >= TMT_MAX_GATE_REASONS) return;
   snprintf(meta->gate_reasons[meta->gate_reason_count++], 96, "%s", reason);
 }
 
@@ -533,12 +547,15 @@ static void apply_wt_diff_to_meta(const tmt_wt_diff_report *wt_diff, tmt_report_
   }
 }
 
+/* A NULL stage means that the --baseline file could not be read. */
 static void emit_baseline_failure_report(const tmt_config *cfg,
                                          const char *stage,
                                          const char *err_msg,
                                          const tmt_baseline_timing *timings,
                                          size_t timing_count,
                                          size_t mutant_count,
+                                         bool checkpoint_read_failed,
+                                         bool checkpoint_write_failed,
                                          const tmt_wt_snapshot *wt_snap) {
   tmt_wt_diff_report wt_diff;
   memset(&wt_diff, 0, sizeof(wt_diff));
@@ -565,20 +582,28 @@ static void emit_baseline_failure_report(const tmt_config *cfg,
     meta.check_dependents = cfg->check_dependents;
     meta.incomplete = true;
     meta.unevaluated_count = mutant_count;
-    meta.baseline_failed = true;
-    snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "%s", stage ? stage : "unknown");
+    meta.baseline_failed = stage != NULL;
+    snprintf(meta.baseline_stage, sizeof(meta.baseline_stage), "%s", stage ? stage : "");
     snprintf(meta.baseline_error, sizeof(meta.baseline_error), "%s", err_msg ? err_msg : "baseline failed");
     meta.baseline_timings = timings;
     meta.baseline_timing_count = timing_count;
     meta.has_gate = true;
     meta.gate_passed = false;
-    meta.gate_exit_code = 1;
+    uint32_t signal_number = 0;
+#ifndef _WIN32
+    signal_number = (uint32_t)g_tmt_interrupted;
+#endif
+    meta.gate_exit_code = (int)TmtPulseTypes_exit_code(signal_number, true, false, false);
     meta.gate_fail_on_gaps = cfg->fail_on_gaps;
     meta.gate_fail_on_spec_gaps = cfg->fail_on_spec_gaps;
     meta.gate_fail_on_timeout = cfg->fail_on_timeout;
     meta.gate_has_min_completion_rate = cfg->has_min_completion_rate;
     meta.gate_min_completion_rate = cfg->min_completion_rate;
-    add_gate_reason(&meta, "baseline_failed");
+    if (signal_number != 0) add_gate_reason(&meta, "interrupted");
+    add_gate_reason(&meta, stage ? "baseline_failed" : "baseline_read_failed");
+    if (checkpoint_read_failed) add_gate_reason(&meta, "checkpoint_read_failed");
+    if (checkpoint_write_failed) add_gate_reason(&meta, "checkpoint_write_failed");
+    if (!stage && mutant_count > 0) add_gate_reason(&meta, "unevaluated");
     apply_wt_diff_to_meta(&wt_diff, &meta);
     ignore_sigpipe_for_output();
     tmt_report_emit_ex(cfg, &empty_res, &meta, stdout);
@@ -595,15 +620,14 @@ int main(int argc, char **argv) {
 #define cfg (*cfg_ptr)
   tmt_config_init(&cfg);
   if (!tmt_argv_has_no_config(argc, argv)) {
-    if (tmt_file_exists("targeted-mutation-fstar.json")) {
-      tmt_config_load_project_file(&cfg, "targeted-mutation-fstar.json");
-    } else if (tmt_file_exists("targeted-mutation-pulse.json")) {
-      tmt_config_load_project_file(&cfg, "targeted-mutation-pulse.json");
-    }
-    if (cfg.config_load_failed) {
-      fprintf(stderr, "error: %s\n", cfg.config_load_error[0] ? cfg.config_load_error : "invalid project configuration");
-      free(cfg_ptr);
-      return 1;
+    static const char *const config_names[] = { "targeted-mutation-fstar.json", "targeted-mutation-pulse.json" };
+    for (size_t i = 0; i < sizeof(config_names) / sizeof(config_names[0]); i++) {
+      /* Only an absent file falls through. The loader reports a directory, a dangling
+         link, or a file that cannot be examined. */
+      struct stat st;
+      if (TMT_PATH_ABSENT(config_names[i], st)) continue;
+      tmt_config_load_project_file(&cfg, config_names[i]);
+      break;
     }
   }
 
@@ -632,6 +656,12 @@ int main(int argc, char **argv) {
     bool ok = flush_stdout_checked();
     free(cfg_ptr);
     return ok ? 0 : 1;
+  }
+  /* --help, --version, and --list-rules stay available with a broken project config. */
+  if (cfg.config_load_failed) {
+    fprintf(stderr, "error: %s (pass --no-config to ignore the project config)\n", cfg.config_load_error);
+    free(cfg_ptr);
+    return 1;
   }
   tmt_config_autodiscover(&cfg);
 
@@ -1337,6 +1367,11 @@ int main(int argc, char **argv) {
   char ctx_hex[32];
   snprintf(ctx_hex, sizeof(ctx_hex), "%016llx", (unsigned long long)ch);
 
+  /* Only an absent checkpoint is new. The loader rejects a directory, a dangling link, a FIFO,
+     or a path that cannot be examined. */
+  struct stat checkpoint_st;
+  const bool checkpoint_exists = cfg.checkpoint_path[0] &&
+                                 !TMT_PATH_ABSENT(cfg.checkpoint_path, checkpoint_st);
   if (cfg.report_only) {
     if (!cfg.checkpoint_path[0]) {
       fprintf(stderr, "error: --report-only requires --checkpoint FILE\n");
@@ -1345,7 +1380,7 @@ int main(int argc, char **argv) {
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       return 1;
     }
-    if (!tmt_file_exists(cfg.checkpoint_path)) {
+    if (!checkpoint_exists) {
       fprintf(stderr, "error: checkpoint file '%s' does not exist for --report-only\n", cfg.checkpoint_path);
       free(prior_killed.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
@@ -1355,11 +1390,19 @@ int main(int argc, char **argv) {
   }
 
   tmt_result_list checkpoint_done = {0};
-  size_t checkpoint_mismatched = 0;
+  size_t checkpoint_mismatched = 0, checkpoint_damaged = 0;
+  bool checkpoint_read_failed = false, checkpoint_write_failed = false;
   bool reuse_proof_only = !cfg.report_only && cfg.retest && !cfg.proof_only && (cfg.test_cmd[0] || cfg.c_test_cmd[0]);
-  if (cfg.checkpoint_path[0] && tmt_file_exists(cfg.checkpoint_path)) {
-    tmt_checkpoint_load_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, reuse_proof_only,
-                           &checkpoint_done, &checkpoint_mismatched);
+  if (checkpoint_exists) {
+    if (!tmt_checkpoint_load_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, reuse_proof_only,
+                                &checkpoint_done, &checkpoint_mismatched, &checkpoint_damaged, NULL)) {
+      fprintf(stderr, "error: failed to read checkpoint '%s'\n", cfg.checkpoint_path);
+      checkpoint_read_failed = true;
+    }
+    if (checkpoint_damaged > 0 && !cfg.quiet) {
+      fprintf(stderr, "warning: ignored %zu damaged record(s) in checkpoint '%s'\n",
+              checkpoint_damaged, cfg.checkpoint_path);
+    }
     if (checkpoint_mismatched > 0) {
       if (cfg.checkpoint_reset_on_mismatch && !cfg.report_only) {
         if (!cfg.quiet) {
@@ -1368,9 +1411,7 @@ int main(int argc, char **argv) {
         }
         if (!tmt_checkpoint_reset_stale(cfg.checkpoint_path, ctx_hex)) {
           fprintf(stderr, "error: failed to reset checkpoint '%s'\n", cfg.checkpoint_path);
-          free(prior_killed.items);
-          free(checkpoint_done.items);
-          return 1;
+          checkpoint_write_failed = true;
         }
       } else if (!cfg.quiet) {
         fprintf(stderr, "warning: skipped %zu checkpoint entries from a different context "
@@ -1457,14 +1498,12 @@ int main(int argc, char **argv) {
   bool has_l2_baseline = false;
   double l2_base_sec = 0.0;
   bool baseline_interrupted = false;
+  const char *failed_stage = NULL;
+  bool baseline_read_failed = false;
   if (remaining_proof_trials > 0) {
     if (!tmt_check_executable_available(cfg.fstar_exe, err, sizeof(err))) {
-      emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
-      tmt_wt_snapshot_free(&wt_snap);
-      free(planned_proof_per_file);
-      free(base_timings);
-      tmt_rm_rf(scratch_dir);
-      return 1;
+      failed_stage = "fstar";
+      goto failed_run;
     }
 
     if (cfg.cache_dir[0]) {
@@ -1475,12 +1514,8 @@ int main(int argc, char **argv) {
         } else {
           snprintf(err, sizeof(err), "--cache-dir '%s' does not exist or is not a directory", cfg.cache_dir);
         }
-        emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
-        tmt_wt_snapshot_free(&wt_snap);
-        free(planned_proof_per_file);
-        free(base_timings);
-        tmt_rm_rf(scratch_dir);
-        return 1;
+        failed_stage = "fstar";
+        goto failed_run;
       }
       if (!cfg.quiet) {
         fprintf(stderr, "Reusing F* cache '%s', skipping F* baseline verification, timing and timeout auto-scaling. ",
@@ -1519,13 +1554,8 @@ int main(int argc, char **argv) {
             tmt_run_after_abnormal_exit(&cfg, "baseline",
                                         base_abnormal_kind == 1 ? "timeout" : "signal");
           }
-          emit_baseline_failure_report(&cfg, "fstar", err, base_timings, base_timing_count, mutant_count, &wt_snap);
-          free(planned_proof_per_file);
-          free(base_timings);
-          tmt_wt_snapshot_free(&wt_snap);
-          tmt_dep_graph_free(&dep_graph);
-          tmt_rm_rf(scratch_dir);
-          return 1;
+          failed_stage = "fstar";
+          goto failed_run;
         }
       }
       if (!baseline_interrupted) {
@@ -1557,13 +1587,8 @@ int main(int argc, char **argv) {
             tmt_run_after_abnormal_exit(&cfg, "baseline-dep-graph",
                                         dep_abnormal_kind == 1 ? "timeout" : "signal");
           }
-          emit_baseline_failure_report(&cfg, "dep-graph", err, base_timings, base_timing_count, mutant_count, &wt_snap);
-          free(planned_proof_per_file);
-          free(base_timings);
-          tmt_wt_snapshot_free(&wt_snap);
-          tmt_dep_graph_free(&dep_graph);
-          tmt_rm_rf(scratch_dir);
-          return 1;
+          failed_stage = "dep-graph";
+          goto failed_run;
         }
       }
       if (!baseline_interrupted && !cfg.quiet) {
@@ -1612,13 +1637,8 @@ int main(int argc, char **argv) {
                                      l2_abnormal_kind == 1 ? "timeout" :
                                      (l2_abnormal_kind == 2 ? "signal" : "failed"));
         }
-        emit_baseline_failure_report(&cfg, "test-cmd", err, base_timings, base_timing_count, mutant_count, &wt_snap);
-        free(planned_proof_per_file);
-        free(base_timings);
-        tmt_wt_snapshot_free(&wt_snap);
-        tmt_dep_graph_free(&dep_graph);
-        tmt_rm_rf(scratch_dir);
-        return 1;
+        failed_stage = "test-cmd";
+        goto failed_run;
       }
     }
     if (base_timings && base_timing_count < TMT_MAX_FILES + 2 && l2_timing.file[0]) {
@@ -1712,20 +1732,18 @@ int main(int argc, char **argv) {
 
   tmt_baseline_entry *baseline_entries = (tmt_baseline_entry *)calloc(4096, sizeof(tmt_baseline_entry));
   size_t baseline_count = 0;
-  if (cfg.baseline_in[0] && tmt_file_exists(cfg.baseline_in)) {
-    if (!baseline_entries || !tmt_baseline_load(cfg.baseline_in, baseline_entries, &baseline_count, 4096)) {
-      fprintf(stderr, "error: failed to load baseline file '%s' (exceeded 4096 entries or unreadable)\n",
-              cfg.baseline_in);
+  /* As with the checkpoint, only an absent file is new. Opening a FIFO would block. */
+  struct stat baseline_st;
+  if (cfg.baseline_in[0] && !TMT_PATH_ABSENT(cfg.baseline_in, baseline_st)) {
+    if (!baseline_entries || !tmt_file_exists(cfg.baseline_in) ||
+        !tmt_baseline_load(cfg.baseline_in, baseline_entries, &baseline_count, 4096)) {
+      snprintf(err, sizeof(err), "failed to load baseline file '%.400s' (not a regular file, unreadable, or exceeded 4096 entries)",
+               cfg.baseline_in);
+      baseline_read_failed = true;
       tmt_baseline_free(baseline_entries, baseline_count);
       free(baseline_entries);
       free(trace_entries);
-      tmt_wt_snapshot_free(&wt_snap);
-      tmt_dep_graph_free(&dep_graph);
-      if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
-      for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
-      free(files); free(loaded); free(mutants); free(mutant_file_idx);
-      free(checkpoint_done.items); free(prior_killed.items); free(sampled_prior); free(cfg_ptr);
-      return 1;
+      goto failed_run;
     }
   }
 
@@ -1733,9 +1751,10 @@ int main(int argc, char **argv) {
   results.items = (tmt_trial_result *)calloc(mutant_count ? mutant_count : 1, sizeof(tmt_trial_result));
   if (!results.items) {
     fprintf(stderr, "error: out of memory allocating results\n");
-    tmt_wt_snapshot_free(&wt_snap);
-    tmt_rm_rf(scratch_dir);
-    return 1;
+    tmt_baseline_free(baseline_entries, baseline_count);
+    free(baseline_entries);
+    free(trace_entries);
+    goto failed_run;
   }
   results.count = mutant_count;
   results.capacity = mutant_count;
@@ -1745,7 +1764,7 @@ int main(int argc, char **argv) {
   }
 
   uint32_t workers = cfg.concurrency > 0 ? cfg.concurrency : 1;
-  if (workers > mutant_count && mutant_count > 0) workers = (uint32_t)mutant_count;
+  if (workers > mutant_count) workers = mutant_count > 0 ? (uint32_t)mutant_count : 1;
   if (workers > 1 && cfg.after_failed_trial[0] && !cfg.proof_only && cfg.test_cmd[0]) {
     workers = 1;
     if (!cfg.quiet) {
@@ -1898,7 +1917,12 @@ int main(int argc, char **argv) {
                     mutants[i].finding_id, mutants[i].file, mutants[i].cand.edit.line,
                     results.items[i].detail[0] ? results.items[i].detail : "unknown error");
           } else if (allow_checkpoint_write && cfg.checkpoint_path[0]) {
-            tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[i]);
+            if (!tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[i])) {
+              if (!checkpoint_write_failed) {
+                fprintf(stderr, "\nerror: failed to write checkpoint '%s'\n", cfg.checkpoint_path);
+              }
+              checkpoint_write_failed = true;
+            }
           }
         }
         evaluated_count++;
@@ -1956,6 +1980,7 @@ int main(int argc, char **argv) {
       free(threads);
       free(wargs);
       any_infra_error = pool.any_infra_error;
+      if (pool.checkpoint_write_failed) checkpoint_write_failed = true;
       evaluated_count = pool.evaluated_count;
       report_meta.checkpoint_reused += pool.checkpoint_reused;
       report_meta.sampled_prior_killed += pool.sampled_prior_killed;
@@ -2085,7 +2110,12 @@ int main(int argc, char **argv) {
                             tr.detail[0] ? tr.detail : "unknown error");
                   }
                   if (!results.items[idx].infra_error && allow_checkpoint_write && cfg.checkpoint_path[0]) {
-                    tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx]);
+                    if (!tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx])) {
+                      if (!checkpoint_write_failed) {
+                        fprintf(stderr, "\nerror: failed to write checkpoint '%s'\n", cfg.checkpoint_path);
+                      }
+                      checkpoint_write_failed = true;
+                    }
                   }
                   apply_baseline_guard(baseline_entries, baseline_count, &results.items[idx],
                                        &report_meta.baseline_mismatched, cfg.quiet);
@@ -2204,6 +2234,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  bool baseline_write_failed = false;
   if (interrupted_sig != 0) {
     fprintf(stderr, "warning: interrupted by signal %d; emitting partial report (%zu/%zu evaluated, %zu unevaluated)\n",
             interrupted_sig, evaluated_count, mutant_count, report_meta.unevaluated_count);
@@ -2224,7 +2255,7 @@ int main(int argc, char **argv) {
     if (!tmt_baseline_save_scoped(cfg.baseline_out, &results, baseline_entries, baseline_count,
                                   merge_out_of_scope, preserve_full_only, &preserved, &removed)) {
       fprintf(stderr, "error: failed to write baseline file '%s'\n", cfg.baseline_out);
-      any_infra_error = true;
+      baseline_write_failed = true;
     } else if (!cfg.quiet && (preserved > 0 || removed > 0)) {
       fprintf(stderr, "Baseline '%s' updated (preserved %zu out-of-scope, removed %zu)\n",
               cfg.baseline_out, preserved, removed);
@@ -2259,78 +2290,86 @@ int main(int argc, char **argv) {
   }
 #endif
 
-  if (any_infra_error || (!cfg.report_only && evaluated_count != mutant_count)) {
-    report_meta.incomplete = true;
-  }
-
-  int exit_code = 0;
   report_meta.has_gate = true;
   report_meta.gate_fail_on_gaps = cfg.fail_on_gaps;
   report_meta.gate_fail_on_spec_gaps = cfg.fail_on_spec_gaps;
   report_meta.gate_fail_on_timeout = cfg.fail_on_timeout;
   report_meta.gate_has_min_completion_rate = cfg.has_min_completion_rate;
   report_meta.gate_min_completion_rate = cfg.min_completion_rate;
-  if (interrupted_sig != 0) {
-    exit_code = 128 + interrupted_sig;
-    add_gate_reason(&report_meta, "interrupted");
-  } else if (any_infra_error || (!cfg.report_only && evaluated_count != mutant_count)) {
+
+  size_t active_trials = 0, incomplete_trials = 0, unevaluated_trials = 0;
+  bool hit_timeout = false, hit_spec_gap = false, hit_gap = false;
+  for (size_t i = 0; i < results.count; i++) {
+    if (results.items[i].unevaluated) {
+      if (!results.items[i].mutant.cand.ignored || cfg.audit_ignores) {
+        active_trials++;
+        incomplete_trials++;
+        unevaluated_trials++;
+      }
+      continue;
+    }
+    if (results.items[i].infra_error) {
+      /* The verdict of a failed trial says nothing about the mutant. */
+      active_trials++;
+      incomplete_trials++;
+      continue;
+    }
+    uint8_t v = results.items[i].verdict;
+    bool suppressed = results.items[i].suppressed_by_baseline;
+    if (v != TmtPulseTypes_verdict_ignored) active_trials++;
+    if (v == TmtPulseTypes_verdict_timeout) {
+      incomplete_trials++;
+      if (cfg.fail_on_timeout) hit_timeout = true;
+    }
+    if (TmtPulseTypes_gap_fails_gate(v, suppressed, cfg.fail_on_gaps, false)) hit_gap = true;
+    if (TmtPulseTypes_gap_fails_gate(v, suppressed, false, cfg.fail_on_spec_gaps)) hit_spec_gap = true;
+  }
+  const bool hit_unevaluated = unevaluated_trials > 0 ||
+                               (!any_infra_error && !cfg.report_only && evaluated_count != mutant_count);
+  const size_t completed_ok = active_trials - incomplete_trials;
+  const bool below_rate = cfg.has_min_completion_rate && active_trials > 0 &&
+                          completed_ok * 100 < active_trials * (size_t)cfg.min_completion_rate;
+
+  /* Every failing condition is listed. exit_code alone decides which one wins. */
+  if (interrupted_sig != 0) add_gate_reason(&report_meta, "interrupted");
+  if (baseline_write_failed) add_gate_reason(&report_meta, "baseline_write_failed");
+  if (checkpoint_read_failed) add_gate_reason(&report_meta, "checkpoint_read_failed");
+  if (checkpoint_write_failed) add_gate_reason(&report_meta, "checkpoint_write_failed");
+  if (any_infra_error) add_gate_reason(&report_meta, "infra_error");
+  if (hit_unevaluated) add_gate_reason(&report_meta, "unevaluated");
+  if (hit_gap) add_gate_reason(&report_meta, "unsuppressed_gaps");
+  if (hit_spec_gap) add_gate_reason(&report_meta, "unsuppressed_spec_gaps");
+  if (hit_timeout) add_gate_reason(&report_meta, "timeout");
+  if (below_rate) add_gate_reason(&report_meta, "min_completion_rate");
+  if (any_infra_error) {
     fprintf(stderr, "error: %zu/%zu mutant(s) completed with infrastructure errors\n",
             evaluated_count, mutant_count);
-    exit_code = 1;
-    add_gate_reason(&report_meta, "infra_error");
-  } else {
-    size_t active_trials = 0, incomplete_trials = 0;
-    bool hit_timeout = false, hit_spec_gap = false, hit_gap = false;
-    for (size_t i = 0; i < results.count; i++) {
-      if (results.items[i].unevaluated) {
-        if (!results.items[i].mutant.cand.ignored || cfg.audit_ignores) {
-          active_trials++;
-          incomplete_trials++;
-        }
-        continue;
-      }
-      uint8_t v = results.items[i].verdict;
-      if (v != 8) active_trials++;
-      if (v == 7) {
-        incomplete_trials++;
-        if (cfg.fail_on_timeout) { exit_code = 2; hit_timeout = true; }
-      }
-      if (results.items[i].suppressed_by_baseline) continue;
-      if (cfg.fail_on_spec_gaps && v == 2) { exit_code = 2; hit_spec_gap = true; }
-      if (cfg.fail_on_gaps && (v == 2 || v == 3 || v == 4 || v == 5)) { exit_code = 2; hit_gap = true; }
-    }
-    if (hit_gap) add_gate_reason(&report_meta, "unsuppressed_gaps");
-    if (hit_spec_gap) add_gate_reason(&report_meta, "unsuppressed_spec_gaps");
-    if (hit_timeout) add_gate_reason(&report_meta, "timeout");
-    if (cfg.has_min_completion_rate && active_trials > 0) {
-      size_t completed_ok = active_trials - incomplete_trials;
-      if (completed_ok * 100 < active_trials * (size_t)cfg.min_completion_rate) {
-        fprintf(stderr, "error: completion rate %zu/%zu (%.1f%%) is below --min-completion-rate %u%%\n",
-                completed_ok, active_trials,
-                (double)completed_ok * 100.0 / (double)active_trials,
-                cfg.min_completion_rate);
-        exit_code = 2;
-        add_gate_reason(&report_meta, "min_completion_rate");
-      }
-    }
   }
+  if (hit_unevaluated && interrupted_sig == 0) {
+    fprintf(stderr, "error: %zu/%zu mutant(s) were not evaluated\n", unevaluated_trials, mutant_count);
+  }
+  if (below_rate) {
+    fprintf(stderr, "error: completion rate %zu/%zu (%.1f%%) is below --min-completion-rate %u%%\n",
+            completed_ok, active_trials,
+            (double)completed_ok * 100.0 / (double)active_trials,
+            cfg.min_completion_rate);
+  }
+
+  bool tool_error = baseline_write_failed || checkpoint_read_failed || checkpoint_write_failed;
+  const bool incomplete = any_infra_error || hit_unevaluated || hit_timeout || below_rate;
+  const bool gap_found = hit_gap || hit_spec_gap;
+  if (incomplete) report_meta.incomplete = true;
+  const int exit_code = (int)TmtPulseTypes_exit_code((uint32_t)interrupted_sig, tool_error, incomplete, gap_found);
   report_meta.gate_passed = (exit_code == 0);
   report_meta.gate_exit_code = exit_code;
 
   ignore_sigpipe_for_output();
   tmt_report_emit_ex(&cfg, &results, &report_meta, stdout);
-  if (!flush_stdout_checked() && interrupted_sig == 0) {
-    exit_code = 1;
-  }
+  if (!flush_stdout_checked()) tool_error = true;
 
   tmt_wt_snapshot_free(&wt_snap);
   tmt_dep_graph_free(&dep_graph);
   if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
-#ifndef _WIN32
-  if (interrupted_sig == 0 && g_tmt_interrupted != 0) {
-    exit_code = 128 + (int)g_tmt_interrupted;
-  }
-#endif
   for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
   free(files);
   free(loaded);
@@ -2344,5 +2383,36 @@ int main(int argc, char **argv) {
   free(prior_killed.items);
   free(sampled_prior);
   free(cfg_ptr);
-  return exit_code;
+  /* Last, so that a signal during the cleanup still takes precedence. */
+#ifndef _WIN32
+  if (interrupted_sig == 0) interrupted_sig = (int)g_tmt_interrupted;
+#endif
+  return (int)TmtPulseTypes_exit_code((uint32_t)interrupted_sig, tool_error, incomplete, gap_found);
+
+failed_run:
+  /* Failures after the signal handlers are installed end here, so that a signal during a
+     hook, the report, or the cleanup still takes precedence over exit code 1. */
+  if (failed_stage || baseline_read_failed) {
+    emit_baseline_failure_report(&cfg, failed_stage, err, base_timings, base_timing_count, mutant_count,
+                                 checkpoint_read_failed, checkpoint_write_failed, &wt_snap);
+  }
+  tmt_wt_snapshot_free(&wt_snap);
+  tmt_dep_graph_free(&dep_graph);
+  if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
+  free(planned_proof_per_file);
+  free(base_timings);
+  for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
+  free(files);
+  free(loaded);
+  free(mutants);
+  free(mutant_file_idx);
+  free(checkpoint_done.items);
+  free(prior_killed.items);
+  free(sampled_prior);
+  free(cfg_ptr);
+  uint32_t failure_signal = 0;
+#ifndef _WIN32
+  failure_signal = (uint32_t)g_tmt_interrupted;
+#endif
+  return (int)TmtPulseTypes_exit_code(failure_signal, true, false, false);
 }

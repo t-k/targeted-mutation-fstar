@@ -101,7 +101,7 @@ def check_windows_test_mode(binary):
                     "proof space"]
             res = subprocess.run(args, cwd=root, capture_output=True, text=True,
                                  env=dict(os.environ, CHECK_MODE=mode))
-            assert res.returncode == 0, (mode, hex(res.returncode & 0xffffffff), res.stderr, res.stdout)
+            assert res.returncode == 2, (mode, hex(res.returncode & 0xffffffff), res.stderr, res.stdout)
             report = json.loads(res.stdout)
             assert report["summary"]["specGapKilledByTest"] == 2, report
 
@@ -178,7 +178,7 @@ def check_baseline_and_rec(binary):
             log.unlink(missing_ok=True)
             res = subprocess.run(args + flags, cwd=root, capture_output=True, text=True)
             report = json.loads(res.stdout)
-            assert res.returncode == 0 and report["results"], res.stderr
+            assert res.returncode == 2 and report["results"], res.stderr
             assert "Baseline F* [1/1] Rec.fst" in res.stderr
             calls = log.read_text().splitlines()
             baseline = next(line for line in calls if "--cache_checked_modules" in line)
@@ -256,7 +256,7 @@ def check_test_mode(binary, mode, source, via, mention):
                 str(fstar), "--test-cmd", cmd, "-j", "2", "--only-rule",
                 "mach-cmp-boundary/v1", rel]
         res = subprocess.run(args + flags, cwd=root, capture_output=True, text=True)
-        assert res.returncode == 0, res.stderr
+        assert res.returncode == 2, res.stderr
         report = json.loads(res.stdout)
         assert report["summary"]["specGapKilledByTest"] == 1, report
         expected = ("mutant-file" if mention == "yes" else "isolated") if mode == "auto" else mode
@@ -370,7 +370,7 @@ def check_test_sanity(binary):
         for cmd, passed in [("true", False),
                             ('[ "$TMT_MUTANT_REL" = Sanity.fst ] && ! grep -q "^let =$" "$TMT_MUTANT_FILE"', True)]:
             res = subprocess.run(args + [cmd, "Aaa.fst", "Sanity.fst"], cwd=root, capture_output=True, text=True)
-            assert res.returncode == (0 if passed else 1), res.stderr
+            assert res.returncode == (2 if passed else 1), res.stderr
             report = json.loads(res.stdout)
             if passed:
                 assert hook_log.read_text() == "sanity-check-test-cmd:failed\n"
@@ -472,7 +472,7 @@ grep -Fxq 'let check = b && f (x,y)' "$file" || grep -Fxq 'let check = b && not 
 """)
     oracle.chmod(0o755)
     source.write_text("module BoolRhs\nlet check = b && f (x,y)\n")
-    analyze = [args[0], "analyze", "--proof-only", "--fstar", str(oracle), "-j1", *args[2:]]
+    analyze = [args[0], "analyze", "--no-fail-on-gaps", "--proof-only", "--fstar", str(oracle), "-j1", *args[2:]]
     result = json.loads(subprocess.check_output(analyze, cwd=tmp))["results"][0]
     assert result["verdict"] == "spec_gap", result
     sarif = json.loads(subprocess.check_output(analyze[:-2] + ["sarif", source.name], cwd=tmp))

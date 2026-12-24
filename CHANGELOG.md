@@ -2,6 +2,39 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.22.0] - 2026-12-24
+
+### Changed
+
+- **Breaking:** `analyze` exits with code 2 when unsuppressed gaps remain, without `--fail-on-gaps`. Pass the new `--no-fail-on-gaps` or set `"failOnGaps": false` to keep exit code 0, for example when recording a first baseline.
+- **Breaking:** Incomplete runs exit with code 3. This covers verifier crashes and other trials that could not be evaluated (previously 1), `--fail-on-timeout` and `--min-completion-rate` failures (previously 2), and `--report-only` with missing checkpoint entries (previously 0). Precedence is 128+signal, 1, 3, 2, 0.
+- **Breaking:** The project configuration is validated strictly. Malformed JSON, unknown or repeated keys, wrong types, out-of-range numbers, empty list entries, and values or lists that exceed their limits stop the run with exit code 1. Previously they were ignored, truncated, or replaced with defaults.
+- **Breaking:** `--timeout`, `--z3rlimit`, `-j`, `--concurrency`, and `--shard` reject anything but a decimal integer in range with exit code 1. Previously `--timeout abc` meant 0 and disabled the timeout. More than 32 include directories are also an error instead of being dropped.
+- **Breaking:** A checkpoint that cannot be read, reset, or written makes the run exit with code 1 after it finishes. Previously failures were only printed or ignored. Only an absent file starts a new checkpoint. A directory, FIFO, device, dangling link, or inaccessible path is an error and is never opened.
+- **Breaking:** A `--baseline` path that exists but is not a readable regular file stops the run with exit code 1 and `baseline_read_failed`. Previously a directory, FIFO, dangling link, or inaccessible path was silently treated as an absent baseline. An absent file is still accepted.
+- **Breaking:** More than 1024 target arguments are an error instead of being dropped.
+- Trials that failed because of an infrastructure error are no longer counted as timeouts. They appear as `summary.infraError` in JSON and as `infra_error` in text and Markdown summaries.
+- `gate.reasons` lists every failing condition and adds `unevaluated`, `baseline_read_failed`, `baseline_write_failed`, `checkpoint_read_failed`, and `checkpoint_write_failed`.
+- Runs that fail `--fail-on-timeout` or `--min-completion-rate` report `"evaluation": "incomplete"`.
+
+### Removed
+
+- `--undo-changes` never had an effect. It is now rejected with exit code 1.
+
+### Fixed
+
+- JSON escapes in configuration strings are decoded, including surrogate pairs. Unpaired surrogates and invalid UTF-8 are rejected, and a leading byte order mark is skipped.
+- A configuration path that is a directory, a dangling link, or unreadable is an error and no longer falls back to `targeted-mutation-pulse.json`.
+- Damaged checkpoint records (cut off, malformed numbers or strings, repeated keys, missing context, wrong types, unknown `verdictCode`) are reported and evaluated again instead of being accepted. Records with spaces between JSON tokens keep their values. `--checkpoint-reset-on-mismatch` applies the same checks to whole lines. A record appended after a cut-off line starts on its own line.
+- On Windows, a Ctrl-Z byte in a checkpoint no longer hides the records after it.
+- `--checkpoint-reset-on-mismatch` creates its temporary file exclusively under an unused name and does not widen the permissions of the checkpoint. Previously it overwrote `<checkpoint>.tmp`, or waited forever if that was a FIFO.
+- SARIF sets `executionSuccessful` to `false` and names each cause when a baseline or checkpoint file cannot be read or written, or when a completion gate fails.
+- An unreadable `--baseline` file produces a JSON, Markdown, or SARIF report instead of empty output.
+- A signal during a failed baseline, its hook, or any cleanup is reflected in the exit code (128+N) instead of 1.
+- `scripts/verify-fstar.sh` and `scripts/verify-tla.sh` stop the tools they started and remove their scratch directory when they are interrupted.
+- `--help`, `--version`, and `--list-rules` work when the project configuration is broken.
+- CI runs the CLI and Layer 2 suites with real F* and re-verifies the F* and Pulse core on Linux and macOS. It also checks the TLA+ models (`make verify-tla`).
+
 ## [0.21.0] - 2026-12-20
 
 ### Fixed

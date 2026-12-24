@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1214,7 +1215,7 @@ static void test_v070_dogfood_fixes(const char *pict_path) {
   assert(tmt_checkpoint_append_ex(tmp_cp, "ctx070", "pctx070", &item));
   tmt_result_list loaded = {0};
   size_t mis = 0;
-  assert(tmt_checkpoint_load_ex(tmp_cp, "ctx070", "pctx070", false, &loaded, &mis));
+  assert(tmt_checkpoint_load_ex(tmp_cp, "ctx070", "pctx070", false, &loaded, &mis, NULL, NULL));
   assert(loaded.count == 1);
   assert(loaded.items[0].ignored_killable == true);
   assert(loaded.items[0].verdict == 8);
@@ -1504,7 +1505,7 @@ static void test_v080_dogfood_fixes(const char *pict_path) {
         assert(tmt_checkpoint_append_ex(cp_p, "ctx080", "pctx080", &item));
         tmt_result_list cp_ld = {0};
         size_t cp_mis = 0;
-        assert(tmt_checkpoint_load_ex(cp_p, "ctx080", "pctx080", false, &cp_ld, &cp_mis));
+        assert(tmt_checkpoint_load_ex(cp_p, "ctx080", "pctx080", false, &cp_ld, &cp_mis, NULL, NULL));
         assert(cp_ld.count == 1 && cp_ld.items[0].verdict == item.verdict);
         free(cp_ld.items);
         remove(cp_p);
@@ -2531,7 +2532,7 @@ static void test_v110_dogfood_fixes(const char *tsv_path) {
     assert(tmt_write_file(cfg_p, cfg_bad_vals[k], strlen(cfg_bad_vals[k])));
     tmt_config_init(cfg);
     tmt_config_load_project_file(cfg, cfg_p);
-    assert(cfg->sample_prior_killed == 0);
+    assert(cfg->config_load_failed && strstr(cfg->config_load_error, cfg_p) != NULL);
     remove(cfg_p);
   }
 
@@ -2782,7 +2783,7 @@ static void test_v120_dogfood_fixes(const char *tsv_path) {
   assert(tmt_checkpoint_append_ex(cp_p, "ctx120", "pctx120", &cp_in));
   tmt_result_list cp_loaded = {0};
   size_t mis = 0;
-  assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &cp_loaded, &mis));
+  assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &cp_loaded, &mis, NULL, NULL));
   assert(cp_loaded.count == 1 && cp_loaded.items[0].test_timed_out && cp_loaded.items[0].verdict == 2);
   free(cp_loaded.items);
   remove(cp_p);
@@ -2793,7 +2794,7 @@ static void test_v120_dogfood_fixes(const char *tsv_path) {
     "{\"ctx\":\"ctx120\",\"id\":\"tmt-l2\",\"verdictCode\":7,\"verdict\":\"timeout\",\"proofPassed\":true,\"testRan\":true,\"testFailed\":false}\n";
   assert(tmt_write_file(cp_p, legacy_cp, strlen(legacy_cp)));
   tmt_result_list leg_loaded = {0};
-  assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &leg_loaded, &mis));
+  assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &leg_loaded, &mis, NULL, NULL));
   assert(leg_loaded.count == 2);
   assert(!leg_loaded.items[0].test_timed_out && leg_loaded.items[1].test_timed_out);
   free(leg_loaded.items);
@@ -4149,11 +4150,720 @@ static void test_spec_gap_killed_by_test(const char *tsv_path) {
   printf("PASS: PICT spec-gap-killed-by-test (%d rows + detail suffix)\n", rows);
 }
 
+/* Loads one configuration text and reports whether it was accepted. */
+static bool load_config_text(tmt_config *cfg, const char *text, size_t len) {
+  const char *path = "build/test_strict_cfg.json";
+  assert(tmt_write_file(path, text, len));
+  tmt_config_init(cfg);
+  tmt_config_load_project_file(cfg, path);
+  remove(path);
+  assert(cfg->config_load_failed == (cfg->config_load_error[0] != '\0'));
+  return !cfg->config_load_failed;
+}
+
+static void test_strict_config(void) {
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+
+  /* Every key against every kind of value. S string, U integer, B boolean, L list. */
+  static const struct { const char *key; char type; const char *sample; } keys[] = {
+    {"$schema", 'S', "\"x\""}, {"fstar", 'S', "\"x\""}, {"krml", 'S', "\"x\""}, {"fstarArgs", 'S', "\"x\""},
+    {"testCmd", 'S', "\"x\""}, {"testMode", 'S', "\"isolated\""}, {"afterAbnormalExit", 'S', "\"x\""},
+    {"afterFailedTrial", 'S', "\"x\""}, {"cFile", 'S', "\"x\""}, {"cTestCmd", 'S', "\"x\""}, {"baseline", 'S', "\"x\""},
+    {"include", 'L', "[\"x\"]"}, {"exclude", 'L', "[\"x\"]"}, {"checkpointInputs", 'L', "[\"x\"]"},
+    {"checkpointEnv", 'L', "[\"x\"]"}, {"skipKilledFrom", 'L', "[\"x\"]"},
+    {"z3rlimit", 'U', "7"}, {"timeout", 'U', "7"}, {"baselineTimeout", 'U', "7"}, {"killGrace", 'U', "7"},
+    {"concurrency", 'U', "7"}, {"samplePriorKilled", 'U', "7"}, {"minCompletionRate", 'U', "7"},
+    {"proofOnly", 'B', "true"}, {"auditIgnores", 'B', "true"}, {"cleanCreated", 'B', "true"},
+    {"markdownSummary", 'B', "true"}, {"testTimeoutAsKilled", 'B', "true"}, {"failOnGaps", 'B', "true"},
+    {"failOnSpecGaps", 'B', "true"}, {"failOnTimeout", 'B', "true"}, {"requireCandidates", 'B', "true"},
+    {"checkDependents", 'B', "true"}, {"retest", 'B', "true"}, {"replaceBaseline", 'B', "true"},
+    {"checkpointResetOnMismatch", 'B', "true"}
+  };
+  static const struct { const char *text; const char *types; } values[] = {
+    {"\"x\"", "SL"}, {"[\"x\", \"y\"]", "L"}, {"[]", "L"}, {"7", "U"}, {"true", "B"}, {"false", "B"},
+    {"null", ""}, {"-1", ""}, {"1.5", ""}, {"1e2", ""}, {"007", ""}, {"True", ""}, {"{}", ""},
+    {"[7]", ""}, {"[\"x\", null]", ""}, {"[[\"x\"]]", ""}, {"[\"x\",]", ""}, {"[\"\"]", ""}, {"", ""}
+  };
+  char text[4096];
+  for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
+    int n = snprintf(text, sizeof(text), "{\"%s\": %s}", keys[k].key, keys[k].sample);
+    assert(load_config_text(cfg, text, (size_t)n));
+    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+      bool want = strchr(values[v].types, keys[k].type) != NULL && values[v].types[0] != '\0';
+      if (strcmp(keys[k].key, "testMode") == 0) want = false; /* "x" is not a mode */
+      n = snprintf(text, sizeof(text), "{\"%s\": %s}", keys[k].key, values[v].text);
+      if (load_config_text(cfg, text, (size_t)n) != want) {
+        fprintf(stderr, "unexpected result for %s: %s\n", text, cfg->config_load_error);
+        assert(false);
+      }
+    }
+    n = snprintf(text, sizeof(text), "{\"%s\": %s, \"%s\": %s}", keys[k].key, keys[k].sample,
+                 keys[k].key, keys[k].sample);
+    assert(!load_config_text(cfg, text, (size_t)n) && strstr(cfg->config_load_error, "duplicate"));
+  }
+
+  /* Integer ranges, including values that would wrap in 32 or 64 bits. */
+  static const struct { const char *key; const char *low_bad; const char *low; const char *high; const char *high_bad; } ranges[] = {
+    {"z3rlimit", NULL, "0", "4294967295", "4294967296"},
+    {"timeout", NULL, "0", "86400", "86401"},
+    {"baselineTimeout", "0", "1", "86400", "86401"},
+    {"killGrace", NULL, "0", "3600", "3601"},
+    {"concurrency", "0", "1", "4294967295", "4294967296"},
+    {"samplePriorKilled", NULL, "0", "1000000", "1000001"},
+    {"minCompletionRate", NULL, "0", "100", "101"}
+  };
+  for (size_t r = 0; r < sizeof(ranges) / sizeof(ranges[0]); r++) {
+    const char *vals[] = { ranges[r].low, ranges[r].high, ranges[r].low_bad, ranges[r].high_bad,
+                           "4294967303", "18446744073709551623", "100000000000000000000000000000000000000007" };
+    for (size_t v = 0; v < sizeof(vals) / sizeof(vals[0]); v++) {
+      if (!vals[v]) continue;
+      int n = snprintf(text, sizeof(text), "{\"%s\":%s}", ranges[r].key, vals[v]);
+      assert(load_config_text(cfg, text, (size_t)n) == (v < 2));
+      if (v >= 2) assert(strstr(cfg->config_load_error, "expected integer") != NULL);
+    }
+  }
+  const char *limits = "{\"timeout\":86400,\"minCompletionRate\":100,\"killGrace\":3600}";
+  assert(load_config_text(cfg, limits, strlen(limits)));
+  assert(cfg->timeout_sec == 86400 && cfg->timeout_explicit);
+  assert(cfg->min_completion_rate == 100 && cfg->has_min_completion_rate && cfg->kill_grace_sec == 3600);
+
+  /* Defaults and values that reach the configuration. */
+  assert(load_config_text(cfg, " { } \n", 6) && cfg->fail_on_gaps && !cfg->timeout_explicit);
+  const char *full = "{\"failOnGaps\": false, \"include\": [\"a\", \"b\\u002fc\"], \"exclude\": \"*.gen.fst\",\n"
+                     " \"testMode\": \"mutant-file\", \"testCmd\": \"grep \\\"failOnGaps\\\": x\", \"proofOnly\": true}";
+  assert(load_config_text(cfg, full, strlen(full)));
+  assert(!cfg->fail_on_gaps && cfg->proof_only && cfg->test_mode == TMT_TEST_MUTANT_FILE);
+  assert(cfg->include_count == 2 && strcmp(cfg->includes[1], "b/c") == 0);
+  assert(cfg->exclude_pattern_count == 1 && strcmp(cfg->exclude_patterns[0], "*.gen.fst") == 0);
+  assert(strcmp(cfg->test_cmd, "grep \"failOnGaps\": x") == 0);
+
+  /* Malformed documents. */
+  static const char *const broken[] = {
+    "", " ", "null", "[]", "\"x\"", "{", "}", "{\"timeout\"}", "{\"timeout\":}", "{\"timeout\" 5}", "{timeout:5}",
+    "{\"timeout\":5,}", "{,\"timeout\":5}", "{\"timeout\":5 \"retest\":true}", "{\"timeout\":5}}", "{\"timeout\":5} x",
+    "{\"timeout\":5}{}", "{\"fstar\":\"x}", "{\"fstar\":\"x\\\"}", "{\"fstar\":\"a\nb\"}", "{\"fstar\":\"\\q\"}",
+    "{\"fstar\":\"\\u0000\"}", "{\"include\":[\"x\"", "{\"include\":[\"x\" \"y\"]}", "{\"timeout\":5 /* c */}",
+    "{\"timeOut\":5}", "{\"\":5}", "{\"checkpointEnv\":[\"A=1\"]}", "{\"testMode\":\"Isolated\"}"
+  };
+  for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); i++) {
+    if (load_config_text(cfg, broken[i], strlen(broken[i]))) {
+      fprintf(stderr, "accepted broken config %s\n", broken[i]);
+      assert(false);
+    }
+  }
+  assert(!load_config_text(cfg, "{\"timeout\":5}\0", 14)); /* a NUL byte must not end the document */
+
+  /* Limits are errors instead of truncation. */
+  for (int extra = 0; extra < 2; extra++) {
+    int n = snprintf(text, sizeof(text), "{\"testCmd\":\"");
+    memset(text + n, 'a', 1023 + (size_t)extra);
+    n += 1023 + extra;
+    n += snprintf(text + n, sizeof(text) - (size_t)n, "\"}");
+    assert(load_config_text(cfg, text, (size_t)n) == (extra == 0));
+    n = snprintf(text, sizeof(text), "{\"include\":[");
+    for (int i = 0; i < TMT_MAX_INCLUDES + extra; i++) {
+      n += snprintf(text + n, sizeof(text) - (size_t)n, "%s\"d%d\"", i ? "," : "", i);
+    }
+    n += snprintf(text + n, sizeof(text) - (size_t)n, "]}");
+    assert(load_config_text(cfg, text, (size_t)n) == (extra == 0));
+  }
+
+  /* Each buffer accepts exactly capacity - 1 bytes. */
+  const struct { const char *key; size_t cap; const char *value; } buffers[] = {
+    {"fstar", sizeof(cfg->fstar_exe), cfg->fstar_exe}, {"krml", sizeof(cfg->krml_exe), cfg->krml_exe},
+    {"fstarArgs", sizeof(cfg->fstar_args), cfg->fstar_args}, {"testCmd", sizeof(cfg->test_cmd), cfg->test_cmd},
+    {"cFile", sizeof(cfg->c_file), cfg->c_file}, {"cTestCmd", sizeof(cfg->c_test_cmd), cfg->c_test_cmd},
+    {"afterAbnormalExit", sizeof(cfg->after_abnormal_exit), cfg->after_abnormal_exit},
+    {"afterFailedTrial", sizeof(cfg->after_failed_trial), cfg->after_failed_trial},
+    {"baseline", sizeof(cfg->baseline_in), cfg->baseline_in},
+    {"include", sizeof(cfg->includes[0]), cfg->includes[0]},
+    {"exclude", sizeof(cfg->exclude_patterns[0]), cfg->exclude_patterns[0]},
+    {"checkpointInputs", sizeof(cfg->checkpoint_inputs[0]), cfg->checkpoint_inputs[0]},
+    {"checkpointEnv", sizeof(cfg->checkpoint_envs[0]), cfg->checkpoint_envs[0]},
+    {"skipKilledFrom", sizeof(cfg->skip_killed_from[0]), cfg->skip_killed_from[0]}
+  };
+  for (size_t b = 0; b < sizeof(buffers) / sizeof(buffers[0]); b++) {
+    for (size_t size = buffers[b].cap - 1; size <= buffers[b].cap; size++) {
+      int n = snprintf(text, sizeof(text), "{\"%s\":\"", buffers[b].key);
+      memset(text + n, 'a', size);
+      n += (int)size;
+      n += snprintf(text + n, sizeof(text) - (size_t)n, "\"}");
+      assert(load_config_text(cfg, text, (size_t)n) == (size < buffers[b].cap));
+      if (size < buffers[b].cap) assert(strlen(buffers[b].value) == size);
+      else assert(strstr(cfg->config_load_error, "too long") != NULL);
+    }
+  }
+  /* A value shorter than the default replaces all of it. */
+  assert(load_config_text(cfg, "{\"fstar\":\"f\"}", 13) && strcmp(cfg->fstar_exe, "f") == 0);
+
+  /* Keys without a field of their own, and unrelated integers, leave the rest unchanged. */
+  tmt_config *defaults = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(defaults != NULL);
+  tmt_config_init(defaults);
+  memset(cfg, 0, sizeof(*cfg));
+  assert(load_config_text(cfg, "{\"$schema\":\"x\"}", 15) && memcmp(cfg, defaults, sizeof(*cfg)) == 0);
+  free(defaults);
+  assert(load_config_text(cfg, "{\"killGrace\":7}", 15));
+  assert(!cfg->timeout_explicit && !cfg->has_min_completion_rate);
+
+  /* The document limit is 1 MiB. */
+  char *large = (char *)malloc(1048577);
+  assert(large != NULL);
+  memset(large, ' ', 1048577);
+  memcpy(large, "{}", 2);
+  assert(load_config_text(cfg, large, 1048576));
+  assert(!load_config_text(cfg, large, 1048577) && strstr(cfg->config_load_error, "exceeds 1 MiB"));
+  free(large);
+
+  /* Messages state what was expected. */
+  static const struct { const char *text; const char *want; } messages[] = {
+    {"{\"timeout\":true}", "invalid timeout in 'build/test_strict_cfg.json' line 1 (expected integer 0..86400)"},
+    {"{\"retest\":1}", "(expected true or false)"}, {"{\"fstar\":1}", "(expected string)"},
+    {"{\"include\":1}", "(expected string or array of strings)"},
+    {"{\"include\":[1]}", "invalid include in"}, {"{\"include\":[1]}", "(expected string or array of strings)"},
+    {"{\"include\":[", "invalid JSON"}, {"{\"include\":[#", "invalid JSON"},
+    {"{\"timeout\":", "invalid JSON"}, {"{\"timeout\":#", "invalid JSON"},
+    {"{\"timeOut\":5}", "unknown config key \"timeOut\" in"}
+  };
+  for (size_t m = 0; m < sizeof(messages) / sizeof(messages[0]); m++) {
+    assert(!load_config_text(cfg, messages[m].text, strlen(messages[m].text)));
+    if (!strstr(cfg->config_load_error, messages[m].want)) {
+      fprintf(stderr, "%s: %s\n", messages[m].text, cfg->config_load_error);
+      assert(false);
+    }
+  }
+  /* A long unknown key is cut to 100 bytes, quote included. */
+  for (int size = 98; size <= 99; size++) {
+    char want[160];
+    int n = snprintf(text, sizeof(text), "{\"%0*d\":1}", size, 0);
+    assert(!load_config_text(cfg, text, (size_t)n));
+    snprintf(want, sizeof(want), "unknown config key \"%0*d%s in", size, 0, size == 98 ? "\"" : "");
+    assert(strstr(cfg->config_load_error, want) != NULL);
+  }
+
+  /* Characters. A truncated escape at the end of the file must not be read past (ASan). */
+  static const struct { const char *body; const char *value; } strings[] = {
+    {"\\uD83D\\uDE00", "\xF0\x9F\x98\x80"}, {"\\ud800\\udc00", "\xF0\x90\x80\x80"},
+    {"\\uDBFF\\uDFFF.c", "\xF4\x8F\xBF\xBF.c"}, {"\xF0\x9F\x98\x80", "\xF0\x9F\x98\x80"},
+    {"\\u00e9\\u3042", "\xC3\xA9\xE3\x81\x82"}, {"\\u007F\\u07ff\\u0800\\uffff", "\x7F\xDF\xBF\xE0\xA0\x80\xEF\xBF\xBF"},
+    {"\\\"\\\\\\/\\b\\f\\n\\r\\t", "\"\\/\b\f\n\r\t"}, {"\xED\x9F\xBF\xEE\x80\x80", "\xED\x9F\xBF\xEE\x80\x80"},
+    {"\\u", NULL}, {"\\u1", NULL}, {"\\u12", NULL}, {"\\u123", NULL}, {"\\u12G4", NULL}, {"\\u0000", NULL}, {"\\q", NULL},
+    {"\\uD83D", NULL}, {"\\uD83Dx", NULL}, {"\\uD83D\\u", NULL}, {"\\uD83D\\uDE0", NULL}, {"\\uD83D\\n", NULL},
+    {"\\uD83D\\u0041", NULL}, {"\\uD83D\\uD83D", NULL}, {"\\uDE00", NULL}, {"\\uDE00\\uD83D", NULL},
+    {"\xFF", NULL}, {"\x80", NULL}, {"\xC3", NULL}, {"\xC0\xAF", NULL}, {"\xC1\xBF", NULL}, {"\xE0\x9F\xBF", NULL},
+    {"\xE3\x81", NULL}, {"\xED\xA0\x80", NULL}, {"\xF0\x8F\xBF\xBF", NULL}, {"\xF0\x9F\x98", NULL},
+    {"\xF4\x90\x80\x80", NULL}, {"\xF5\x80\x80\x80", NULL}, {"\xC3x", NULL}
+  };
+  static const char *const string_forms[] = {
+    "{\"fstar\":\"%s\"}", "{\"include\":[\"%s\"]}", "{\"fstar\":\"%s\"", "{\"include\":[\"%s\"", "{\"%s\"", "{\"%s\":1}"
+  };
+  for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); i++) {
+    for (size_t f = 0; f < sizeof(string_forms) / sizeof(string_forms[0]); f++) {
+      int n = snprintf(text, sizeof(text), string_forms[f], strings[i].body);
+      bool accepted = load_config_text(cfg, text, (size_t)n);
+      if (accepted != (f < 2 && strings[i].value != NULL)) {
+        fprintf(stderr, "unexpected result for %s: %s\n", text, cfg->config_load_error);
+        assert(false);
+      }
+      if (accepted) assert(strcmp(f == 0 ? cfg->fstar_exe : cfg->includes[0], strings[i].value) == 0);
+      else if (!strings[i].value) assert(strstr(cfg->config_load_error, "invalid string escape or UTF-8") != NULL);
+    }
+  }
+
+  /* One leading byte order mark is skipped. */
+  assert(load_config_text(cfg, "\xEF\xBB\xBF{\"timeout\":7}", 16) && cfg->timeout_sec == 7);
+  assert(!load_config_text(cfg, "\xEF\xBB\xBF\xEF\xBB\xBF{}", 8) && !load_config_text(cfg, "\xEF\xBB{}", 4));
+  assert(!load_config_text(cfg, "\xEF\xBB\xBF", 3) && !load_config_text(cfg, "{}\xEF\xBB\xBF", 5));
+
+  /* An unknown key cannot send control characters to the terminal or be cut inside a character. */
+  static const struct { const char *key; const char *shown; } unknown[] = {
+    {"a\x7F" "b", "\"a\\u007Fb\" in"}, {"a\xC2\x9B" "b", "\"a\\u009Bb\" in"}, {"\xC2\x80\xC2\xA0", "\"\\u0080\xC2\xA0\" in"},
+    {"\xE2\x80\xAE" "b", "\"\\u202Eb\" in"}, {"\\u009b\\n", "\"\\u009b\\n\" in"}, {"\xE3\x81\x82", "\"\xE3\x81\x82\" in"}
+  };
+  for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+    int n = snprintf(text, sizeof(text), "{\"%s\":1}", unknown[i].key);
+    assert(!load_config_text(cfg, text, (size_t)n));
+    if (!strstr(cfg->config_load_error, unknown[i].shown)) {
+      fprintf(stderr, "%s\n", cfg->config_load_error);
+      assert(false);
+    }
+  }
+  for (int size = 96; size <= 99; size++) {
+    char want[160];
+    int n = snprintf(text, sizeof(text), "{\"%0*d\xE3\x81\x82zz\":1}", size, 0);
+    assert(!load_config_text(cfg, text, (size_t)n));
+    snprintf(want, sizeof(want), "unknown config key \"%0*d%s in", size, 0, size == 96 ? "\xE3\x81\x82" : "");
+    assert(strstr(cfg->config_load_error, want) != NULL);
+  }
+
+  /* Diagnostics name the key and line but never the value. */
+  const char *lines = "\n{\n\"timeout\"\n:\n5,\n\n\"retest\":\n 1}";
+  assert(!load_config_text(cfg, lines, strlen(lines)) && strstr(cfg->config_load_error, "line 8 (") != NULL);
+  const char *secret = "{\"timeout\": 5,\n \"retest\": \"TOKEN123\"}";
+  assert(!load_config_text(cfg, secret, strlen(secret)));
+  assert(strstr(cfg->config_load_error, "retest") && strstr(cfg->config_load_error, "line 2 ("));
+  assert(strstr(cfg->config_load_error, "TOKEN123") == NULL);
+
+  tmt_config_init(cfg);
+  tmt_config_load_project_file(cfg, "build/no_such_config.json");
+  assert(cfg->config_load_failed && strstr(cfg->config_load_error, "cannot read"));
+  free(cfg);
+  puts("PASS: strict project configuration");
+}
+
+/* A decoded string is terminated even when the decoding fails. */
+static void test_undecodable_strings(void) {
+  static const struct { const char *json; bool ok; bool overflow; const char *want; } cases[] = {
+    {"\"abc\"", true, false, "abc"}, {"\"\"", true, false, ""}, {"\"abcdefgh\"", true, true, "abcdefg"},
+    {"\"abc\\q\"", false, false, ""}, {"\"abc\xff\"", false, false, ""}, {"\"abc\\uD800\"", false, false, ""},
+    {"\"\\q\"", false, false, ""}, {"\"abcdefgh\\q\"", false, true, ""}
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char json[32], out[8];
+    const uint32_t len = (uint32_t)strlen(cases[i].json);
+    memcpy(json, cases[i].json, len + 1);
+    memset(out, 'Z', sizeof(out));
+    bool overflow = false;
+    TmtPulseConfig_token tok = TmtPulseConfig_next_token((uint8_t *)json, len, 0);
+    assert(tok.kind == TmtPulseConfig_tok_string && tok.stop == len);
+    assert(cfg_read_json_string(json, len, tok, out, sizeof(out), &overflow) == cases[i].ok);
+    assert(memchr(out, '\0', sizeof(out)) != NULL && strcmp(out, cases[i].want) == 0);
+    assert(overflow == cases[i].overflow);
+  }
+  puts("PASS: strings that cannot be decoded");
+}
+
+static void test_exit_gate(void) {
+  /* All inputs against an independent statement of the contract. */
+  for (uint32_t bits = 0; bits < 8; bits++) {
+    bool tool = bits & 1, incomplete = bits & 2, gap = bits & 4;
+    static const uint32_t want[8] = {0, 1, 3, 1, 2, 1, 3, 1};
+    assert(TmtPulseTypes_exit_code(0, tool, incomplete, gap) == want[bits]);
+    assert(TmtPulseTypes_exit_code(2, tool, incomplete, gap) == 130);
+    assert(TmtPulseTypes_exit_code(15, tool, incomplete, gap) == 143);
+  }
+  for (unsigned v = 0; v < 256; v++) {
+    bool gap = v == 2 || v == 3 || v == 4 || v == 5;
+    for (unsigned bits = 0; bits < 8; bits++) {
+      bool suppressed = bits & 1, gaps = bits & 2, spec = bits & 4;
+      assert(TmtPulseTypes_gap_fails_gate((uint8_t)v, suppressed, gaps, spec) ==
+             (!suppressed && ((gaps && gap) || (spec && v == 2))));
+    }
+  }
+
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  char err[256] = "";
+  char *off[] = {"tmfstar", "--fail-on-gaps", "--no-fail-on-gaps", "a.fst"};
+  tmt_config_init(cfg);
+  assert(cfg->fail_on_gaps);
+  assert(tmt_config_parse_args(cfg, 4, off, err, sizeof(err)) && !cfg->fail_on_gaps);
+  char *on[] = {"tmfstar", "--no-fail-on-gaps", "--fail-on-gaps", "a.fst"};
+  tmt_config_init(cfg);
+  assert(tmt_config_parse_args(cfg, 4, on, err, sizeof(err)) && cfg->fail_on_gaps);
+  char *undo[] = {"tmfstar", "--undo-changes", "a.fst"};
+  tmt_config_init(cfg);
+  assert(!tmt_config_parse_args(cfg, 3, undo, err, sizeof(err)));
+  assert(strstr(err, "--undo-changes is not implemented") != NULL);
+  const char *sugg = tmt_suggest_option_name("--no-fail-on-gap");
+  assert(sugg && strcmp(sugg, "--no-fail-on-gaps") == 0);
+  free(cfg);
+  puts("PASS: exit code gate");
+}
+
+static void test_cli_integers(void) {
+  tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
+  assert(cfg != NULL);
+  char err[512] = "";
+  static const struct { const char *option; const char *value; bool ok; uint32_t want; } cases[] = {
+    {"--timeout", "0", true, 0}, {"--timeout", "030", true, 30}, {"--timeout", "86400", true, 86400},
+    {"--timeout", "86401", false, 0}, {"--timeout", "abc", false, 0}, {"--timeout", "", false, 0},
+    {"--timeout", "5s", false, 0}, {"--timeout", " 5", false, 0}, {"--timeout", "+5", false, 0}, {"--timeout", "-1", false, 0},
+    {"--timeout", "4294967296", false, 0}, {"--timeout", "18446744073709551621", false, 0},
+    {"--z3rlimit", "4294967295", true, 4294967295U}, {"--z3rlimit", "4294967296", false, 0}, {"--z3rlimit", "x", false, 0},
+    {"-j", "0", true, 1}, {"-j", "3", true, 3}, {"-j", "two", false, 0}, {"--concurrency", "4", true, 4},
+    {"--concurrency", "1.5", false, 0},
+    {"--shard", "0/1", true, 0}, {"--shard", "2/3", true, 2}, {"--shard", "3/3", false, 0}, {"--shard", "abc/2", false, 0},
+    {"--shard", "/2", false, 0}, {"--shard", "0/", false, 0}, {"--shard", "0/2x", false, 0}, {"--shard", "-1/2", false, 0},
+    {"--shard", "0/0", false, 0}, {"--shard", "0/4294967298", false, 0}
+  };
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char option[32], value[32];
+    snprintf(option, sizeof(option), "%s", cases[i].option);
+    snprintf(value, sizeof(value), "%s", cases[i].value);
+    char *args[] = {"tmfstar", option, value, "a.fst"};
+    tmt_config_init(cfg);
+    err[0] = '\0';
+    if (tmt_config_parse_args(cfg, 4, args, err, sizeof(err)) != cases[i].ok) {
+      fprintf(stderr, "unexpected result for %s %s: %s\n", option, value, err);
+      assert(false);
+    }
+    if (!cases[i].ok) {
+      assert(strstr(err, "invalid ") != NULL && strstr(err, option) != NULL);
+      continue;
+    }
+    uint32_t got = strcmp(option, "--timeout") == 0 ? cfg->timeout_sec
+                 : strcmp(option, "--z3rlimit") == 0 ? cfg->z3rlimit
+                 : strcmp(option, "--shard") == 0 ? (uint32_t)cfg->shard_index : cfg->concurrency;
+    assert(got == cases[i].want && cfg->timeout_explicit == (strcmp(option, "--timeout") == 0));
+  }
+
+  /* One include directory too many is an error, not a silently shorter search path. */
+  for (int extra = 0; extra < 2; extra++) {
+    char *args[2 * (TMT_MAX_INCLUDES + 1) + 1] = {"tmfstar"};
+    int n = 1;
+    for (int i = 0; i < TMT_MAX_INCLUDES + extra; i++) {
+      args[n++] = i % 2 ? "-I" : "--include";
+      args[n++] = "dir";
+    }
+    tmt_config_init(cfg);
+    assert(tmt_config_parse_args(cfg, n, args, err, sizeof(err)) == (extra == 0));
+    assert(cfg->include_count == TMT_MAX_INCLUDES && (!extra || strstr(err, "too many") != NULL));
+  }
+  free(cfg);
+  /* Every target is analyzed or the run stops. None is dropped. */
+  static char *targets[TMT_MAX_FILES + 2];
+  targets[0] = "tmfstar";
+  for (int i = 1; i <= TMT_MAX_FILES + 1; i++) targets[i] = "a.fst";
+  for (int extra = 0; extra <= 1; extra++) {
+    cfg = calloc(1, sizeof(*cfg));
+    assert(cfg != NULL);
+    char err[256] = "";
+    tmt_config_init(cfg);
+    assert(tmt_config_parse_args(cfg, TMT_MAX_FILES + 1 + extra, targets, err, sizeof(err)) == (extra == 0));
+    assert(cfg->target_count == TMT_MAX_FILES && (!extra || strstr(err, "too many targets") != NULL));
+    free(cfg);
+  }
+  puts("PASS: command line integers, include limit, and target limit");
+}
+
+static void test_checkpoint_records(void) {
+#define RECORD(fields) "{\"ctx\":\"c\",\"id\":\"tmt-1\"," fields "}\n"
+  /* '@' stands for a NUL byte. */
+  static const struct { const char *text; size_t loaded; size_t damaged; } cases[] = {
+    {"{\"ctx\":\"c\",\"id\":\"tmt-1\",\"verdictCode\":1}@garbage", 0, 1},
+    {"{\"ctx\":\"c\",\"id\":\"tmt-1\",\"verdictCode\":1}@", 0, 1}, {" @" RECORD("\"verdictCode\":1"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"detail\":\"a@b\""), 0, 1},
+    {RECORD("\"verdictCode\":1"), 1, 0}, {RECORD("\"verdictCode\":8,\"verdict\":\"ignored\""), 1, 0},
+    {RECORD("\"verdictCode\":2,\"verdict\":\"spec_gap\",\"witness\":-5,\"durationMs\":1.25,\"proofPassed\":true"), 1, 0},
+    {"{\"ctx\":\"c\",\"id\":\"tmt-1\",\"verdictCode\":1}", 1, 0}, /* only the newline is missing */
+    {"\n  \n", 0, 0}, {"", 0, 0},
+    {RECORD("\"verdictCode\":0"), 0, 1}, {RECORD("\"verdictCode\":9"), 0, 1}, {RECORD("\"verdictCode\":257"), 0, 1},
+    {RECORD("\"verdictCode\":4294967297"), 0, 1}, {RECORD("\"verdictCode\":-1"), 0, 1}, {RECORD("\"verdictCode\":1.0"), 0, 1},
+    {RECORD("\"verdictCode\":\"1\""), 0, 1}, {RECORD("\"verdictCode\":true"), 0, 1}, {RECORD("\"verdictCode\":1x"), 0, 1},
+    {RECORD("\"verdictCode\":"), 0, 1}, {RECORD("\"verdict\":\"spec_gap\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"verdict\":\"spec_gap\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"durationMs\":1.2.3"), 0, 1}, {RECORD("\"verdictCode\":1,\"durationMs\":-1"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"durationMs\":nan"), 0, 1}, {RECORD("\"verdictCode\":1,\"durationMs\":1."), 0, 1},
+    {RECORD("\"verdictCode\":1,\"witness\":9223372036854775808"), 0, 1}, {RECORD("\"verdictCode\":1,\"witness\":1.5"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"witness\":-"), 0, 1}, {RECORD("\"verdictCode\":1,\"testRan\":fals"), 0, 1},
+    /* Numbers have no leading zero. */
+    {RECORD("\"verdictCode\":01"), 0, 1}, {RECORD("\"verdictCode\":1,\"witness\":01"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"synthesizedThreshold\":-01"), 0, 1}, {RECORD("\"verdictCode\":1,\"witness\":-00"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"durationMs\":00.25"), 0, 1}, {RECORD("\"verdictCode\":1,\"durationMs\":01.5"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"durationMs\":.5"), 0, 1}, {RECORD("\"verdictCode\":1,\"extra\":-01"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"witness\":0,\"synthesizedThreshold\":-10,\"durationMs\":0.05"), 1, 0},
+    {RECORD("\"verdictCode\":1,\"witness\":-0,\"durationMs\":100.00"), 1, 0},
+    /* Strings are decoded strictly in every field. */
+    {RECORD("\"verdictCode\":1,\"detail\":\"\\u12\""), 0, 1}, {RECORD("\"verdictCode\":1,\"detail\":\"\\q\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"detail\":\"\\uD800\""), 0, 1}, {RECORD("\"verdictCode\":1,\"detail\":\"\xff\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"detail\":7"), 0, 1}, {RECORD("\"verdictCode\":1,\"extra\":\"\\q\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"\\q\":1"), 0, 1}, {RECORD("\"verdictCode\":1,\"extra\":null"), 0, 1},
+    /* A repeated key is rejected, however it is spelled. */
+    {RECORD("\"verdictCode\":2,\"verdictCode\":1"), 0, 1}, {RECORD("\"verdictCode\":1,\"ctx\":\"c\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"id\":\"tmt-1\""), 0, 1}, {RECORD("\"verdictCode\":1,\"\\u0069d\":\"tmt-1\""), 0, 1},
+    {RECORD("\"verdictCode\":1,\"proofPassed\":true,\"proofPassed\":false"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"extra\":1,\"extra\":2"), 0, 1}, {RECORD("\"verdictCode\":1,\"\":1,\"\":2"), 0, 1},
+    {RECORD("\"verdictCode\":1,\"extra\":1,\"extr\":2,\"xtra\":3,\"\":4"), 1, 0},
+    /* The context decides whether a verdict is reused. */
+    {"{\"id\":\"tmt-1\",\"verdictCode\":1}\n", 0, 1}, {"{\"ctx\":7,\"id\":\"tmt-1\",\"verdictCode\":1}\n", 0, 1},
+    {"{\"ctx\":\"other\",\"id\":\"tmt-1\",\"verdictCode\":1,\"detail\":\"\\\"ctx\\\":\\\"c\\\"\"}\n", 0, 0},
+    {RECORD("\"verdictCode\":1,\"proofCtx\":true"), 0, 1},
+    {" { \"ctx\" : \"\\u0063\" , \"id\" : \"tmt-1\" , \"verdictCode\" : 1 } \r\n", 1, 0},
+    {"{\"ctx\":\"c\",\"verdictCode\":1}\n", 0, 1}, {"{\"ctx\":\"c\",\"id\":\"\",\"verdictCode\":1}\n", 0, 1},
+    {"{\"ctx\":\"c\",\"id\":7,\"verdictCode\":1}\n", 0, 1}, {"{\"ctx\":\"c\",\"id\":\"tmt-1\",\"verdictCode\":1}} \n", 0, 1},
+    {"{\"ctx\":\"other\",\"id\":\"tmt-1\",\"verdictCode\":1}\n", 0, 0}, {"garbage\n", 0, 1}
+  };
+#undef RECORD
+  const char *path = "build/test_checkpoint_records.jsonl";
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+    char text[512];
+    const size_t size = strlen(cases[i].text);
+    assert(size < sizeof(text));
+    for (size_t k = 0; k < size; k++) text[k] = cases[i].text[k] == '@' ? '\0' : cases[i].text[k];
+    assert(tmt_write_file(path, text, size));
+    tmt_result_list done = {0};
+    size_t mismatched = 0, damaged = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    if (done.count != cases[i].loaded || damaged != cases[i].damaged) {
+      fprintf(stderr, "loaded %zu, damaged %zu: %s\n", done.count, damaged, cases[i].text);
+      assert(false);
+    }
+    /* A reset keeps exactly the records that load. */
+    done.count = 0;
+    assert(tmt_checkpoint_reset_stale(path, "c"));
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == cases[i].loaded && damaged == 0 && mismatched == 0);
+    free(done.items);
+  }
+
+  /* Each boolean is read by type into its own field, with or without spaces. */
+  static const struct { const char *key; size_t offset; } flags[] = {
+#define FLAG(k, f) { k, offsetof(tmt_trial_result, f) }
+    FLAG("proofPassed", proof_passed), FLAG("testRan", test_ran), FLAG("testFailed", test_failed),
+    FLAG("testTimedOut", test_timed_out), FLAG("hasTrace", has_trace), FLAG("reached", reached),
+    FLAG("diverged", diverged), FLAG("hasWitness", has_witness), FLAG("graceExited", grace_exited),
+    FLAG("graceEscalated", grace_escalated), FLAG("ignoredKillable", ignored_killable)
+#undef FLAG
+  };
+  static const struct { const char *value; int want; } values[] = { /* want -1: damaged */
+    {"true", 1}, {" true ", 1}, {"false", 0}, {" false", 0}, {"\"true\"", -1}, {"1", -1}, {"0", -1}, {"True", -1}, {"null", -1}
+  };
+  const size_t flag_count = sizeof(flags) / sizeof(flags[0]);
+  for (size_t f = 0; f < flag_count; f++) {
+    for (size_t v = 0; v < sizeof(values) / sizeof(values[0]); v++) {
+      char text[256];
+      snprintf(text, sizeof(text), "{\"ctx\": \"c\", \"id\": \"tmt-1\", \"verdictCode\": 2, \"%s\":%s, \"detail\": \"a\\n\\u00e9\"}\n",
+               flags[f].key, values[v].value);
+      assert(tmt_write_file(path, text, strlen(text)));
+      tmt_result_list done = {0};
+      size_t mismatched = 0, damaged = 0;
+      assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+      assert(done.count == (values[v].want >= 0 ? 1U : 0U) && damaged == (values[v].want < 0 ? 1U : 0U));
+      for (size_t g = 0; done.count > 0 && g < flag_count; g++) {
+        bool got = false;
+        memcpy(&got, (const char *)&done.items[0] + flags[g].offset, sizeof(got));
+        assert(got == (g == f && values[v].want == 1));
+      }
+      assert(done.count == 0 || strcmp(done.items[0].detail, "a\n\xc3\xa9") == 0);
+      free(done.items);
+    }
+  }
+
+  /* The longest detail survives, every proper prefix of a record is damaged, and the next
+     record is not joined to a partial line. */
+  tmt_trial_result item, next;
+  memset(&item, 0, sizeof(item));
+  snprintf(item.mutant.finding_id, sizeof(item.mutant.finding_id), "tmt-long");
+  item.verdict = 3;
+  item.has_witness = true;
+  item.witness_val = INT64_MIN;
+  item.synthesized_threshold = INT64_MAX;
+  item.duration_ms = 12.5;
+  memset(item.detail, 1, sizeof(item.detail) - 1);
+  next = item;
+  snprintf(next.mutant.finding_id, sizeof(next.mutant.finding_id), "tmt-next");
+  remove(path);
+  assert(tmt_checkpoint_append_ex(path, "c", "p", &item));
+  size_t len = 0;
+  char *record = tmt_read_file(path, &len);
+  assert(record != NULL && len > 1500);
+  size_t body = len; /* without the line end, which is two bytes on Windows */
+  while (body > 0 && (record[body - 1] == '\n' || record[body - 1] == '\r')) body--;
+  for (size_t cut = 1; cut < len; cut += cut < len - 40 ? 13 : 1) {
+    assert(tmt_write_file(path, record, cut));
+    assert(tmt_checkpoint_append_ex(path, "c", "p", &next));
+    tmt_result_list done = {0};
+    size_t mismatched = 0, damaged = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "p", false, &done, &mismatched, &damaged, NULL));
+    const bool whole = cut >= body;
+    assert(done.count == (whole ? 2U : 1U) && damaged == (whole ? 0U : 1U) && mismatched == 0);
+    const tmt_trial_result *last = &done.items[done.count - 1];
+    assert(strcmp(last->mutant.finding_id, "tmt-next") == 0 && last->verdict == 3);
+    assert(last->witness_val == INT64_MIN && last->synthesized_threshold == INT64_MAX);
+    assert(last->duration_ms == 12.5 && strcmp(last->detail, item.detail) == 0);
+    free(done.items);
+  }
+  free(record);
+
+  /* Tool output cut inside a character, or not UTF-8 at all, does not damage its own record. */
+  for (int all = 0; all <= 1; all++) {
+    memset(next.detail, all ? 0xff : 'a', sizeof(next.detail) - 1);
+    memcpy(next.detail + sizeof(next.detail) - 3, "\xe2\x88", 2);
+    remove(path);
+    assert(tmt_checkpoint_append_ex(path, "c", "p", &next));
+    tmt_result_list done = {0};
+    size_t mismatched = 0, damaged = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "p", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == 1 && damaged == 0);
+    assert(all ? strncmp(done.items[0].detail, "\xef\xbf\xbd", 3) == 0 && strlen(done.items[0].detail) == 255
+               : strspn(done.items[0].detail, "a") == 253);
+    free(done.items);
+  }
+
+  /* A string that stops decoding damages only its own record. The first record fills the
+     buffers, so using the undecoded rest of a later string would read or write past them. */
+  static const char *const broken[] = {
+    "\"%s\\q\":1", "\"%s\xff\":1", "\"verdict\":\"%s\\q\"", "\"verdict\":\"%s\xff\"",
+    "\"detail\":\"%s\\uD800\"", "\"detail\":\"%s\xc3\"", "\"proofCtx\":\"%s\\u12\"", "\"extra\":\"%s\xff\""
+  };
+  char longest[3901], prefix[301];
+  memset(longest, 'x', sizeof(longest) - 1);
+  longest[sizeof(longest) - 1] = '\0';
+  memset(prefix, 'y', sizeof(prefix) - 1);
+  prefix[sizeof(prefix) - 1] = '\0';
+  for (size_t i = 0; i < sizeof(broken) / sizeof(broken[0]); i++) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "{\"ctx\":\"c\",\"id\":\"tmt-1\",\"verdictCode\":1,\"extra\":\"%s\"}\n", longest);
+    fprintf(fp, "{\"ctx\":\"c\",\"id\":\"tmt-2\",\"verdictCode\":1,\"%.250s\":1,", longest);
+    fprintf(fp, broken[i], prefix);
+    fputs("}\n{\"ctx\":\"c\",\"id\":\"tmt-3\",\"verdictCode\":1}\n", fp);
+    fclose(fp);
+    tmt_result_list done = {0};
+    size_t mismatched = 0, damaged = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == 2 && damaged == 1 && mismatched == 0);
+    assert(strcmp(done.items[1].mutant.finding_id, "tmt-3") == 0);
+    free(done.items);
+  }
+
+  /* An overlong line is one damaged record, whatever its pieces look like. A reset removes it
+     as a whole and keeps the record on the next line. */
+  static const char whole[] = "{\"ctx\":\"c\",\"id\":\"tmt-1\",\"verdictCode\":1}";
+  static const int widths[] = { 1, 4094, 4095, 4096, 5000, 8190, 9000 };
+  tmt_result_list done = {0};
+  size_t mismatched = 0, damaged = 0;
+  for (size_t i = 0; i < sizeof(widths) / sizeof(widths[0]); i++) {
+    for (int front = 0; front <= 1; front++) {
+      FILE *fp = fopen(path, "wb");
+      assert(fp != NULL);
+      if (front) fputs(whole, fp);
+      for (int k = 0; k < widths[i]; k++) fputc('x', fp);
+      if (!front) fputs(whole, fp);
+      fprintf(fp, "\n%s\n", whole);
+      fclose(fp);
+      for (int pass = 0; pass <= 1; pass++) {
+        done.count = 0;
+        assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+        assert(done.count == 1 && damaged == (pass ? 0U : 1U) && mismatched == 0);
+        assert(tmt_checkpoint_reset_stale(path, "c"));
+      }
+    }
+  }
+  /* A line of exactly the maximum length is read. */
+  for (int extra = 0; extra <= 1; extra++) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "%s%*s\n", whole, 4095 + extra - (int)strlen(whole), "");
+    fclose(fp);
+    done.count = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == (extra ? 0U : 1U) && damaged == (extra ? 1U : 0U));
+  }
+  /* The line end does not count toward the maximum, and CR LF is one line end. */
+  for (int extra = 0; extra <= 1; extra++) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "%s%*s\r\n%s\r\n", whole, 4095 + extra - (int)strlen(whole), "", whole);
+    fclose(fp);
+    done.count = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == (extra ? 1U : 2U) && damaged == (extra ? 1U : 0U));
+  }
+  /* A blank line is skipped, but blanks that hide the rest of an overlong line are not. */
+  static const struct { int blanks; const char *rest; size_t damaged; } blank_lines[] = {
+    {4095, "", 0}, {4095, "\r", 0}, {4094, "x", 1}, {4095, "x", 1}, {4096, "x", 1}, {9000, "x", 1}, {4095, whole, 1}
+  };
+  for (size_t i = 0; i < sizeof(blank_lines) / sizeof(blank_lines[0]); i++) {
+    FILE *fp = fopen(path, "wb");
+    assert(fp != NULL);
+    fprintf(fp, "%*s%s\n%s\n", blank_lines[i].blanks, "", blank_lines[i].rest, whole);
+    fclose(fp);
+    done.count = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == 1 && damaged == blank_lines[i].damaged && mismatched == 0);
+  }
+  /* Ctrl-Z does not end the file, which it would in a Windows text stream. */
+  static const char ctrl_z[] = "{\"ctx\":\"c\",\"id\":\"a\x1a\",\"verdictCode\":1}\r\n\x1a\r\n";
+  assert(tmt_write_file(path, ctrl_z, sizeof(ctrl_z) - 1));
+  assert(tmt_checkpoint_append_ex(path, "c", "", &item));
+  done.count = 0;
+  assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+  assert(done.count == 1 && damaged == 2 && mismatched == 0);
+  assert(strcmp(done.items[0].mutant.finding_id, "tmt-long") == 0);
+
+  /* A reset never opens an existing file for its temporary copy, and gives up when no name is free. */
+  char taken[64];
+  size_t names = 0;
+  for (; names < 100; names++) {
+    snprintf(taken, sizeof(taken), "%s.%zu.tmp", path, names);
+    assert(tmt_write_file(taken, "keep", 4));
+    if (names != 1 && names != 99) continue;
+    assert(tmt_checkpoint_reset_stale(path, "c") == (names == 1));
+    done.count = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == 1 && damaged == 0);
+  }
+  while (names-- > 0) {
+    snprintf(taken, sizeof(taken), "%s.%zu.tmp", path, names);
+    size_t size = 0;
+    char *kept = tmt_read_file(taken, &size);
+    assert(kept != NULL && size == 4 && memcmp(kept, "keep", 4) == 0);
+    free(kept);
+    remove(taken);
+  }
+#ifndef _WIN32
+  /* Resetting a checkpoint must never widen its permissions (e.g. 0400/0440 must stay 0400/0440). */
+  const mode_t modes[] = { 0400, 0440, 0600 };
+  for (size_t mi = 0; mi < sizeof(modes) / sizeof(modes[0]); mi++) {
+    assert(chmod(path, modes[mi]) == 0);
+    assert(tmt_checkpoint_reset_stale(path, "c"));
+    struct stat st_after;
+    assert(stat(path, &st_after) == 0);
+    assert((st_after.st_mode & 0777) == modes[mi]);
+    done.count = 0;
+    assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+    assert(done.count == 1 && damaged == 0);
+  }
+  assert(chmod(path, 0600) == 0);
+#endif
+  free(done.items);
+  done = (tmt_result_list){0};
+  remove(path);
+  assert(!tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
+  assert(!tmt_checkpoint_reset_stale(path, "c"));
+  assert(!tmt_checkpoint_load_ex("build", "c", "", false, &done, &mismatched, &damaged, NULL));
+  assert(!tmt_checkpoint_append_ex("build", "c", "", &item));
+  assert(!tmt_checkpoint_append_ex("build/no/such/dir/cp.jsonl", "c", "", &item));
+  puts("PASS: damaged checkpoint records");
+}
+
+/* A read error is not the end of the file, even when the limit was reached exactly. */
+static void test_read_limit_errors(void) {
+  const char *path = "build/test_read_limit.bin";
+  assert(tmt_write_file(path, "0123456789", 10));
+  for (size_t limit = 9; limit <= 11; limit++) {
+    for (int broken = 0; broken <= 1; broken++) {
+      FILE *fp = fopen(path, "rb");
+      assert(fp != NULL);
+      if (broken) fputc('x', fp); /* sets the error indicator of a read-only stream */
+      assert((ferror(fp) != 0) == (broken == 1));
+      size_t len = 0;
+      bool overflow = false;
+      char *text = tmt_read_stream_all(fp, limit, &len, &overflow);
+      assert((text != NULL) == (!broken && limit >= 10) && overflow == (limit < 10));
+      assert(text == NULL || len == 10);
+      free(text);
+      fclose(fp);
+    }
+  }
+  remove(path);
+  puts("PASS: read errors at the size limit");
+}
+
 int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr, "usage: %s <lexer.tsv> <interval.tsv>\n", argv[0]);
     return 1;
   }
+  test_strict_config();
+  test_undecodable_strings();
+  test_exit_gate();
+  test_cli_integers();
+  test_checkpoint_records();
+  test_read_limit_errors();
   test_simd_kernels();
   test_astra_review_regressions();
   test_flip_involution();

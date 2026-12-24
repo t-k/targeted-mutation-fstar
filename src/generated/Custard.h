@@ -9,6 +9,182 @@
 
 #include "tmt_krml_runtime.h"
 
+uint8_t TmtPulseLexer_peek(uint8_t *source, uint32_t size, uint32_t at);
+
+bool TmtPulseTypes_is_digit(uint8_t ch);
+
+bool TmtPulseRecord_is_number(uint8_t *source, uint32_t size, uint32_t first, uint32_t stop);
+
+extern uint8_t TmtPulseConfig_st_value;
+
+extern uint8_t TmtPulseConfig_tok_string;
+
+extern uint8_t TmtPulseConfig_tok_uint;
+
+extern uint8_t TmtPulseConfig_tok_true;
+
+extern uint8_t TmtPulseConfig_tok_false;
+
+bool TmtPulseConfig_is_scalar(uint8_t kind);
+
+extern uint8_t TmtPulseConfig_tok_other;
+
+extern uint8_t TmtPulseConfig_st_after_value;
+
+extern uint8_t TmtPulseConfig_st_error;
+
+extern uint8_t TmtPulseConfig_st_start;
+
+extern uint8_t TmtPulseConfig_tok_lbrace;
+
+extern uint8_t TmtPulseConfig_st_first_key;
+
+extern uint8_t TmtPulseConfig_st_colon;
+
+extern uint8_t TmtPulseConfig_tok_rbrace;
+
+extern uint8_t TmtPulseConfig_st_close;
+
+extern uint8_t TmtPulseConfig_st_key;
+
+extern uint8_t TmtPulseConfig_tok_colon;
+
+extern uint8_t TmtPulseConfig_tok_lbracket;
+
+extern uint8_t TmtPulseConfig_st_first_item;
+
+extern uint8_t TmtPulseConfig_tok_comma;
+
+extern uint8_t TmtPulseConfig_st_after_item;
+
+extern uint8_t TmtPulseConfig_tok_rbracket;
+
+extern uint8_t TmtPulseConfig_st_item;
+
+extern uint8_t TmtPulseConfig_tok_end;
+
+extern uint8_t TmtPulseConfig_st_accepted;
+
+uint8_t TmtPulseConfig_grammar_step(uint8_t state, uint8_t kind);
+
+uint8_t TmtPulseRecord_record_step(uint8_t state, uint8_t kind);
+
+bool TmtPulseText_is_unprintable(uint32_t c);
+
+uint32_t TmtPulseText_document_start(uint8_t *source, uint32_t size);
+
+typedef struct TmtPulseText_utf8_s
+{
+  uint32_t length;
+  uint8_t b0;
+  uint8_t b1;
+  uint8_t b2;
+  uint8_t b3;
+}
+TmtPulseText_utf8;
+
+bool TmtPulseText_valid_scalar(uint32_t c);
+
+uint8_t TmtPulseText_byte(uint32_t n);
+
+uint8_t TmtPulseText_tail(uint32_t n);
+
+TmtPulseText_utf8 TmtPulseText_utf8_encode(uint32_t c);
+
+typedef struct TmtPulseText_character_s
+{
+  uint32_t code;
+  uint32_t width;
+}
+TmtPulseText_character;
+
+uint8_t
+TmtPulseText_peek_until(uint8_t *source, uint32_t size, uint32_t stop, uint32_t at, uint32_t k);
+
+extern TmtPulseText_character TmtPulseText_bad_character;
+
+uint32_t TmtPulseText_word(uint8_t b);
+
+uint32_t TmtPulseText_hex_digit(uint8_t b);
+
+uint32_t TmtPulseText_hex4(uint8_t a, uint8_t b, uint8_t c, uint8_t d);
+
+bool TmtPulseText_is_high_surrogate(uint32_t c);
+
+bool TmtPulseText_is_low_surrogate(uint32_t c);
+
+TmtPulseText_character TmtPulseText_scalar_or_bad(uint32_t code, uint32_t width);
+
+uint32_t TmtPulseText_join_surrogates(uint32_t high, uint32_t low);
+
+uint32_t TmtPulseText_short_escape(uint8_t b);
+
+bool TmtPulseText_is_continuation(uint8_t b);
+
+uint32_t TmtPulseText_extend(uint32_t n, uint8_t b);
+
+TmtPulseText_character
+TmtPulseText_utf8_decode(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3);
+
+TmtPulseText_character
+TmtPulseText_next_character(uint8_t *source, uint32_t size, uint32_t stop, uint32_t at);
+
+typedef struct TmtPulseConfig_bounded_uint_s
+{
+  bool in_range;
+  uint32_t value;
+}
+TmtPulseConfig_bounded_uint;
+
+TmtPulseConfig_bounded_uint
+TmtPulseConfig_read_uint(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t first,
+  uint32_t stop,
+  uint32_t low,
+  uint32_t high
+);
+
+TmtPulseConfig_bounded_uint
+TmtPulseConfig_read_arg(uint8_t *source, uint32_t size, uint32_t low, uint32_t high);
+
+extern uint8_t TmtPulseConfig_ty_string;
+
+extern uint8_t TmtPulseConfig_ty_uint;
+
+extern uint8_t TmtPulseConfig_ty_bool;
+
+extern uint8_t TmtPulseConfig_ty_list;
+
+bool TmtPulseConfig_value_has_type(uint8_t ty, uint8_t kind);
+
+typedef struct TmtPulseConfig_token_s
+{
+  uint8_t kind;
+  uint32_t first;
+  uint32_t stop;
+}
+TmtPulseConfig_token;
+
+bool TmtPulseTypes_is_space(uint8_t ch);
+
+uint32_t TmtPulseConfig_skip_blank(uint8_t *source, uint32_t size, uint32_t start);
+
+uint32_t TmtPulseConfig_string_stop(uint8_t *source, uint32_t size, uint32_t first);
+
+extern uint8_t TmtPulseConfig_tok_invalid;
+
+bool TmtPulseTypes_is_alpha(uint8_t ch);
+
+bool TmtPulseConfig_is_word_byte(uint8_t ch);
+
+TmtPulseConfig_token TmtPulseConfig_word_token(uint8_t *source, uint32_t size, uint32_t first);
+
+uint8_t TmtPulseConfig_punct_kind(uint8_t ch);
+
+TmtPulseConfig_token TmtPulseConfig_next_token(uint8_t *source, uint32_t size, uint32_t start);
+
 typedef struct TmtPulseTypes_span_s
 {
   uint32_t first;
@@ -17,8 +193,6 @@ typedef struct TmtPulseTypes_span_s
   uint32_t col;
 }
 TmtPulseTypes_span;
-
-uint8_t TmtPulseLexer_peek(uint8_t *source, uint32_t size, uint32_t at);
 
 uint32_t TmtPulseLexer_skip_line_comment(uint8_t *source, uint32_t size, uint32_t start);
 
@@ -91,11 +265,7 @@ TmtPulseExtractor_mark_line_ignored(
 uint32_t
 TmtPulseLexer_skip_nested_block_comment(uint8_t *source, uint32_t size, uint32_t start);
 
-bool TmtPulseTypes_is_alpha(uint8_t ch);
-
 bool TmtPulseTypes_is_ident_start(uint8_t ch);
-
-bool TmtPulseTypes_is_digit(uint8_t ch);
 
 bool TmtPulseTypes_is_ident_continue(uint8_t ch);
 
@@ -445,21 +615,34 @@ TmtPulseInterval_synthesize_thresholds(
   TmtPulseInterval_observation obs
 );
 
+uint32_t
+TmtPulseTypes_exit_code(uint32_t signal, bool tool_error, bool incomplete, bool gap_found);
+
+extern uint8_t TmtPulseTypes_verdict_spec_gap;
+
+extern uint8_t TmtPulseTypes_verdict_survived;
+
+bool TmtPulseTypes_verdict_is_gap(uint8_t verdict);
+
+bool
+TmtPulseTypes_gap_fails_gate(
+  uint8_t verdict,
+  bool suppressed,
+  bool fail_on_gaps,
+  bool fail_on_spec_gaps
+);
+
 extern uint8_t TmtPulseTypes_verdict_ignored;
 
 extern uint8_t TmtPulseTypes_verdict_timeout;
 
 extern uint8_t TmtPulseTypes_verdict_proof_killed;
 
-extern uint8_t TmtPulseTypes_verdict_spec_gap;
-
 extern uint8_t TmtPulseTypes_verdict_unreached;
 
 extern uint8_t TmtPulseTypes_verdict_assertion_gap;
 
 extern uint8_t TmtPulseTypes_verdict_input_gap;
-
-extern uint8_t TmtPulseTypes_verdict_survived;
 
 uint8_t
 TmtPulseTypes_classify_verdict(

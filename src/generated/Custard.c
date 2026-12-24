@@ -11,6 +11,754 @@ uint8_t TmtPulseLexer_peek(uint8_t *source, uint32_t size, uint32_t at)
   return at < size ? source[(size_t)at] : 0U;
 }
 
+bool TmtPulseTypes_is_digit(uint8_t ch)
+{
+  return ch >= 48U && ch <= 57U;
+}
+
+bool TmtPulseRecord_is_number(uint8_t *source, uint32_t size, uint32_t first, uint32_t stop)
+{
+  uint8_t sign = TmtPulseLexer_peek(source, size, first);
+  uint32_t start = sign == 45U ? first + 1U : first;
+  uint32_t cursor = start;
+  uint32_t run_start = start;
+  bool ok = true;
+  while (true)
+  {
+    uint32_t at = cursor;
+    bool good = ok;
+    if (!(at < stop && good))
+      break;
+    uint32_t at0 = cursor;
+    uint8_t ch = TmtPulseLexer_peek(source, size, at0);
+    uint32_t r = run_start;
+    uint8_t lead = TmtPulseLexer_peek(source, size, start);
+    if (TmtPulseTypes_is_digit(ch) && !(r == start && at0 > start && lead == 48U))
+      cursor = at0 + 1U;
+    else if (ch == 46U && r == start && at0 > start)
+    {
+      run_start = at0 + 1U;
+      cursor = at0 + 1U;
+    }
+    else
+      ok = false;
+  }
+  bool good = ok;
+  uint32_t r = run_start;
+  return good && r < stop;
+}
+
+uint8_t TmtPulseConfig_st_value = 4U;
+
+uint8_t TmtPulseConfig_tok_string = 8U;
+
+uint8_t TmtPulseConfig_tok_uint = 9U;
+
+uint8_t TmtPulseConfig_tok_true = 10U;
+
+uint8_t TmtPulseConfig_tok_false = 11U;
+
+bool TmtPulseConfig_is_scalar(uint8_t kind)
+{
+  return
+    kind == TmtPulseConfig_tok_string || kind == TmtPulseConfig_tok_uint ||
+      kind == TmtPulseConfig_tok_true
+    || kind == TmtPulseConfig_tok_false;
+}
+
+uint8_t TmtPulseConfig_tok_other = 12U;
+
+uint8_t TmtPulseConfig_st_after_value = 5U;
+
+uint8_t TmtPulseConfig_st_error = 11U;
+
+uint8_t TmtPulseConfig_st_start = 0U;
+
+uint8_t TmtPulseConfig_tok_lbrace = 2U;
+
+uint8_t TmtPulseConfig_st_first_key = 1U;
+
+uint8_t TmtPulseConfig_st_colon = 3U;
+
+uint8_t TmtPulseConfig_tok_rbrace = 3U;
+
+uint8_t TmtPulseConfig_st_close = 9U;
+
+uint8_t TmtPulseConfig_st_key = 2U;
+
+uint8_t TmtPulseConfig_tok_colon = 6U;
+
+uint8_t TmtPulseConfig_tok_lbracket = 4U;
+
+uint8_t TmtPulseConfig_st_first_item = 6U;
+
+uint8_t TmtPulseConfig_tok_comma = 7U;
+
+uint8_t TmtPulseConfig_st_after_item = 8U;
+
+uint8_t TmtPulseConfig_tok_rbracket = 5U;
+
+uint8_t TmtPulseConfig_st_item = 7U;
+
+uint8_t TmtPulseConfig_tok_end = 0U;
+
+uint8_t TmtPulseConfig_st_accepted = 10U;
+
+uint8_t TmtPulseConfig_grammar_step(uint8_t state, uint8_t kind)
+{
+  if (state == TmtPulseConfig_st_start)
+    return
+      kind == TmtPulseConfig_tok_lbrace ? TmtPulseConfig_st_first_key
+                                        : TmtPulseConfig_st_error;
+  else if (state == TmtPulseConfig_st_first_key)
+    return
+      kind == TmtPulseConfig_tok_string ? TmtPulseConfig_st_colon
+                                        : kind == TmtPulseConfig_tok_rbrace ? TmtPulseConfig_st_close
+                                                                            : TmtPulseConfig_st_error;
+  else if (state == TmtPulseConfig_st_key)
+    return kind == TmtPulseConfig_tok_string ? TmtPulseConfig_st_colon : TmtPulseConfig_st_error;
+  else if (state == TmtPulseConfig_st_colon)
+    return kind == TmtPulseConfig_tok_colon ? TmtPulseConfig_st_value : TmtPulseConfig_st_error;
+  else if (state == TmtPulseConfig_st_value)
+  {
+    if (TmtPulseConfig_is_scalar(kind))
+      return TmtPulseConfig_st_after_value;
+    else
+      return
+        kind == TmtPulseConfig_tok_lbracket ? TmtPulseConfig_st_first_item
+                                            : TmtPulseConfig_st_error;
+  }
+  else
+    return
+      state == TmtPulseConfig_st_after_value ? kind == TmtPulseConfig_tok_comma ? TmtPulseConfig_st_key
+                                                                                : kind ==
+                                                                                  TmtPulseConfig_tok_rbrace ? TmtPulseConfig_st_close
+                                                                                                            : TmtPulseConfig_st_error
+                                             : state == TmtPulseConfig_st_first_item ? kind ==
+                                                                                       TmtPulseConfig_tok_string ? TmtPulseConfig_st_after_item
+                                                                                                                 : kind
+                                                                                                                 ==
+                                                                                                                   TmtPulseConfig_tok_rbracket ? TmtPulseConfig_st_after_value
+                                                                                                                                               : TmtPulseConfig_st_error
+                                                                                     : state ==
+                                                                                       TmtPulseConfig_st_item ? kind
+                                                                                                              ==
+                                                                                                                TmtPulseConfig_tok_string ? TmtPulseConfig_st_after_item
+                                                                                                                                          : TmtPulseConfig_st_error
+                                                                                                              : state
+                                                                                                              ==
+                                                                                                                TmtPulseConfig_st_after_item ? kind
+                                                                                                                                             ==
+                                                                                                                                               TmtPulseConfig_tok_comma ? TmtPulseConfig_st_item
+                                                                                                                                                                        : kind
+                                                                                                                                                                        ==
+                                                                                                                                                                          TmtPulseConfig_tok_rbracket ? TmtPulseConfig_st_after_value
+                                                                                                                                                                                                      : TmtPulseConfig_st_error
+                                                                                                                                             : state
+                                                                                                                                             ==
+                                                                                                                                               TmtPulseConfig_st_close ? kind
+                                                                                                                                                                       ==
+                                                                                                                                                                         TmtPulseConfig_tok_end ? TmtPulseConfig_st_accepted
+                                                                                                                                                                                                : TmtPulseConfig_st_error
+                                                                                                                                                                       : TmtPulseConfig_st_error;
+}
+
+uint8_t TmtPulseRecord_record_step(uint8_t state, uint8_t kind)
+{
+  if (state == TmtPulseConfig_st_value)
+  {
+    if (TmtPulseConfig_is_scalar(kind) || kind == TmtPulseConfig_tok_other)
+      return TmtPulseConfig_st_after_value;
+    else
+      return TmtPulseConfig_st_error;
+  }
+  else
+    return TmtPulseConfig_grammar_step(state, kind);
+}
+
+bool TmtPulseText_is_unprintable(uint32_t c)
+{
+  return
+    c < 32U || c >= 127U && c <= 159U || c == 0x61cU || c == 0x200eU || c == 0x200fU ||
+      c >= 0x2028U && c <= 0x202eU
+    || c >= 0x2066U && c <= 0x2069U
+    || c == 0xfeffU;
+}
+
+uint32_t TmtPulseText_document_start(uint8_t *source, uint32_t size)
+{
+  if (size >= 3U)
+  {
+    uint8_t b0 = TmtPulseLexer_peek(source, size, 0U);
+    uint8_t b1 = TmtPulseLexer_peek(source, size, 1U);
+    uint8_t b2 = TmtPulseLexer_peek(source, size, 2U);
+    return b0 == 239U && b1 == 187U && b2 == 191U ? 3U : 0U;
+  }
+  else
+    return 0U;
+}
+
+bool TmtPulseText_valid_scalar(uint32_t c)
+{
+  return c > 0U && c <= 0x10ffffU && !(c >= 0xd800U && c <= 0xdfffU);
+}
+
+uint8_t TmtPulseText_byte(uint32_t n)
+{
+  return (uint8_t)n;
+}
+
+uint8_t TmtPulseText_tail(uint32_t n)
+{
+  return TmtPulseText_byte(128U + n % 64U);
+}
+
+TmtPulseText_utf8 TmtPulseText_utf8_encode(uint32_t c)
+{
+  uint32_t c1 = c / 64U;
+  uint32_t c2 = c1 / 64U;
+  uint32_t c3 = c2 / 64U;
+  if (!TmtPulseText_valid_scalar(c))
+    return ((TmtPulseText_utf8){ .length = 0U, .b0 = 0U, .b1 = 0U, .b2 = 0U, .b3 = 0U });
+  else if (c < 128U)
+    return
+      (
+        (TmtPulseText_utf8){
+          .length = 1U,
+          .b0 = TmtPulseText_byte(c),
+          .b1 = 0U,
+          .b2 = 0U,
+          .b3 = 0U
+        }
+      );
+  else if (c < 2048U)
+    return
+      (
+        (TmtPulseText_utf8){
+          .length = 2U,
+          .b0 = TmtPulseText_byte(192U + c1),
+          .b1 = TmtPulseText_tail(c),
+          .b2 = 0U,
+          .b3 = 0U
+        }
+      );
+  else if (c < 65536U)
+    return
+      (
+        (TmtPulseText_utf8){
+          .length = 3U,
+          .b0 = TmtPulseText_byte(224U + c2),
+          .b1 = TmtPulseText_tail(c1),
+          .b2 = TmtPulseText_tail(c),
+          .b3 = 0U
+        }
+      );
+  else
+    return
+      (
+        (TmtPulseText_utf8){
+          .length = 4U,
+          .b0 = TmtPulseText_byte(240U + c3),
+          .b1 = TmtPulseText_tail(c2),
+          .b2 = TmtPulseText_tail(c1),
+          .b3 = TmtPulseText_tail(c)
+        }
+      );
+}
+
+uint8_t
+TmtPulseText_peek_until(uint8_t *source, uint32_t size, uint32_t stop, uint32_t at, uint32_t k)
+{
+  if (k < stop - at)
+    return TmtPulseLexer_peek(source, size, at + k);
+  else
+    return 0U;
+}
+
+TmtPulseText_character TmtPulseText_bad_character = { .code = 0U, .width = 0U };
+
+uint32_t TmtPulseText_word(uint8_t b)
+{
+  return (uint32_t)b;
+}
+
+uint32_t TmtPulseText_hex_digit(uint8_t b)
+{
+  if (TmtPulseTypes_is_digit(b))
+    return TmtPulseText_word(b) - 48U;
+  else if (b >= 65U && b <= 70U)
+    return TmtPulseText_word(b) - 55U;
+  else if (b >= 97U && b <= 102U)
+    return TmtPulseText_word(b) - 87U;
+  else
+    return 16U;
+}
+
+uint32_t TmtPulseText_hex4(uint8_t a, uint8_t b, uint8_t c, uint8_t d)
+{
+  uint32_t a1 = TmtPulseText_hex_digit(a);
+  uint32_t b1 = TmtPulseText_hex_digit(b);
+  uint32_t c1 = TmtPulseText_hex_digit(c);
+  uint32_t d1 = TmtPulseText_hex_digit(d);
+  return
+    a1 < 16U && b1 < 16U && c1 < 16U && d1 < 16U ? a1 * 4096U + (b1 * 256U + (c1 * 16U + d1))
+                                                 : 65536U;
+}
+
+bool TmtPulseText_is_high_surrogate(uint32_t c)
+{
+  return c >= 0xd800U && c <= 0xdbffU;
+}
+
+bool TmtPulseText_is_low_surrogate(uint32_t c)
+{
+  return c >= 0xdc00U && c <= 0xdfffU;
+}
+
+TmtPulseText_character TmtPulseText_scalar_or_bad(uint32_t code, uint32_t width)
+{
+  if (TmtPulseText_valid_scalar(code))
+    return ((TmtPulseText_character){ .code = code, .width = width });
+  else
+    return TmtPulseText_bad_character;
+}
+
+uint32_t TmtPulseText_join_surrogates(uint32_t high, uint32_t low)
+{
+  return 65536U + ((high - 0xd800U) * 1024U + (low - 0xdc00U));
+}
+
+uint32_t TmtPulseText_short_escape(uint8_t b)
+{
+  if (b == 34U || b == 92U || b == 47U)
+    return TmtPulseText_word(b);
+  else
+    return
+      b == 98U ? 8U
+               : b == 102U ? 12U : b == 110U ? 10U : b == 114U ? 13U : b == 116U ? 9U : 0U;
+}
+
+bool TmtPulseText_is_continuation(uint8_t b)
+{
+  return b >= 128U && b <= 191U;
+}
+
+uint32_t TmtPulseText_extend(uint32_t n, uint8_t b)
+{
+  return 64U * n + (TmtPulseText_word(b) - 128U);
+}
+
+TmtPulseText_character TmtPulseText_utf8_decode(uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3)
+{
+  if (b0 < 128U)
+    return TmtPulseText_scalar_or_bad(TmtPulseText_word(b0), 1U);
+  else if (b0 >= 194U && b0 <= 223U && TmtPulseText_is_continuation(b1))
+    return TmtPulseText_scalar_or_bad(TmtPulseText_extend(TmtPulseText_word(b0) - 192U, b1), 2U);
+  else if
+  (
+    b0 >= 224U && b0 <= 239U && TmtPulseText_is_continuation(b1) &&
+      TmtPulseText_is_continuation(b2)
+  )
+  {
+    uint32_t c = TmtPulseText_extend(TmtPulseText_extend(TmtPulseText_word(b0) - 224U, b1), b2);
+    if (c < 2048U)
+      return TmtPulseText_bad_character;
+    else
+      return TmtPulseText_scalar_or_bad(c, 3U);
+  }
+  else if
+  (
+    b0 >= 240U && b0 <= 244U && TmtPulseText_is_continuation(b1) &&
+      TmtPulseText_is_continuation(b2)
+    && TmtPulseText_is_continuation(b3)
+  )
+  {
+    uint32_t
+    c =
+      TmtPulseText_extend(TmtPulseText_extend(TmtPulseText_extend(TmtPulseText_word(b0) - 240U, b1),
+          b2),
+        b3);
+    if (c < 65536U)
+      return TmtPulseText_bad_character;
+    else
+      return TmtPulseText_scalar_or_bad(c, 4U);
+  }
+  else
+    return TmtPulseText_bad_character;
+}
+
+TmtPulseText_character
+TmtPulseText_next_character(uint8_t *source, uint32_t size, uint32_t stop, uint32_t at)
+{
+  uint8_t b0 = TmtPulseText_peek_until(source, size, stop, at, 0U);
+  uint8_t b1 = TmtPulseText_peek_until(source, size, stop, at, 1U);
+  uint8_t b2 = TmtPulseText_peek_until(source, size, stop, at, 2U);
+  uint8_t b3 = TmtPulseText_peek_until(source, size, stop, at, 3U);
+  if (b0 < 32U || b0 == 34U)
+    return TmtPulseText_bad_character;
+  else if (b0 == 92U)
+  {
+    if (b1 == 117U)
+    {
+      uint8_t b4 = TmtPulseText_peek_until(source, size, stop, at, 4U);
+      uint8_t b5 = TmtPulseText_peek_until(source, size, stop, at, 5U);
+      uint32_t high = TmtPulseText_hex4(b2, b3, b4, b5);
+      if (TmtPulseText_is_high_surrogate(high))
+      {
+        uint8_t b6 = TmtPulseText_peek_until(source, size, stop, at, 6U);
+        uint8_t b7 = TmtPulseText_peek_until(source, size, stop, at, 7U);
+        uint8_t b8 = TmtPulseText_peek_until(source, size, stop, at, 8U);
+        uint8_t b9 = TmtPulseText_peek_until(source, size, stop, at, 9U);
+        uint8_t b10 = TmtPulseText_peek_until(source, size, stop, at, 10U);
+        uint8_t b11 = TmtPulseText_peek_until(source, size, stop, at, 11U);
+        uint32_t low = TmtPulseText_hex4(b8, b9, b10, b11);
+        if (b6 == 92U && b7 == 117U && TmtPulseText_is_low_surrogate(low))
+          return TmtPulseText_scalar_or_bad(TmtPulseText_join_surrogates(high, low), 12U);
+        else
+          return TmtPulseText_bad_character;
+      }
+      else if (high < 65536U)
+        return TmtPulseText_scalar_or_bad(high, 6U);
+      else
+        return TmtPulseText_bad_character;
+    }
+    else
+      return TmtPulseText_scalar_or_bad(TmtPulseText_short_escape(b1), 2U);
+  }
+  else
+    return TmtPulseText_utf8_decode(b0, b1, b2, b3);
+}
+
+TmtPulseConfig_bounded_uint
+TmtPulseConfig_read_uint(
+  uint8_t *source,
+  uint32_t size,
+  uint32_t first,
+  uint32_t stop,
+  uint32_t low,
+  uint32_t high
+)
+{
+  uint32_t cursor = first;
+  uint64_t acc = 0ULL;
+  bool fits = true;
+  uint64_t limit = (uint64_t)high;
+  while (true)
+  {
+    uint32_t at = cursor;
+    bool ok = fits;
+    if (!(at < stop && ok))
+      break;
+    uint32_t at0 = cursor;
+    uint8_t ch = TmtPulseLexer_peek(source, size, at0);
+    uint64_t v = acc;
+    uint64_t d = (uint64_t)((uint32_t)ch - 48U & 0xFFU);
+    uint64_t next = v * 10ULL + d;
+    acc = next;
+    fits = next <= limit;
+    cursor = at0 + 1U;
+  }
+  uint64_t v = acc;
+  bool ok = fits;
+  if (ok)
+  {
+    uint32_t value = (uint32_t)v;
+    return ((TmtPulseConfig_bounded_uint){ .in_range = low <= value, .value = value });
+  }
+  else
+    return ((TmtPulseConfig_bounded_uint){ .in_range = false, .value = 0U });
+}
+
+TmtPulseConfig_bounded_uint
+TmtPulseConfig_read_arg(uint8_t *source, uint32_t size, uint32_t low, uint32_t high)
+{
+  uint32_t cursor = 0U;
+  while (true)
+  {
+    uint32_t at = cursor;
+    bool ite;
+    if (at < size)
+    {
+      uint8_t ch = TmtPulseLexer_peek(source, size, at);
+      ite = TmtPulseTypes_is_digit(ch);
+    }
+    else
+      ite = false;
+    if (!ite)
+      break;
+    uint32_t __anf0 = cursor;
+    cursor = __anf0 + 1U;
+  }
+  uint32_t stop = cursor;
+  if (stop == size && size > 0U)
+    return TmtPulseConfig_read_uint(source, size, 0U, size, low, high);
+  else
+    return ((TmtPulseConfig_bounded_uint){ .in_range = false, .value = 0U });
+}
+
+uint8_t TmtPulseConfig_ty_string = 1U;
+
+uint8_t TmtPulseConfig_ty_uint = 2U;
+
+uint8_t TmtPulseConfig_ty_bool = 3U;
+
+uint8_t TmtPulseConfig_ty_list = 4U;
+
+bool TmtPulseConfig_value_has_type(uint8_t ty, uint8_t kind)
+{
+  return
+    ty == TmtPulseConfig_ty_string ? kind == TmtPulseConfig_tok_string
+                                   : ty == TmtPulseConfig_ty_uint ? kind == TmtPulseConfig_tok_uint
+                                                                  : ty == TmtPulseConfig_ty_bool ? kind
+                                                                                                 ==
+                                                                                                   TmtPulseConfig_tok_true
+                                                                                                 ||
+                                                                                                   kind
+                                                                                                   ==
+                                                                                                     TmtPulseConfig_tok_false
+                                                                                                 : ty
+                                                                                                 ==
+                                                                                                   TmtPulseConfig_ty_list
+                                                                                                 &&
+                                                                                                   (kind
+                                                                                                   ==
+                                                                                                     TmtPulseConfig_tok_string
+                                                                                                   ||
+                                                                                                     kind
+                                                                                                     ==
+                                                                                                       TmtPulseConfig_tok_lbracket);
+}
+
+bool TmtPulseTypes_is_space(uint8_t ch)
+{
+  return ch == 32U || ch == 9U || ch == 10U || ch == 13U;
+}
+
+uint32_t TmtPulseConfig_skip_blank(uint8_t *source, uint32_t size, uint32_t start)
+{
+  uint32_t cursor = start;
+  while (true)
+  {
+    uint32_t at = cursor;
+    bool ite;
+    if (at < size)
+    {
+      uint8_t ch = TmtPulseLexer_peek(source, size, at);
+      ite = TmtPulseTypes_is_space(ch);
+    }
+    else
+      ite = false;
+    if (!ite)
+      break;
+    uint32_t __anf0 = cursor;
+    cursor = __anf0 + 1U;
+  }
+  return cursor;
+}
+
+uint32_t TmtPulseConfig_string_stop(uint8_t *source, uint32_t size, uint32_t first)
+{
+  uint32_t cursor = first + 1U;
+  bool escaped = false;
+  uint32_t result = first;
+  bool running = true;
+  while (running)
+  {
+    uint32_t at = cursor;
+    if (at < size)
+    {
+      uint8_t ch = TmtPulseLexer_peek(source, size, at);
+      if (ch < 32U)
+        running = false;
+      else
+      {
+        uint32_t next = at + 1U;
+        bool e = escaped;
+        if (ch == 34U && !e)
+        {
+          result = next;
+          running = false;
+        }
+        else
+          escaped = ch == 92U && !e;
+        cursor = next;
+      }
+    }
+    else
+      running = false;
+  }
+  return result;
+}
+
+uint8_t TmtPulseConfig_tok_invalid = 1U;
+
+bool TmtPulseTypes_is_alpha(uint8_t ch)
+{
+  return ch >= 65U && ch <= 90U || ch >= 97U && ch <= 122U;
+}
+
+bool TmtPulseConfig_is_word_byte(uint8_t ch)
+{
+  return
+    TmtPulseTypes_is_alpha(ch) || TmtPulseTypes_is_digit(ch) || ch == 43U || ch == 45U || ch == 46U
+    || ch == 95U;
+}
+
+TmtPulseConfig_token TmtPulseConfig_word_token(uint8_t *source, uint32_t size, uint32_t first)
+{
+  uint32_t cursor = first;
+  bool numeric = true;
+  while (true)
+  {
+    uint32_t at = cursor;
+    bool ite;
+    if (at < size)
+    {
+      uint8_t ch = TmtPulseLexer_peek(source, size, at);
+      ite = TmtPulseConfig_is_word_byte(ch);
+    }
+    else
+      ite = false;
+    if (!ite)
+      break;
+    uint32_t at0 = cursor;
+    uint8_t ch = TmtPulseLexer_peek(source, size, at0);
+    if (!TmtPulseTypes_is_digit(ch))
+      numeric = false;
+    cursor = at0 + 1U;
+  }
+  uint32_t stop = cursor;
+  bool n = numeric;
+  uint8_t c0 = TmtPulseLexer_peek(source, size, first);
+  uint32_t len = stop - first;
+  if (n)
+    return
+      c0 == 48U && len > 1U ? (
+                              (TmtPulseConfig_token){
+                                .kind = TmtPulseConfig_tok_other,
+                                .first = first,
+                                .stop = stop
+                              }
+                            )
+                            : (
+                              (TmtPulseConfig_token){
+                                .kind = TmtPulseConfig_tok_uint,
+                                .first = first,
+                                .stop = stop
+                              }
+                            );
+  else if (len == 4U)
+  {
+    uint8_t c1 = TmtPulseLexer_peek(source, size, first + 1U);
+    uint8_t c2 = TmtPulseLexer_peek(source, size, first + 2U);
+    uint8_t c3 = TmtPulseLexer_peek(source, size, first + 3U);
+    return
+      c0 == 116U && c1 == 114U && c2 == 117U && c3 == 101U ? (
+                                                             (TmtPulseConfig_token){
+                                                               .kind = TmtPulseConfig_tok_true,
+                                                               .first = first,
+                                                               .stop = stop
+                                                             }
+                                                           )
+                                                           : (
+                                                             (TmtPulseConfig_token){
+                                                               .kind = TmtPulseConfig_tok_other,
+                                                               .first = first,
+                                                               .stop = stop
+                                                             }
+                                                           );
+  }
+  else if (len == 5U)
+  {
+    uint8_t c1 = TmtPulseLexer_peek(source, size, first + 1U);
+    uint8_t c2 = TmtPulseLexer_peek(source, size, first + 2U);
+    uint8_t c3 = TmtPulseLexer_peek(source, size, first + 3U);
+    uint8_t c4 = TmtPulseLexer_peek(source, size, first + 4U);
+    return
+      c0 == 102U && c1 == 97U && c2 == 108U && c3 == 115U && c4 == 101U ? (
+                                                                          (TmtPulseConfig_token){
+                                                                            .kind = TmtPulseConfig_tok_false,
+                                                                            .first = first,
+                                                                            .stop = stop
+                                                                          }
+                                                                        )
+                                                                        : (
+                                                                          (TmtPulseConfig_token){
+                                                                            .kind = TmtPulseConfig_tok_other,
+                                                                            .first = first,
+                                                                            .stop = stop
+                                                                          }
+                                                                        );
+  }
+  else
+    return
+      ((TmtPulseConfig_token){ .kind = TmtPulseConfig_tok_other, .first = first, .stop = stop });
+}
+
+uint8_t TmtPulseConfig_punct_kind(uint8_t ch)
+{
+  return
+    ch == 123U ? TmtPulseConfig_tok_lbrace
+               : ch == 125U ? TmtPulseConfig_tok_rbrace
+                            : ch == 91U ? TmtPulseConfig_tok_lbracket
+                                        : ch == 93U ? TmtPulseConfig_tok_rbracket
+                                                    : ch == 58U ? TmtPulseConfig_tok_colon
+                                                                : ch == 44U ? TmtPulseConfig_tok_comma
+                                                                            : TmtPulseConfig_tok_invalid;
+}
+
+TmtPulseConfig_token TmtPulseConfig_next_token(uint8_t *source, uint32_t size, uint32_t start)
+{
+  uint32_t first = TmtPulseConfig_skip_blank(source, size, start);
+  if (first < size)
+  {
+    uint8_t ch = TmtPulseLexer_peek(source, size, first);
+    if (ch == 34U)
+    {
+      uint32_t stop = TmtPulseConfig_string_stop(source, size, first);
+      return
+        stop == first ? (
+                        (TmtPulseConfig_token){
+                          .kind = TmtPulseConfig_tok_invalid,
+                          .first = first,
+                          .stop = first
+                        }
+                      )
+                      : (
+                        (TmtPulseConfig_token){
+                          .kind = TmtPulseConfig_tok_string,
+                          .first = first,
+                          .stop = stop
+                        }
+                      );
+    }
+    else if (TmtPulseConfig_is_word_byte(ch))
+      return TmtPulseConfig_word_token(source, size, first);
+    else
+    {
+      uint8_t kind = TmtPulseConfig_punct_kind(ch);
+      return
+        kind == TmtPulseConfig_tok_invalid ? (
+                                             (TmtPulseConfig_token){
+                                               .kind = TmtPulseConfig_tok_invalid,
+                                               .first = first,
+                                               .stop = first
+                                             }
+                                           )
+                                           : (
+                                             (TmtPulseConfig_token){
+                                               .kind = kind,
+                                               .first = first,
+                                               .stop = first + 1U
+                                             }
+                                           );
+    }
+  }
+  else
+    return
+      ((TmtPulseConfig_token){ .kind = TmtPulseConfig_tok_end, .first = first, .stop = first });
+}
+
 uint32_t TmtPulseLexer_skip_line_comment(uint8_t *source, uint32_t size, uint32_t start)
 {
   uint32_t cursor = start;
@@ -376,19 +1124,9 @@ TmtPulseLexer_skip_nested_block_comment(uint8_t *source, uint32_t size, uint32_t
   return cursor;
 }
 
-bool TmtPulseTypes_is_alpha(uint8_t ch)
-{
-  return ch >= 65U && ch <= 90U || ch >= 97U && ch <= 122U;
-}
-
 bool TmtPulseTypes_is_ident_start(uint8_t ch)
 {
   return TmtPulseTypes_is_alpha(ch) || ch == 95U;
-}
-
-bool TmtPulseTypes_is_digit(uint8_t ch)
-{
-  return ch >= 48U && ch <= 57U;
 }
 
 bool TmtPulseTypes_is_ident_continue(uint8_t ch)
@@ -2502,21 +3240,46 @@ TmtPulseInterval_synthesize_thresholds(
       );
 }
 
+uint32_t
+TmtPulseTypes_exit_code(uint32_t signal, bool tool_error, bool incomplete, bool gap_found)
+{
+  return signal > 0U ? 128U + signal : tool_error ? 1U : incomplete ? 3U : gap_found ? 2U : 0U;
+}
+
+uint8_t TmtPulseTypes_verdict_spec_gap = 2U;
+
+uint8_t TmtPulseTypes_verdict_survived = 5U;
+
+bool TmtPulseTypes_verdict_is_gap(uint8_t verdict)
+{
+  return verdict >= TmtPulseTypes_verdict_spec_gap && verdict <= TmtPulseTypes_verdict_survived;
+}
+
+bool
+TmtPulseTypes_gap_fails_gate(
+  uint8_t verdict,
+  bool suppressed,
+  bool fail_on_gaps,
+  bool fail_on_spec_gaps
+)
+{
+  return
+    !suppressed &&
+      (fail_on_gaps && TmtPulseTypes_verdict_is_gap(verdict) ||
+        fail_on_spec_gaps && verdict == TmtPulseTypes_verdict_spec_gap);
+}
+
 uint8_t TmtPulseTypes_verdict_ignored = 8U;
 
 uint8_t TmtPulseTypes_verdict_timeout = 7U;
 
 uint8_t TmtPulseTypes_verdict_proof_killed = 1U;
 
-uint8_t TmtPulseTypes_verdict_spec_gap = 2U;
-
 uint8_t TmtPulseTypes_verdict_unreached = 6U;
 
 uint8_t TmtPulseTypes_verdict_assertion_gap = 4U;
 
 uint8_t TmtPulseTypes_verdict_input_gap = 3U;
-
-uint8_t TmtPulseTypes_verdict_survived = 5U;
 
 uint8_t
 TmtPulseTypes_classify_verdict(

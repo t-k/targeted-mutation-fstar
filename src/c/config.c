@@ -6,6 +6,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 void tmt_config_init(tmt_config *cfg) {
   memset(cfg, 0, sizeof(*cfg));
   cfg->format = TMT_FMT_AUTO;
+  cfg->fail_on_gaps = true;
   cfg->z3rlimit = 20;
   cfg->timeout_sec = 30;
   cfg->kill_grace_sec = 2;
@@ -49,145 +51,6 @@ void tmt_config_init(tmt_config *cfg) {
 #endif
 }
 
-static const char *find_json_string(const char *json, const char *key, char *out, size_t cap) {
-  char pat[128];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *p = strstr(json, pat);
-  if (!p) return NULL;
-  p += strlen(pat);
-  while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')) p++;
-  if (*p != '"') return NULL;
-  p++;
-  size_t i = 0;
-  while (*p && *p != '"' && i + 1 < cap) {
-    if (*p == '\\' && p[1]) p++;
-    out[i++] = *p++;
-  }
-  out[i] = '\0';
-  return out;
-}
-
-static bool find_json_uint(const char *json, const char *key, uint32_t *out) {
-  char pat[128];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *p = strstr(json, pat);
-  if (!p) return false;
-  p += strlen(pat);
-  while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')) p++;
-  if (!isdigit((unsigned char)*p)) return false;
-  *out = (uint32_t)strtoul(p, NULL, 10);
-  return true;
-}
-
-static bool find_json_uint_strict(const char *json, const char *key, uint32_t max_val,
-                                  uint32_t *out, bool *found_invalid) {
-  if (found_invalid) *found_invalid = false;
-  const char *p = json;
-  int obj_depth = 0;
-  int arr_depth = 0;
-  while (*p) {
-    if (*p == '{') { obj_depth++; p++; continue; }
-    if (*p == '}') { if (obj_depth > 0) obj_depth--; p++; continue; }
-    if (*p == '[') { arr_depth++; p++; continue; }
-    if (*p == ']') { if (arr_depth > 0) arr_depth--; p++; continue; }
-    if (*p == '"') {
-      p++;
-      char kbuf[128];
-      size_t ki = 0;
-      while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) p++;
-        if (ki + 1 < sizeof(kbuf)) kbuf[ki++] = *p;
-        p++;
-      }
-      kbuf[ki] = '\0';
-      if (*p == '"') p++;
-      if (obj_depth == 1 && arr_depth == 0 && strcmp(kbuf, key) == 0) {
-        const char *q = p;
-        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-        if (*q == ':') {
-          q++;
-          while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-          if (!isdigit((unsigned char)*q)) {
-            if (found_invalid) *found_invalid = true;
-            return false;
-          }
-          errno = 0;
-          char *end = NULL;
-          unsigned long v = strtoul(q, &end, 10);
-          if (errno == ERANGE || !end || end == q || v > (unsigned long)max_val) {
-            if (found_invalid) *found_invalid = true;
-            return false;
-          }
-          while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') end++;
-          if (*end != '\0' && *end != ',' && *end != '}') {
-            if (found_invalid) *found_invalid = true;
-            return false;
-          }
-          *out = (uint32_t)v;
-          return true;
-        }
-      }
-      continue;
-    }
-    p++;
-  }
-  return false;
-}
-
-static bool find_json_bool(const char *json, const char *key, bool *out) {
-  char pat[128];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *p = strstr(json, pat);
-  if (!p) return false;
-  p += strlen(pat);
-  while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')) p++;
-  if (strncmp(p, "true", 4) == 0) { *out = true; return true; }
-  if (strncmp(p, "false", 5) == 0) { *out = false; return true; }
-  return false;
-}
-
-static void find_json_string_list(const char *json, const char *key,
-                                  char out[][TMT_MAX_PATH], uint32_t *count, uint32_t max_count) {
-  char pat[128];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char *p = strstr(json, pat);
-  if (!p) return;
-  p += strlen(pat);
-  while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ':')) p++;
-  if (*p == '"') {
-    p++;
-    char tmp[TMT_MAX_PATH];
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < sizeof(tmp)) {
-      if (*p == '\\' && p[1]) p++;
-      tmp[i++] = *p++;
-    }
-    tmp[i] = '\0';
-    if (i > 0 && *count < max_count) {
-      snprintf(out[(*count)++], TMT_MAX_PATH, "%s", tmp);
-    }
-    return;
-  }
-  if (*p != '[') return;
-  p++;
-  while (*p && *p != ']' && *count < max_count) {
-    while (*p && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',')) p++;
-    if (*p != '"') break;
-    p++;
-    char tmp[TMT_MAX_PATH];
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < sizeof(tmp)) {
-      if (*p == '\\' && p[1]) p++;
-      tmp[i++] = *p++;
-    }
-    tmp[i] = '\0';
-    if (*p == '"') p++;
-    if (i > 0) {
-      snprintf(out[(*count)++], TMT_MAX_PATH, "%s", tmp);
-    }
-  }
-}
-
 static bool valid_env_key_name(const char *k) {
   if (!k || !k[0]) return false;
   size_t n = strlen(k);
@@ -199,159 +62,31 @@ static bool valid_env_key_name(const char *k) {
   return true;
 }
 
-static int cfg_hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-  return -1;
-}
-
-static bool cfg_read_json_string(const char **pp, char *out, size_t cap, bool *overflow_out) {
-  if (overflow_out) *overflow_out = false;
-  const char *p = *pp;
-  if (*p != '"') return false;
-  p++;
-  size_t i = 0;
-  while (*p && *p != '"') {
-    unsigned char ch = (unsigned char)*p++;
-    if (ch < 0x20) return false;
-    if (ch == '\\') {
-      if (!*p) return false;
-      char esc = *p++;
-      if (esc == 'u') {
-        int h0 = p[0] ? cfg_hex_val(p[0]) : -1;
-        int h1 = p[1] ? cfg_hex_val(p[1]) : -1;
-        int h2 = p[2] ? cfg_hex_val(p[2]) : -1;
-        int h3 = p[3] ? cfg_hex_val(p[3]) : -1;
-        if (h0 < 0 || h1 < 0 || h2 < 0 || h3 < 0) return false;
-        p += 4;
-        uint32_t cp = (uint32_t)((h0 << 12) | (h1 << 8) | (h2 << 4) | h3);
-        if (cp == 0 || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
-        if (cp <= 0x7F) {
-          if (out && cap > 0) {
-            if (i + 1 < cap) out[i++] = (char)cp;
-            else if (overflow_out) *overflow_out = true;
-          }
-        } else {
-          /* Non-ASCII env key: store UTF-8 bytes */
-          char ubuf[3];
-          size_t un = 0;
-          if (cp <= 0x7FF) {
-            ubuf[un++] = (char)(0xC0 | (cp >> 6));
-            ubuf[un++] = (char)(0x80 | (cp & 0x3F));
-          } else {
-            ubuf[un++] = (char)(0xE0 | (cp >> 12));
-            ubuf[un++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-            ubuf[un++] = (char)(0x80 | (cp & 0x3F));
-          }
-          if (out && cap > 0) {
-            if (i + un < cap) { memcpy(out + i, ubuf, un); i += un; }
-            else if (overflow_out) *overflow_out = true;
-          }
-        }
-        continue;
-      }
-      char dec = 0;
-      switch (esc) {
-        case '"':  dec = '"'; break;
-        case '\\': dec = '\\'; break;
-        case '/':  dec = '/'; break;
-        case 'b':  dec = '\b'; break;
-        case 'f':  dec = '\f'; break;
-        case 'n':  dec = '\n'; break;
-        case 'r':  dec = '\r'; break;
-        case 't':  dec = '\t'; break;
-        default:   return false;
-      }
-      if (out && cap > 0) {
-        if (i + 1 < cap) out[i++] = dec;
-        else if (overflow_out) *overflow_out = true;
-      }
-      continue;
+/* Decodes a string token. TmtPulseText (verified) keeps every read inside the token and
+   accepts only valid escapes, surrogate pairs, and UTF-8. On failure out is an empty string. */
+bool cfg_read_json_string(char *json, uint32_t len, TmtPulseConfig_token tok,
+                          char *out, size_t cap, bool *overflow_out) {
+  const uint32_t closing_quote = tok.stop - 1;
+  size_t used = 0;
+  *overflow_out = false;
+  for (uint32_t at = tok.first + 1; at < closing_quote;) {
+    TmtPulseText_character ch = TmtPulseText_next_character((uint8_t *)json, len, closing_quote, at);
+    if (ch.width == 0) {
+      if (cap > 0) out[0] = '\0';
+      return false;
     }
-    if (out && cap > 0) {
-      if (i + 1 < cap) out[i++] = (char)ch;
-      else if (overflow_out) *overflow_out = true;
+    TmtPulseText_utf8 enc = TmtPulseText_utf8_encode(ch.code);
+    const uint8_t bytes[4] = { enc.b0, enc.b1, enc.b2, enc.b3 };
+    if (used + enc.length < cap) {
+      memcpy(out + used, bytes, enc.length);
+      used += enc.length;
+    } else {
+      *overflow_out = true;
     }
+    at += ch.width;
   }
-  if (*p != '"') return false;
-  p++;
-  if (out && cap > 0) out[i] = '\0';
-  *pp = p;
+  if (cap > 0) out[used] = '\0';
   return true;
-}
-
-static void find_json_env_list(const char *json, const char *key,
-                               const char *path, tmt_config *cfg) {
-  const char *p = json;
-  int obj_depth = 0;
-  int arr_depth = 0;
-  while (*p) {
-    if (*p == '{') { obj_depth++; p++; continue; }
-    if (*p == '}') { if (obj_depth > 0) obj_depth--; p++; continue; }
-    if (*p == '[') { arr_depth++; p++; continue; }
-    if (*p == ']') { if (arr_depth > 0) arr_depth--; p++; continue; }
-    if (*p == '"') {
-      char kbuf[128] = "";
-      bool kov = false;
-      if (!cfg_read_json_string(&p, kbuf, sizeof(kbuf), &kov)) return;
-      if (obj_depth == 1 && arr_depth == 0 && !kov && strcmp(kbuf, key) == 0) {
-        const char *q = p;
-        while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-        if (*q == ':') {
-          q++;
-          while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-          if (*q == '"') {
-            char tmp[128] = "";
-            bool ov = false;
-            if (!cfg_read_json_string(&q, tmp, sizeof(tmp), &ov) || ov || !valid_env_key_name(tmp)) {
-              cfg->config_load_failed = true;
-              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
-                       "invalid checkpointEnv entry in '%s' (expected variable name without '=', whitespace, or control chars)", path);
-              return;
-            }
-            if (cfg->checkpoint_env_count >= TMT_MAX_CHECKPOINT_ENVS) {
-              cfg->config_load_failed = true;
-              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
-                       "too many checkpointEnv entries in '%s' (max %d)", path, TMT_MAX_CHECKPOINT_ENVS);
-              return;
-            }
-            snprintf(cfg->checkpoint_envs[cfg->checkpoint_env_count++], 128, "%s", tmp);
-            return;
-          }
-          if (*q != '[') {
-            cfg->config_load_failed = true;
-            snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
-                     "invalid checkpointEnv in '%s' (expected string or array of strings)", path);
-            return;
-          }
-          q++;
-          while (*q && *q != ']') {
-            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n' || *q == ',') q++;
-            if (*q == ']') break;
-            char tmp[128] = "";
-            bool ov = false;
-            if (*q != '"' || !cfg_read_json_string(&q, tmp, sizeof(tmp), &ov) || ov || !valid_env_key_name(tmp)) {
-              cfg->config_load_failed = true;
-              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
-                       "invalid checkpointEnv entry in '%s' (expected variable name without '=', whitespace, or control chars)", path);
-              return;
-            }
-            if (cfg->checkpoint_env_count >= TMT_MAX_CHECKPOINT_ENVS) {
-              cfg->config_load_failed = true;
-              snprintf(cfg->config_load_error, sizeof(cfg->config_load_error),
-                       "too many checkpointEnv entries in '%s' (max %d)", path, TMT_MAX_CHECKPOINT_ENVS);
-              return;
-            }
-            snprintf(cfg->checkpoint_envs[cfg->checkpoint_env_count++], 128, "%s", tmp);
-          }
-          return;
-        }
-      }
-      continue;
-    }
-    p++;
-  }
 }
 
 static bool parse_test_mode(tmt_config *cfg, const char *mode) {
@@ -362,124 +97,182 @@ static bool parse_test_mode(tmt_config *cfg, const char *mode) {
   return true;
 }
 
-static bool is_known_config_key(const char *key) {
-  static const char *const known[] = {
-    "$schema", "fstar", "krml", "fstarArgs", "testCmd", "testMode", "afterAbnormalExit", "afterFailedTrial",
-    "cFile", "cTestCmd",
-    "baseline", "include", "exclude", "checkpointInputs", "checkpointEnv", "skipKilledFrom",
-    "z3rlimit", "timeout", "baselineTimeout", "killGrace", "concurrency",
-    "proofOnly", "auditIgnores", "cleanCreated", "markdownSummary", "testTimeoutAsKilled", "samplePriorKilled",
-    "failOnGaps", "failOnSpecGaps", "failOnTimeout",
-    "minCompletionRate", "requireCandidates", "checkDependents",
-    "retest", "replaceBaseline", "checkpointResetOnMismatch"
-  };
-  size_t n = sizeof(known) / sizeof(known[0]);
-  for (size_t i = 0; i < n; i++) {
-    if (strcmp(key, known[i]) == 0) return true;
-  }
-  return false;
-}
-
-static void warn_unknown_config_keys(const char *json, const char *path) {
-  const char *p = json;
-  int obj_depth = 0;
-  int arr_depth = 0;
-  while (*p) {
-    if (*p == '{') { obj_depth++; p++; continue; }
-    if (*p == '}') { if (obj_depth > 0) obj_depth--; p++; continue; }
-    if (*p == '[') { arr_depth++; p++; continue; }
-    if (*p == ']') { if (arr_depth > 0) arr_depth--; p++; continue; }
-    if (*p == '"') {
-      p++;
-      char key[128];
-      size_t ki = 0;
-      while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) p++;
-        if (ki + 1 < sizeof(key)) key[ki++] = *p;
-        p++;
-      }
-      key[ki] = '\0';
-      if (*p == '"') p++;
-      if (obj_depth == 1 && arr_depth == 0) {
-        const char *q = p;
-        while (*q && (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n')) q++;
-        if (*q == ':' && key[0] && !is_known_config_key(key)) {
-          fprintf(stderr, "warning: unknown config key \"%s\" in '%s' (targeted-mutation-fstar %s) — ignored\n",
-                  key, path, TMT_VERSION);
-        }
-      }
-      continue;
-    }
-    p++;
-  }
-}
-
+/* Reads the project configuration strictly. Malformed JSON, an unknown or repeated key, a
+   wrong type, or an out-of-range value sets config_load_failed. TmtPulseConfig (verified)
+   decides tokens, grammar, types, and integer ranges, and TmtPulseText (verified) decodes
+   characters. Values are never echoed because commands may contain credentials. */
 void tmt_config_load_project_file(tmt_config *cfg, const char *path) {
+#define CFG_FAIL(...) do { \
+    cfg->config_load_failed = true; \
+    snprintf(cfg->config_load_error, sizeof(cfg->config_load_error), __VA_ARGS__); \
+    free(json); \
+    return; \
+  } while (0)
+#define STR(k, f)          { k, &TmtPulseConfig_ty_string, offsetof(tmt_config, f), sizeof(cfg->f), 0, 0, 0 }
+#define UINT(k, f, lo, hi) { k, &TmtPulseConfig_ty_uint, offsetof(tmt_config, f), 0, 0, lo, hi }
+#define BOOL(k, f)         { k, &TmtPulseConfig_ty_bool, offsetof(tmt_config, f), 0, 0, 0, 0 }
+#define LIST(k, f, n, max) { k, &TmtPulseConfig_ty_list, offsetof(tmt_config, f), sizeof(cfg->f[0]), offsetof(tmt_config, n), 0, max }
+  static const struct {
+    const char *key;
+    const uint8_t *type;
+    size_t offset;
+    size_t cap;          /* bytes per string */
+    size_t count_offset; /* lists only */
+    uint32_t low, high;  /* integer range; for lists, high is the maximum entry count */
+  } keys[] = {
+    /* The first two have no string buffer of their own. */
+    { "$schema", &TmtPulseConfig_ty_string, 0, 0, 0, 0, 0 },
+    { "testMode", &TmtPulseConfig_ty_string, 0, 0, 0, 0, 0 },
+    STR("fstar", fstar_exe), STR("krml", krml_exe), STR("fstarArgs", fstar_args),
+    STR("testCmd", test_cmd), STR("cFile", c_file), STR("cTestCmd", c_test_cmd),
+    STR("afterAbnormalExit", after_abnormal_exit), STR("afterFailedTrial", after_failed_trial),
+    STR("baseline", baseline_in),
+    LIST("include", includes, include_count, TMT_MAX_INCLUDES),
+    LIST("exclude", exclude_patterns, exclude_pattern_count, TMT_MAX_EXCLUDES),
+    LIST("checkpointInputs", checkpoint_inputs, checkpoint_input_count, TMT_MAX_CHECKPOINT_INPUTS),
+    LIST("checkpointEnv", checkpoint_envs, checkpoint_env_count, TMT_MAX_CHECKPOINT_ENVS),
+    LIST("skipKilledFrom", skip_killed_from, skip_killed_from_count, TMT_MAX_PRIOR_REPORTS),
+    UINT("z3rlimit", z3rlimit, 0, UINT32_MAX),
+    UINT("timeout", timeout_sec, 0, 86400),
+    UINT("baselineTimeout", baseline_timeout_sec, 1, 86400),
+    UINT("killGrace", kill_grace_sec, 0, 3600),
+    UINT("concurrency", concurrency, 1, UINT32_MAX),
+    UINT("samplePriorKilled", sample_prior_killed, 0, 1000000),
+    UINT("minCompletionRate", min_completion_rate, 0, 100),
+    BOOL("proofOnly", proof_only), BOOL("auditIgnores", audit_ignores),
+    BOOL("cleanCreated", clean_created), BOOL("markdownSummary", markdown_summary),
+    BOOL("testTimeoutAsKilled", test_timeout_as_killed),
+    BOOL("failOnGaps", fail_on_gaps), BOOL("failOnSpecGaps", fail_on_spec_gaps),
+    BOOL("failOnTimeout", fail_on_timeout), BOOL("requireCandidates", require_candidates),
+    BOOL("checkDependents", check_dependents), BOOL("retest", retest),
+    BOOL("replaceBaseline", replace_baseline),
+    BOOL("checkpointResetOnMismatch", checkpoint_reset_on_mismatch)
+  };
+#undef STR
+#undef UINT
+#undef BOOL
+#undef LIST
+  const size_t key_count = sizeof(keys) / sizeof(keys[0]);
   size_t len = 0;
-  char *json = tmt_read_file(path, &len);
-  if (!json) return;
+  char *json = NULL;
+  struct stat st;
+  if (stat(path, &st) == 0 && !S_ISREG(st.st_mode)) CFG_FAIL("config file '%s' is not a regular file", path);
+  FILE *fp = fopen(path, "rb");
+  if (!fp) CFG_FAIL("cannot read config file '%s'", path);
+  bool too_large = false;
+  json = tmt_read_stream_all(fp, 1048576U, &len, &too_large);
+  fclose(fp);
+  if (too_large) CFG_FAIL("config file '%s' exceeds 1 MiB", path);
+  if (!json) CFG_FAIL("cannot read config file '%s'", path);
 
-  warn_unknown_config_keys(json, path);
+  bool seen[sizeof(keys) / sizeof(keys[0])] = { false };
+  size_t k = 0;
+  uint32_t pos = TmtPulseText_document_start((uint8_t *)json, (uint32_t)len);
+  unsigned line = 1;
+  uint32_t line_pos = 0; /* newlines before this offset are counted */
+  uint8_t state = TmtPulseConfig_st_start;
+  while (state != TmtPulseConfig_st_accepted) {
+    TmtPulseConfig_token tok = TmtPulseConfig_next_token((uint8_t *)json, (uint32_t)len, pos);
+    bool in_value = state == TmtPulseConfig_st_value;
+    bool in_item = state == TmtPulseConfig_st_first_item || state == TmtPulseConfig_st_item;
+    bool in_key = state == TmtPulseConfig_st_first_key || state == TmtPulseConfig_st_key;
+    for (; line_pos < tok.first; line_pos++) line += json[line_pos] == '\n';
 
-  char tmp[1024];
-  if (find_json_string(json, "fstar", tmp, sizeof(tmp))) snprintf(cfg->fstar_exe, sizeof(cfg->fstar_exe), "%s", tmp);
-  if (find_json_string(json, "krml", tmp, sizeof(tmp))) snprintf(cfg->krml_exe, sizeof(cfg->krml_exe), "%s", tmp);
-  if (find_json_string(json, "fstarArgs", tmp, sizeof(tmp))) snprintf(cfg->fstar_args, sizeof(cfg->fstar_args), "%s", tmp);
-  if (find_json_string(json, "testCmd", tmp, sizeof(tmp))) snprintf(cfg->test_cmd, sizeof(cfg->test_cmd), "%s", tmp);
-  if (find_json_string(json, "testMode", tmp, sizeof(tmp)) && !parse_test_mode(cfg, tmp)) {
-    fprintf(stderr, "warning: invalid testMode '%s' in %s (expected auto|isolated|mutant-file)\n", tmp, path);
-  }
-  if (find_json_string(json, "afterAbnormalExit", tmp, sizeof(tmp))) snprintf(cfg->after_abnormal_exit, sizeof(cfg->after_abnormal_exit), "%s", tmp);
-  if (find_json_string(json, "afterFailedTrial", tmp, sizeof(tmp))) snprintf(cfg->after_failed_trial, sizeof(cfg->after_failed_trial), "%s", tmp);
-  if (find_json_string(json, "cFile", tmp, sizeof(tmp))) snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", tmp);
-  if (find_json_string(json, "cTestCmd", tmp, sizeof(tmp))) snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "%s", tmp);
-  if (find_json_string(json, "baseline", tmp, sizeof(tmp))) snprintf(cfg->baseline_in, sizeof(cfg->baseline_in), "%s", tmp);
-  find_json_string_list(json, "include", cfg->includes, &cfg->include_count, TMT_MAX_INCLUDES);
-  find_json_string_list(json, "exclude", cfg->exclude_patterns, &cfg->exclude_pattern_count, TMT_MAX_EXCLUDES);
-  find_json_string_list(json, "checkpointInputs", cfg->checkpoint_inputs, &cfg->checkpoint_input_count, TMT_MAX_CHECKPOINT_INPUTS);
-  find_json_env_list(json, "checkpointEnv", path, cfg);
-  find_json_string_list(json, "skipKilledFrom", cfg->skip_killed_from, &cfg->skip_killed_from_count, TMT_MAX_PRIOR_REPORTS);
-  find_json_uint(json, "z3rlimit", &cfg->z3rlimit);
-  if (find_json_uint(json, "timeout", &cfg->timeout_sec)) {
-    cfg->timeout_explicit = true;
-  }
-  if (find_json_uint(json, "baselineTimeout", &cfg->baseline_timeout_sec)) {
-    if (cfg->baseline_timeout_sec == 0 || cfg->baseline_timeout_sec > 86400U) {
-      fprintf(stderr, "warning: invalid baselineTimeout %u in '%s' (expected 1..86400) — using default\n",
-              cfg->baseline_timeout_sec, path);
-      cfg->baseline_timeout_sec = 0;
+    if (in_value && tok.kind != TmtPulseConfig_tok_invalid && tok.kind != TmtPulseConfig_tok_end &&
+        !TmtPulseConfig_value_has_type(*keys[k].type, tok.kind)) {
+      if (*keys[k].type == TmtPulseConfig_ty_uint) {
+        CFG_FAIL("invalid %s in '%s' line %u (expected integer %u..%u)",
+                 keys[k].key, path, line, keys[k].low, keys[k].high);
+      }
+      CFG_FAIL("invalid %s in '%s' line %u (expected %s)", keys[k].key, path, line,
+               *keys[k].type == TmtPulseConfig_ty_bool ? "true or false"
+               : *keys[k].type == TmtPulseConfig_ty_list ? "string or array of strings" : "string");
+    }
+    state = TmtPulseConfig_grammar_step(state, tok.kind);
+    if (state == TmtPulseConfig_st_error) {
+      if (in_item && tok.kind != TmtPulseConfig_tok_invalid && tok.kind != TmtPulseConfig_tok_end) {
+        CFG_FAIL("invalid %s in '%s' line %u (expected string or array of strings)", keys[k].key, path, line);
+      }
+      CFG_FAIL("invalid JSON in '%s' line %u", path, line);
+    }
+    pos = tok.stop;
+
+    if (in_key && tok.kind == TmtPulseConfig_tok_string) {
+      char name[128] = "";
+      bool overflow = false;
+      if (!cfg_read_json_string(json, (uint32_t)len, tok, name, sizeof(name), &overflow)) {
+        CFG_FAIL("invalid string escape or UTF-8 in '%s' line %u", path, line);
+      }
+      for (k = 0; k < key_count && (overflow || strcmp(name, keys[k].key) != 0); k++) {}
+      if (k == key_count) {
+        /* Print up to 100 bytes of the raw token, cut between characters. Characters that
+           could disturb a terminal are escaped. */
+        char shown[101] = "\"";
+        size_t used = 1;
+        uint32_t at = tok.first + 1;
+        while (at < tok.stop - 1) {
+          TmtPulseText_character ch = TmtPulseText_next_character((uint8_t *)json, (uint32_t)len, tok.stop - 1, at);
+          char piece[16];
+          int size = json[at] != '\\' && TmtPulseText_is_unprintable(ch.code)
+            ? snprintf(piece, sizeof(piece), "\\u%04X", (unsigned)ch.code)
+            : snprintf(piece, sizeof(piece), "%.*s", (int)ch.width, json + at);
+          if (used + (size_t)size >= sizeof(shown)) break;
+          memcpy(shown + used, piece, (size_t)size);
+          used += (size_t)size;
+          at += ch.width;
+        }
+        if (at == tok.stop - 1 && used + 1 < sizeof(shown)) shown[used++] = '"';
+        shown[used] = '\0';
+        CFG_FAIL("unknown config key %s in '%s' line %u (targeted-mutation-fstar %s)",
+                 shown, path, line, TMT_VERSION);
+      }
+      if (seen[k]) CFG_FAIL("duplicate config key \"%s\" in '%s' line %u", keys[k].key, path, line);
+      seen[k] = true;
+    } else if ((in_value || in_item) && tok.kind == TmtPulseConfig_tok_string) {
+      char text[1024] = "";
+      bool overflow = false;
+      if (!cfg_read_json_string(json, (uint32_t)len, tok, text, sizeof(text), &overflow)) {
+        CFG_FAIL("invalid string escape or UTF-8 in %s in '%s' line %u", keys[k].key, path, line);
+      }
+      bool is_list = *keys[k].type == TmtPulseConfig_ty_list;
+      size_t cap = keys[k].cap ? keys[k].cap : sizeof(text);
+      if (overflow || strlen(text) >= cap) {
+        CFG_FAIL("%s in '%s' line %u is too long (max %zu bytes)", keys[k].key, path, line, cap - 1);
+      }
+      if (is_list) {
+        uint32_t *count = (uint32_t *)(void *)((char *)cfg + keys[k].count_offset);
+        if (strcmp(keys[k].key, "checkpointEnv") == 0 && !valid_env_key_name(text)) {
+          CFG_FAIL("invalid checkpointEnv entry in '%s' line %u (expected variable name without '=', whitespace, or control chars)", path, line);
+        }
+        if (!text[0]) CFG_FAIL("empty %s entry in '%s' line %u", keys[k].key, path, line);
+        if (*count >= keys[k].high) {
+          CFG_FAIL("too many %s entries in '%s' (max %u)", keys[k].key, path, keys[k].high);
+        }
+        memcpy((char *)cfg + keys[k].offset + (size_t)(*count)++ * cap, text, strlen(text) + 1);
+      } else if (strcmp(keys[k].key, "testMode") == 0) {
+        if (!parse_test_mode(cfg, text)) {
+          CFG_FAIL("invalid testMode in '%s' line %u (expected auto|isolated|mutant-file)", path, line);
+        }
+      } else if (keys[k].cap) {
+        memcpy((char *)cfg + keys[k].offset, text, strlen(text) + 1);
+      }
+    } else if (in_value && tok.kind == TmtPulseConfig_tok_uint) {
+      TmtPulseConfig_bounded_uint n = TmtPulseConfig_read_uint(
+        (uint8_t *)json, (uint32_t)len, tok.first, tok.stop, keys[k].low, keys[k].high);
+      if (!n.in_range) {
+        CFG_FAIL("invalid %s in '%s' line %u (expected integer %u..%u)",
+                 keys[k].key, path, line, keys[k].low, keys[k].high);
+      }
+      memcpy((char *)cfg + keys[k].offset, &n.value, sizeof(n.value));
+      if (strcmp(keys[k].key, "timeout") == 0) cfg->timeout_explicit = true;
+      if (strcmp(keys[k].key, "minCompletionRate") == 0) cfg->has_min_completion_rate = true;
+    } else if (in_value && tok.kind != TmtPulseConfig_tok_lbracket) {
+      bool on = tok.kind == TmtPulseConfig_tok_true;
+      memcpy((char *)cfg + keys[k].offset, &on, sizeof(on));
     }
   }
-  find_json_uint(json, "killGrace", &cfg->kill_grace_sec);
-  find_json_uint(json, "concurrency", &cfg->concurrency);
-  find_json_bool(json, "proofOnly", &cfg->proof_only);
-  find_json_bool(json, "auditIgnores", &cfg->audit_ignores);
-  find_json_bool(json, "cleanCreated", &cfg->clean_created);
-  find_json_bool(json, "markdownSummary", &cfg->markdown_summary);
-  find_json_bool(json, "testTimeoutAsKilled", &cfg->test_timeout_as_killed);
-  {
-    bool spk_invalid = false;
-    uint32_t spk_val = 0;
-    if (find_json_uint_strict(json, "samplePriorKilled", 1000000U, &spk_val, &spk_invalid)) {
-      cfg->sample_prior_killed = spk_val;
-    } else if (spk_invalid) {
-      fprintf(stderr, "warning: invalid samplePriorKilled in '%s' (expected integer 0..1000000) — ignoring\n", path);
-      cfg->sample_prior_killed = 0;
-    }
-  }
-  find_json_bool(json, "failOnGaps", &cfg->fail_on_gaps);
-  find_json_bool(json, "failOnSpecGaps", &cfg->fail_on_spec_gaps);
-  find_json_bool(json, "failOnTimeout", &cfg->fail_on_timeout);
-  if (find_json_uint(json, "minCompletionRate", &cfg->min_completion_rate)) {
-    if (cfg->min_completion_rate <= 100) cfg->has_min_completion_rate = true;
-  }
-  find_json_bool(json, "requireCandidates", &cfg->require_candidates);
-  find_json_bool(json, "checkDependents", &cfg->check_dependents);
-  find_json_bool(json, "retest", &cfg->retest);
-  find_json_bool(json, "replaceBaseline", &cfg->replace_baseline);
-  find_json_bool(json, "checkpointResetOnMismatch", &cfg->checkpoint_reset_on_mismatch);
-
   free(json);
+#undef CFG_FAIL
 }
 
 static bool parse_line_filter(const char *arg, tmt_line_filter *out) {
@@ -602,6 +395,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->include_specs = true;
     } else if (strcmp(a, "--fail-on-gaps") == 0) {
       cfg->fail_on_gaps = true;
+    } else if (strcmp(a, "--no-fail-on-gaps") == 0) {
+      cfg->fail_on_gaps = false;
     } else if (strcmp(a, "--fail-on-spec-gaps") == 0) {
       cfg->fail_on_spec_gaps = true;
     } else if (strcmp(a, "--fail-on-timeout") == 0) {
@@ -651,7 +446,8 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         return false;
       }
     } else if (strcmp(a, "--undo-changes") == 0) {
-      cfg->undo_changes = true;
+      snprintf(err, err_cap, "--undo-changes is not implemented; remove the flag");
+      return false;
     } else if (strcmp(a, "-q") == 0 || strcmp(a, "--quiet") == 0) {
       cfg->quiet = true;
     } else if (strcmp(a, "--verbose") == 0) {
@@ -671,7 +467,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
     } else if ((strcmp(a, "-I") == 0 || strcmp(a, "--include") == 0) && i + 1 < argc) {
       if (cfg->include_count < TMT_MAX_INCLUDES) {
         snprintf(cfg->includes[cfg->include_count++], TMT_MAX_PATH, "%s", argv[++i]);
-      } else { i++; }
+      } else {
+        snprintf(err, err_cap, "too many %s directories (max %d, including the project config)", a, TMT_MAX_INCLUDES);
+        return false;
+      }
     } else if (strcmp(a, "--cache-dir") == 0 && i + 1 < argc) {
       snprintf(cfg->cache_dir, sizeof(cfg->cache_dir), "%s", argv[++i]);
     } else if (strcmp(a, "--fstar-args") == 0 && i + 1 < argc) {
@@ -691,11 +490,24 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       snprintf(cfg->c_file, sizeof(cfg->c_file), "%s", argv[++i]);
     } else if (strcmp(a, "--c-test-cmd") == 0 && i + 1 < argc) {
       snprintf(cfg->c_test_cmd, sizeof(cfg->c_test_cmd), "%s", argv[++i]);
-    } else if (strcmp(a, "--z3rlimit") == 0 && i + 1 < argc) {
-      cfg->z3rlimit = (uint32_t)strtoul(argv[++i], NULL, 10);
-    } else if (strcmp(a, "--timeout") == 0 && i + 1 < argc) {
-      cfg->timeout_sec = (uint32_t)strtoul(argv[++i], NULL, 10);
-      cfg->timeout_explicit = true;
+    } else if ((strcmp(a, "--z3rlimit") == 0 || strcmp(a, "--timeout") == 0 ||
+                strcmp(a, "-j") == 0 || strcmp(a, "--concurrency") == 0) && i + 1 < argc) {
+      char *val = argv[++i];
+      bool is_timeout = strcmp(a, "--timeout") == 0;
+      uint32_t high = is_timeout ? 86400U : UINT32_MAX;
+      TmtPulseConfig_bounded_uint n = TmtPulseConfig_read_arg((uint8_t *)val, (uint32_t)strlen(val), 0, high);
+      if (!n.in_range) {
+        snprintf(err, err_cap, "invalid %s '%s' (expected integer 0..%u)", a, val, (unsigned)high);
+        return false;
+      }
+      if (is_timeout) {
+        cfg->timeout_sec = n.value;
+        cfg->timeout_explicit = true;
+      } else if (strcmp(a, "--z3rlimit") == 0) {
+        cfg->z3rlimit = n.value;
+      } else {
+        cfg->concurrency = n.value > 0 ? n.value : 1;
+      }
     } else if (strcmp(a, "--baseline-timeout") == 0 && i + 1 < argc) {
       const char *val = argv[++i];
       if (!isdigit((unsigned char)val[0])) {
@@ -765,9 +577,6 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
         return false;
       }
       cfg->concurrency = workers ? (uint32_t)workers : 1;
-    } else if ((strcmp(a, "-j") == 0 || strcmp(a, "--concurrency") == 0) && i + 1 < argc) {
-      uint32_t c = (uint32_t)strtoul(argv[++i], NULL, 10);
-      cfg->concurrency = c > 0 ? c : 1;
     } else if (strcmp(a, "--since") == 0 && i + 1 < argc) {
       snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", argv[++i]);
     } else if (strcmp(a, "--baseline") == 0 && i + 1 < argc) {
@@ -834,18 +643,22 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->line_filter_count++;
       cfg->has_line_scope = true;
     } else if (strcmp(a, "--shard") == 0 && i + 1 < argc) {
-      const char *s = argv[++i];
-      const char *slash = strchr(s, '/');
+      char *s = argv[++i];
+      char *slash = strchr(s, '/');
       if (!slash) {
         snprintf(err, err_cap, "invalid --shard value '%s' (expected INDEX/TOTAL)", s);
         return false;
       }
-      cfg->shard_index = atoi(s);
-      cfg->shard_total = atoi(slash + 1);
-      if (cfg->shard_total <= 0 || cfg->shard_index < 0 || cfg->shard_index >= cfg->shard_total) {
+      TmtPulseConfig_bounded_uint index = TmtPulseConfig_read_arg(
+        (uint8_t *)s, (uint32_t)(slash - s), 0, INT32_MAX);
+      TmtPulseConfig_bounded_uint total = TmtPulseConfig_read_arg(
+        (uint8_t *)slash + 1, (uint32_t)strlen(slash + 1), 1, INT32_MAX);
+      if (!index.in_range || !total.in_range || index.value >= total.value) {
         snprintf(err, err_cap, "invalid --shard range '%s'", s);
         return false;
       }
+      cfg->shard_index = (int32_t)index.value;
+      cfg->shard_total = (int32_t)total.value;
     } else if (strcmp(a, "--format") == 0 && i + 1 < argc) {
       const char *f = argv[++i];
       if (strcmp(f, "text") == 0) cfg->format = TMT_FMT_TEXT;
@@ -880,7 +693,10 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
           return false;
         }
         snprintf(cfg->explain_query, sizeof(cfg->explain_query), "%s", a);
-      } else if (cfg->target_count < TMT_MAX_FILES) {
+      } else if (cfg->target_count >= TMT_MAX_FILES) {
+        snprintf(err, err_cap, "too many targets (max %d)", TMT_MAX_FILES);
+        return false;
+      } else {
         snprintf(cfg->targets[cfg->target_count++], TMT_MAX_PATH, "%s", a);
       }
     }
@@ -987,15 +803,22 @@ void tmt_print_help(FILE *out) {
     "  --sample-prior-killed N Deterministically re-run N prior-killed mutants (bypasses prior & checkpoint)\n"
     "  --retest                Reuse Layer 1 proof verdicts from checkpoint and re-run Layer 2 tests\n"
     "  --report-only           Emit report directly from --checkpoint without running F* or Layer 2\n"
-    "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains\n"
-    "  --fail-on-spec-gaps     Exit 2 when any SPEC GAP remains\n"
-    "  --fail-on-timeout       Exit 2 when any mutant trial times out\n"
-    "  --min-completion-rate N Exit 2 when non-ignored completion rate is below N%% (0..100)\n"
+    "  --fail-on-gaps          Exit 2 when any surviving/input/assertion/spec gap remains (default)\n"
+    "  --no-fail-on-gaps       Report remaining gaps without failing\n"
+    "  --fail-on-spec-gaps     Exit 2 when any SPEC GAP remains, even with --no-fail-on-gaps\n"
+    "  --fail-on-timeout       Exit 3 when any mutant trial times out\n"
+    "  --min-completion-rate N Exit 3 when non-ignored completion rate is below N%% (0..100)\n"
     "  --require-candidates    Exit 1 when zero mutation candidates are selected\n"
     "  -q, --quiet             Suppress progress output on stderr\n"
     "  --verbose               Show baseline-suppressed and individual unreached items in text/markdown output\n"
     "  -V, --version           Print version\n"
     "  -h, --help              Print this help\n\n"
+    "Exit codes (highest precedence first):\n"
+    "  128+N  Interrupted by signal N\n"
+    "  1      Usage, configuration, baseline, or tool error\n"
+    "  3      Incomplete: a trial could not be evaluated, or a timeout/completion gate failed\n"
+    "  2      Unsuppressed gaps remain\n"
+    "  0      No failing gate\n\n"
     "Rules:\n"
     "  mach-cmp-boundary/v1, infix-cmp-boundary/v1, equality-negation/v1,\n"
     "  boolean-op-swap/v1, boolean-literal-flip/v1, mach-arith-swap/v1,\n"

@@ -187,6 +187,41 @@ let classify_assertion_gap_sound (has_witness: bool)
   : Lemma (ensures classify_verdict false false true true false true true true has_witness == verdict_assertion_gap)
   = ()
 
+// Exit code gates shared by the TMT family.
+let verdict_is_gap (verdict: U8.t) : bool =
+  U8.(verdict >=^ verdict_spec_gap && verdict <=^ verdict_survived)
+
+let verdict_is_gap_exact (verdict: U8.t)
+  : Lemma (verdict_is_gap verdict <==>
+      (verdict == verdict_spec_gap \/ verdict == verdict_input_gap \/
+       verdict == verdict_assertion_gap \/ verdict == verdict_survived))
+  = ()
+
+// Whether one finding fails the gap gate. A baseline-suppressed finding never does.
+let gap_fails_gate (verdict: U8.t) (suppressed fail_on_gaps fail_on_spec_gaps: bool)
+  : Tot (r:bool{r <==> (not suppressed /\
+      ((fail_on_gaps /\ verdict_is_gap verdict) \/
+       (fail_on_spec_gaps /\ verdict == verdict_spec_gap)))}) =
+  not suppressed &&
+  ((fail_on_gaps && verdict_is_gap verdict) ||
+   (fail_on_spec_gaps && verdict = verdict_spec_gap))
+
+// Precedence: 128+signal > 1 (tool error) > 3 (incomplete) > 2 (gaps) > 0.
+let exit_code (signal: U32.t{U32.v signal < 128}) (tool_error incomplete gap_found: bool)
+  : Tot (code:U32.t{
+      (U32.v signal > 0 ==> U32.v code == 128 + U32.v signal) /\
+      (U32.v signal == 0 ==>
+        U32.v code <= 3 /\
+        (U32.v code == 1 <==> tool_error) /\
+        (U32.v code == 3 <==> (not tool_error /\ incomplete)) /\
+        (U32.v code == 2 <==> (not tool_error /\ not incomplete /\ gap_found)) /\
+        (U32.v code == 0 <==> (not tool_error /\ not incomplete /\ not gap_found)))}) =
+  if U32.gt signal 0ul then U32.add 128ul signal
+  else if tool_error then 1ul
+  else if incomplete then 3ul
+  else if gap_found then 2ul
+  else 0ul
+
 // ASCII character predicates.
 let is_alpha (ch: U8.t) : bool =
   U8.(ch >=^ 65uy && ch <=^ 90uy) || U8.(ch >=^ 97uy && ch <=^ 122uy)

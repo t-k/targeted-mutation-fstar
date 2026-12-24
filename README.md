@@ -32,9 +32,19 @@ In proof-carrying code, *"F\* verified it"* only proves that the implementation 
 
 ### Exit Codes
 
-- `0`: Completed with no failing gate (by default, surviving gaps are reported without failing the process — pass `--fail-on-gaps` or `--fail-on-spec-gaps` in CI to enforce a non-zero gate).
-- `1`: Configuration, file I/O, or infrastructure error (missing `fstar.exe`, baseline failure, verifier crash/OOM).
-- `2`: One or more unsuppressed gaps remain when `--fail-on-gaps` or `--fail-on-spec-gaps` is enabled.
+The codes follow the TMT family convention. When several apply, the first row wins.
+
+| Code | Meaning |
+|---:|---|
+| `128+N` | Interrupted by signal `N` (`130` for SIGINT, `143` for SIGTERM) |
+| `1` | Usage, configuration, file I/O (including baseline, checkpoint, and report writes), baseline, or tool error (including a missing `fstar.exe`) |
+| `3` | Incomplete: a trial could not be evaluated (verifier crash or OOM, worker failure, missing checkpoint entries with `--report-only`), a trial timed out with `--fail-on-timeout`, or the result is below `--min-completion-rate` |
+| `2` | Unsuppressed gaps remain (`SPEC GAP`, `INPUT GAP`, `ASSERTION GAP`, or `SURVIVED`) |
+| `0` | No failing gate |
+
+Gaps fail the run by default (`--fail-on-gaps`). Pass `--no-fail-on-gaps` or set `"failOnGaps": false` to report them with exit code `0`. Add `--fail-on-spec-gaps` to that to fail on `SPEC GAP` only. `UNREACHED` is not a gap. Without `--fail-on-timeout` or `--min-completion-rate`, timeouts appear in the report but do not change the exit code. The JSON report lists every failing condition in `gate.reasons`: `interrupted`, `baseline_failed`, `baseline_read_failed`, `baseline_write_failed`, `checkpoint_read_failed`, `checkpoint_write_failed`, `infra_error`, `unevaluated`, `unsuppressed_gaps`, `unsuppressed_spec_gaps`, `timeout`, and `min_completion_rate`.
+
+A run that would exit with `3` has `"evaluation": "incomplete"` in JSON. SARIF sets `executionSuccessful` to `false` for codes `1`, `3`, and `128+N`, with one tool notification per cause, and keeps it `true` when only gaps remain. If a signal arrives after the report has been generated, only the process exit code shows it.
 
 ## Install
 
@@ -61,11 +71,14 @@ make install PREFIX=/usr/local
 
 Every core algorithm lives in `src/fstar/`, verifies with `fstar.exe --report_assumes error` (zero `admit`, zero `assume`), and extracts via KaRaMeL (`krml -minimal`) to zero-dependency C11 in `src/generated/Custard.{c,h}` with no shared mutable globals:
 
-- `src/fstar/TmtPulseTypes.fst` — 18 mutation rules, verdict taxonomy, involution & soundness lemmas.
+- `src/fstar/TmtPulseTypes.fst` — 18 mutation rules, verdict taxonomy, exit code precedence, involution & soundness lemmas.
 - `src/fstar/TmtPulseInterval.fst` — $O(1)$ overflow-safe threshold synthesis and a proof that changing comparison strictness preserves an integer endpoint selection.
 - `src/fstar/TmtPulseLexer.fst` — Pulse (`#lang-pulse`) bounds-proved, terminating byte scanner.
 - `src/fstar/TmtPulseExtractor.fst` — Pulse (`#lang-pulse`) single-pass candidate extractor for `--mutators targeted` (12 rules) and `--mutators full` (18 rules).
 - `src/fstar/TmtPulseCProbe.fst` — Pulse (`#lang-pulse`) C comparison scanner for Layer 2 KaRaMeL-extracted C instrumentation.
+- `src/fstar/TmtPulseConfig.fst` — Pulse (`#lang-pulse`) tokenizer, exact grammar, and overflow-safe integer reader for the project configuration.
+- `src/fstar/TmtPulseText.fst` — Pulse (`#lang-pulse`) JSON string decoder and UTF-8 codec, proved to accept exactly well-formed UTF-8 and to round-trip every scalar value except NUL.
+- `src/fstar/TmtPulseRecord.fst` — Pulse (`#lang-pulse`) flat-object grammar and number check for checkpoint records.
 - `proof/lean/TmtPulseProof.lean` — Lean 4 (`v4.36.0`, zero `sorry`) cross-prover verification of 2-stage `--admit_except` soundness, interval threshold synthesis, and chunked SIMD newline indexing.
 
 ## Usage
@@ -103,7 +116,7 @@ targeted-mutation-fstar analyze --since origin/main \
   --exclude 'fixtures/**' --exclude '*_Sample.fst' \
   --baseline tmt-baseline.json --write-baseline tmt-baseline.json \
   --checkpoint .tmt-checkpoint.jsonl --checkpoint-reset-on-mismatch \
-  --fail-on-gaps --fail-on-timeout --min-completion-rate 95 \
+  --fail-on-timeout --min-completion-rate 95 \
   --baseline-timeout 180 --kill-grace 5 --shard 0/4 src/fstar
 
 # Resume an interrupted run from its checkpoint (only unevaluated mutants run), or emit a report without re-running F*
@@ -133,7 +146,7 @@ Start by recording existing gaps in a baseline file once, then enforce zero new 
 
 ```sh
 # 1. One-time baseline creation (commit tmt-baseline.json to your repo)
-targeted-mutation-fstar analyze --write-baseline tmt-baseline.json -I src/fstar src/fstar
+targeted-mutation-fstar analyze --no-fail-on-gaps --write-baseline tmt-baseline.json -I src/fstar src/fstar
 
 # 2. Pull-request CI gate: compact Markdown summary + strict failure on new gaps
 # (--since resolves merge-base with HEAD automatically for single revisions such as origin/main)
@@ -141,7 +154,6 @@ targeted-mutation-fstar analyze \
   --since origin/main \
   --baseline tmt-baseline.json \
   --markdown-summary \
-  --fail-on-gaps \
   -I src/fstar src/fstar
 
 # Optional: add --require-candidates on dedicated verification jobs where 0 candidates should fail CI.
@@ -177,7 +189,7 @@ Unknown rule names, malformed brackets, or unused `tmt:ignore` directives (match
 - **`--after-abnormal-exit CMD`** (config `afterAbnormalExit`): Optional cleanup hook invoked whenever a trial or baseline times out or terminates by signal/crash, with `TMT_MUTANT_ID` and `TMT_ABNORMAL_REASON` (`timeout` or `signal`) set in the environment. Note that this hook runs *during* the `targeted-mutation-fstar` session while the parent process is still alive, so container/session labels derived from the parent process (such as testcontainers' `org.testcontainers.sessionId`) will still appear active mid-run — label or clean up resources per trial/child PID instead.
 - **`--after-failed-trial CMD`** (config `afterFailedTrial`): Optional reset hook invoked after a Layer 2 `--test-cmd` trial (or baseline pre-check) exits non-zero, times out, or crashes, with `TMT_MUTANT_ID` and `TMT_TRIAL_OUTCOME` (`failed`, `timeout`, or `signal`) set in the environment. Automatically serializes execution to 1 worker so reset hooks never race with concurrent Layer 2 trials. Useful for resetting external state (databases, temp fixtures) left behind by a failed mutation trial.
 - **`--skip-killed-from FILE`** (repeatable, config `skipKilledFrom`): Skips re-evaluating mutants that were already killed in a prior JSON report (`proof_killed`, or `spec_gap` with `testRan: true` and `testFailed: true`) when the prior report's `fileHash` matches the current file content, carrying them forward with `"evidence": "prior-report"` and counting them in `summary.skippedFromPriorReport`. Ideal for two-stage workflows where fast unit/proof checks kill most mutants before running slower integration or E2E suites. Note that skipping unit-killed mutants answers *"is this mutant caught by at least one layer?"*, not *"does the slower layer catch it independently?"* — pass **`--sample-prior-killed N`** (config `samplePriorKilled`) to deterministically re-run `N` prior-killed mutants (bypassing both prior-report skipping and checkpoint reuse) for independent sampling. Current `tmt:ignore` directives always take precedence over prior reports, and if all selected mutants are resolved via prior reports or checkpoints, baseline builds/pre-checks are skipped (`baselineSkipped: true`, `baselineSkipReason`) and reported clearly in text, Markdown, and JSON summaries.
-- **Interrupted runs (`SIGINT` / `SIGTERM`)**: On POSIX, interrupting `analyze` during baseline or trial execution stops active workers, cleans up temporary scratch directories, preserves any already-completed/prior-report/checkpointed verdicts, and emits a valid partial report (`"evaluation": "incomplete"`, `"incomplete": true`, `"unevaluated": N` in JSON). Checkpoints (`--checkpoint`) are flushed to disk after every single trial, so re-running with the same `--checkpoint` file evaluates only the remaining mutants, or pass `--checkpoint FILE --report-only` to regenerate a report from completed entries without invoking F\*. Note: if you invoke `targeted-mutation-fstar` through a wrapper or shim (such as `nix run` or a shell launcher) under `timeout -s TERM`, the wrapper may exit before the underlying binary finishes flushing its partial report — invoke the binary directly or wait for the output file to close.
+- **Interrupted runs (`SIGINT` / `SIGTERM`)**: On POSIX, interrupting `analyze` during baseline or trial execution stops active workers, cleans up temporary scratch directories, preserves any already-completed/prior-report/checkpointed verdicts, and emits a valid partial report (`"evaluation": "incomplete"`, `"incomplete": true`, `"unevaluated": N` in JSON). Checkpoints (`--checkpoint`) are flushed to disk after every single trial, so re-running with the same `--checkpoint` file evaluates only the remaining mutants, or pass `--checkpoint FILE --report-only` to regenerate a report from completed entries without invoking F\*. A damaged checkpoint record, such as a line cut off by a crash, a repeated key, or a value of the wrong type, is reported and its mutant counts as unevaluated. If the checkpoint cannot be read, reset, or written, the run finishes and exits with code `1`. This includes a checkpoint path that exists but is not a regular file. A `--baseline` path that exists but is not a readable regular file stops the run before the trials with exit code `1`; an absent file counts as an empty baseline. Note: if you invoke `targeted-mutation-fstar` through a wrapper or shim (such as `nix run` or a shell launcher) under `timeout -s TERM`, the wrapper may exit before the underlying binary finishes flushing its partial report — invoke the binary directly or wait for the output file to close.
 - **Working-tree drift detection & `--clean-created`** (config `cleanCreated`): `analyze` snapshots the working tree before running baselines/trials (skipping `.git`, `.worktree`, `.claude`, `build`, `docs.local`, `node_modules`, `target`, the active scratch directory, `--checkpoint`, `--write-baseline`, and redirected `stdout`/`stderr` files) and reconciles it on exit (normal completion, baseline failures, and POSIX `SIGINT`/`SIGTERM` interrupts). If tests or external tools create or modify working-tree files (such as property-based test `.fail` artifacts from `--test-cmd` using `$TMT_MUTANT_FILE` or `--c-test-cmd`), `targeted-mutation-fstar` emits a warning on `stderr` and records `workingTreeChanged` (remaining count after any cleanup) and `workingTreeFiles` (up to 20 sample paths) in JSON reports. Pass `--clean-created` (or `"cleanCreated": true` in config) to automatically remove newly created files and empty newly created parent directories on exit (`workingTreeCleaned` in JSON) whenever both snapshots are complete, while never deleting modified or renamed pre-existing files. (Detection tracks newly created files, file/directory type replacements, and size/mtime changes; deletions of pre-existing files or same-size/same-mtime edits are not reported.)
 
 #### Common Baseline Failure Causes
@@ -222,7 +234,7 @@ targeted-mutation-fstar analyze --fn is_adult_weak \
   --c-file /tmp/test_threshold.c \
   --c-test-cmd '/tmp/test_threshold' \
   --checkpoint /tmp/.tmt-checkpoint.jsonl \
-  --format sarif --fail-on-gaps fixtures/ThresholdDemo.fst
+  --format sarif fixtures/ThresholdDemo.fst
 
 # 3. After strengthening your C test (e.g. adding is_adult(18) == true), re-run only Layer 2 while reusing Layer 1 proof verdicts:
 targeted-mutation-fstar analyze --fn is_adult_weak \
@@ -230,12 +242,14 @@ targeted-mutation-fstar analyze --fn is_adult_weak \
   --c-file /tmp/test_threshold.c \
   --c-test-cmd '/tmp/test_threshold' \
   --checkpoint /tmp/.tmt-checkpoint.jsonl --retest \
-  --fail-on-gaps fixtures/ThresholdDemo.fst
+  fixtures/ThresholdDemo.fst
 ```
 
 > **Note on output formats:** `analyze` supports `text`, `json`, `jsonl`, `sarif`, and `markdown`. `list` supports `text`, `json`, `jsonl`, and `markdown` (passing `--format sarif` to `list` exits with code `1`). `explain` supports `text`, `json`, and `markdown`. Pass `--verbose` to show baseline-suppressed findings and individual `UNREACHED` entries in text/markdown output.
 
-Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `testMode`, `testTimeoutAsKilled`, `afterAbnormalExit`, `afterFailedTrial`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `auditIgnores`, `cleanCreated`, `markdownSummary`, `samplePriorKilled`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointEnv`, `checkpointResetOnMismatch`, `skipKilledFrom`). Pass `--no-config` to ignore the project config file for a single invocation. Unknown keys emit a warning including the active `targeted-mutation-fstar` version.
+Project defaults can be stored in `targeted-mutation-fstar.json` at the repository root (`fstar`, `krml`, `include`, `exclude`, `fstarArgs`, `z3rlimit`, `timeout`, `baselineTimeout`, `killGrace`, `concurrency`, `testCmd`, `testMode`, `testTimeoutAsKilled`, `afterAbnormalExit`, `afterFailedTrial`, `cFile`, `cTestCmd`, `baseline`, `proofOnly`, `auditIgnores`, `cleanCreated`, `markdownSummary`, `samplePriorKilled`, `checkDependents`, `failOnGaps`, `failOnSpecGaps`, `failOnTimeout`, `minCompletionRate`, `requireCandidates`, `retest`, `replaceBaseline`, `checkpointInputs`, `checkpointEnv`, `checkpointResetOnMismatch`, `skipKilledFrom`). Pass `--no-config` to ignore the project config file for a single invocation. If `targeted-mutation-fstar.json` does not exist, `targeted-mutation-pulse.json` is read. If it exists but is a directory, a dangling link, or unreadable, the run stops with exit code `1`.
+
+The file must be one JSON object of at most 1 MiB. Malformed JSON, an unknown or repeated key, a wrong type, an out-of-range number, an empty list entry, or a value that is too long stops the run with exit code `1`, also with `--quiet`. The message names the key and line but not the value. Strings must be valid UTF-8, and `\uD83D\uDE00` style surrogate pairs are decoded. Unpaired surrogates and `\u0000` are rejected. A leading byte order mark is skipped. Keys that take a list also accept one string. `fstarArgs` is a single string. Integer ranges: `z3rlimit` 0..4294967295, `timeout` 0..86400 (0 disables it), `baselineTimeout` 1..86400, `killGrace` 0..3600, `concurrency` 1..4294967295, `samplePriorKilled` 0..1000000, `minCompletionRate` 0..100. On the command line, `--timeout`, `--z3rlimit`, `-j`/`--concurrency`, and `--shard I/N` accept only decimal integers in the same ranges (`-j 0` means 1). At most 32 include directories can be given, counting the project configuration.
 
 **Layer 2 workspace selection.** `--test-mode auto` (default) selects `mutant-file` if the command text mentions `TMT_MUTANT_FILE` and `isolated` otherwise. Use `--test-mode isolated` to run the command in a workspace copy with the mutation at its original relative path. Use `--test-mode mutant-file` to run from the original workspace and supply a scratch copy of the source. Both modes provide `TMT_MUTANT_FILE` (absolute path to the prepared source) and `TMT_MUTANT_REL` (source path relative to the original workspace, or absolute for out-of-workspace files in `mutant-file` mode). The unmodified baseline receives the same variables. The selected mode is printed to stderr unless `--quiet` is set. `--c-test-cmd` runs from the original workspace.
 
@@ -251,7 +265,7 @@ In [MaxStrideDemo.fst](fixtures/MaxStrideDemo.fst), the expression `if wide >= n
 tmfstar analyze --no-config --proof-only --mutators full --fn largest_stride --format json fixtures/MaxStrideDemo.fst
 ```
 
-The boundary mutant carries `"equivalenceHint":"equal endpoints give the same value in both branches"`. The `<` mutant fails the lemma and receives `proof_killed`. The hint leaves the boundary mutant visible as `spec_gap`, so `--fail-on-gaps` still exits with code 2. After checking equivalence, use a [rule-scoped ignore](#suppressing-equivalent-mutants-tmtignore) to suppress only the boundary change.
+The boundary mutant carries `"equivalenceHint":"equal endpoints give the same value in both branches"`. The `<` mutant fails the lemma and receives `proof_killed`. The hint leaves the boundary mutant visible as `spec_gap`, so the run still exits with code 2. After checking equivalence, use a [rule-scoped ignore](#suppressing-equivalent-mutants-tmtignore) to suppress only the boundary change.
 
 The matcher recognizes plain `<`, `<=`, `>`, and `>=` when the two branches return the two compared identifiers in either order. The `if` starts a line or the body of a `let` binding on the same line. After the final identifier and optional line comments, the matcher expects the end of the file or a new `let` declaration starting in column one, including forms such as `private let`. A call, a third identifier, or an expression such as `else narrow + 1` falls outside this pattern. The F\* proof assumes standard integer comparisons. The source matcher checks tokens and cannot resolve redefined operators. No flag is required.
 
@@ -283,7 +297,10 @@ Full mode also covers unsuffixed nonnegative decimal literals in executable expr
 make build && make test
 FSTAR_EXE=/path/to/fstar.exe KARAMEL_EXE=/path/to/krml make verify-fstar
 make verify-lean
+make verify-tla
 ```
+
+`make verify-tla` checks the TLA+ models in `verification/tla` with TLC. Each `*.negative-*.cfg` breaks the design on purpose and must be caught. Set `TLA2TOOLS` to the command that runs TLC if `tla2tools` is not on `PATH`, for example `TLA2TOOLS="java -jar /path/to/tla2tools.jar"`.
 
 Run `make check-proved-c` to check handwritten C definitions under `src/` against the pre-0.20 inventory in `verification/unproved-c-legacy.txt`. The core test build and `make verify-fstar` run this check. The inventory tracks names by file. It does not verify function bodies. The verification script separately checks `src/generated/Custard.c` and `Custard.h` against a fresh extraction.
 

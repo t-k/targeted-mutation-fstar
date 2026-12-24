@@ -12,16 +12,8 @@ src/c/c_oracle.c	tmt_c_enrich_with_trace
 src/c/c_oracle.c	tmt_c_run_test_cmd_on_mutant
 src/c/c_oracle.c	tmt_c_run_trace_baseline
 src/c/c_oracle.c	tmt_test_uses_mutant_file
-src/c/config.c	cfg_hex_val
 src/c/config.c	cfg_read_json_string
-src/c/config.c	find_json_bool
-src/c/config.c	find_json_env_list
-src/c/config.c	find_json_string
-src/c/config.c	find_json_string_list
-src/c/config.c	find_json_uint
-src/c/config.c	find_json_uint_strict
 src/c/config.c	glob_match_rec
-src/c/config.c	is_known_config_key
 src/c/config.c	option_takes_value
 src/c/config.c	parse_git_diff_plus_header
 src/c/config.c	parse_line_filter
@@ -43,7 +35,6 @@ src/c/config.c	tmt_print_help
 src/c/config.c	tmt_rule_selected
 src/c/config.c	valid_env_key_name
 src/c/config.c	valid_git_rev
-src/c/config.c	warn_unknown_config_keys
 src/c/fstar_oracle.c	add_unique_include
 src/c/fstar_oracle.c	append_dep_out
 src/c/fstar_oracle.c	base_name
@@ -132,7 +123,6 @@ src/c/report.c	parse_json_int64_strict
 src/c/report.c	parse_report_results_for_explain
 src/c/report.c	parse_verdict_name
 src/c/report.c	read_baseline_string_field
-src/c/report.c	read_json_quoted
 src/c/report.c	read_json_quoted_alloc
 src/c/report.c	read_json_quoted_strict
 src/c/report.c	results_contain_id
