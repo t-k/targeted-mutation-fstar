@@ -1,0 +1,4 @@
+Stage: Baseline, Fast, Full, Dependent
+Prelude: None, Startup, Long
+Diagnostic: Error, Plain, Empty, OOM
+IF [Diagnostic] = "OOM" THEN [Stage] <> "Baseline";

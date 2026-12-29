@@ -48,6 +48,10 @@ run "$fstar" --include src/fstar --cache_dir "$scratch" --codegen KrmlC \
   --custard_entry TmtPulseTypes.classify_verdict \
   --custard_entry TmtPulseTypes.gap_fails_gate \
   --custard_entry TmtPulseTypes.exit_code \
+  --custard_entry TmtPulseTypes.solver_failure \
+  --custard_entry TmtPulseTypes.missing_include \
+  --custard_entry TmtPulseTypes.prefer_diagnostic \
+  --custard_entry TmtPulseTypes.output_collision \
   --custard_entry TmtPulseInterval.synthesize_thresholds \
   --custard_entry TmtPulseInterval.infix_endpoint_flip \
   --custard_entry TmtPulseExtractor.extract_fst \

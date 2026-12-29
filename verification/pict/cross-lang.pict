@@ -1,0 +1,6 @@
+Outcome: Pass, Fail, Abort, Kill, Exit137, Exit126, Exit127, Timeout
+Workers: 1, 2
+Checkpoint: Yes, No
+Mode: mutant-file, isolated
+Retest: No, Yes
+IF [Retest] = "Yes" THEN [Checkpoint] = "Yes";

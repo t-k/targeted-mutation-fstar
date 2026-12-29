@@ -309,7 +309,7 @@ static bool option_takes_value(const char *a) {
     "--after-abnormal-exit", "--after-failed-trial", "--c-file", "--c-test-cmd",
     "--z3rlimit", "--timeout", "--baseline-timeout", "--kill-grace",
     "--exclude", "--mutators", "--profile", "--fn", "-j", "--concurrency",
-    "--since", "--baseline", "--write-baseline", "--checkpoint", "--skip-killed-from",
+    "--since", "--baseline", "--baseline-in", "--write-baseline", "--checkpoint", "--skip-killed-from",
     "--sample-prior-killed",
     "--exclude-rule", "--only-rule", "--lines", "--shard", "--format", "--from"
   };
@@ -579,7 +579,7 @@ bool tmt_config_parse_args(tmt_config *cfg, int argc, char **argv, char *err, si
       cfg->concurrency = workers ? (uint32_t)workers : 1;
     } else if (strcmp(a, "--since") == 0 && i + 1 < argc) {
       snprintf(cfg->since_rev, sizeof(cfg->since_rev), "%s", argv[++i]);
-    } else if (strcmp(a, "--baseline") == 0 && i + 1 < argc) {
+    } else if ((strcmp(a, "--baseline") == 0 || strcmp(a, "--baseline-in") == 0) && i + 1 < argc) {
       snprintf(cfg->baseline_in, sizeof(cfg->baseline_in), "%s", argv[++i]);
     } else if (strcmp(a, "--write-baseline") == 0 && i + 1 < argc) {
       snprintf(cfg->baseline_out, sizeof(cfg->baseline_out), "%s", argv[++i]);
@@ -792,7 +792,7 @@ void tmt_print_help(FILE *out) {
     "  --format FMT            Output format: analyze supports text|json|jsonl|sarif|markdown; list supports text|json|jsonl|markdown\n"
     "  --markdown-summary      Compact PR-ready Markdown output using collapsible <details> sections\n"
     "  --from FILE             JSON report file for 'explain' (default: read from stdin when piped)\n"
-    "  --baseline FILE         Suppress findings recorded in baseline JSON\n"
+    "  --baseline FILE         Suppress findings recorded in baseline JSON (alias: --baseline-in)\n"
     "  --write-baseline FILE   Write gap findings (preserves reasons & merges out-of-scope entries in filtered runs)\n"
     "  --replace-baseline      Replace entire baseline file on --write-baseline even for filtered scopes\n"
     "  --checkpoint FILE       JSONL checkpoint for crash-safe resume\n"
@@ -855,7 +855,7 @@ bool tmt_line_selected(const tmt_config *cfg, const char *file, uint32_t line) {
   if (cfg->line_filter_count == 0) return false;
   for (uint32_t i = 0; i < cfg->line_filter_count; i++) {
     const tmt_line_filter *lf = &cfg->line_filters[i];
-    if (tmt_line_file_matches(file, lf->file) && line >= lf->start_line && line <= lf->end_line) return true;
+    if ((tmt_line_file_matches(file, lf->file) || (lf->key[0] && !strcmp(file, lf->key))) && line >= lf->start_line && line <= lf->end_line) return true;
   }
   return false;
 }
@@ -967,7 +967,7 @@ bool tmt_path_excluded(const tmt_config *cfg, const char *raw_path, const char *
                              strchr(raw_pat, '*') != NULL || strchr(raw_pat, '?') != NULL);
     char existing_path[TMT_MAX_PATH];
     bool is_dir = false;
-    if (has_path_or_glob &&
+    if ((has_path_or_glob || tmt_file_exists(raw_pat)) &&
         resolve_existing_literal_exclude(cfg, raw_pat,
                                          existing_path, sizeof(existing_path), &is_dir)) {
       char lit_canon[TMT_MAX_PATH];
@@ -988,7 +988,7 @@ bool tmt_path_excluded(const tmt_config *cfg, const char *raw_path, const char *
           path_matches_literal(raw_norm, lit_canon, is_dir)) {
         return true;
       }
-      continue;
+      if (has_path_or_glob) continue;
     }
     char pat[TMT_MAX_PATH];
     snprintf(pat, sizeof(pat), "%s", cfg->exclude_patterns[i]);

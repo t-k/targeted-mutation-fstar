@@ -306,7 +306,7 @@ bool tmt_c_check_baseline_test_cmd(const tmt_config *cfg,
                                         cmd_err, sizeof(cmd_err)) : -1;
     if (workspace[0]) tmt_rm_rf(workspace);
     bool crashed = tmt_shell_rc_is_signal_or_crash(rc);
-    bool abnormal = rc < 0 || rc == 126 || rc == 127 || crashed;
+    bool abnormal = rc < 0 || rc == 126 || rc == 127 || rc == 9009 || crashed;
     if (timing_out) {
       timing_out->duration_ms = tmt_now_ms() - t0;
       snprintf(timing_out->status, sizeof(timing_out->status), "%s",
@@ -338,6 +338,9 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   if (grace_exited) *grace_exited = false;
   if (grace_escalated) *grace_escalated = false;
   if (abnormal_signal) *abnormal_signal = false;
+#ifndef _WIN32
+  if (g_tmt_interrupted != 0) return false;
+#endif
   if (!cfg->test_cmd[0]) return false;
 
   double setup_t0 = tmt_now_ms();
@@ -371,6 +374,7 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
   double exec_t1 = tmt_now_ms();
   if (workspace[0]) tmt_rm_rf(workspace);
 #ifndef _WIN32
+  if (g_tmt_interrupted != 0) return false;
   if (*timed_out && grace_exited) *grace_exited = !(grace_escalated && *grace_escalated);
 #endif
   if (*timed_out && detail && detail_cap > 0) {
@@ -379,8 +383,19 @@ bool tmt_c_run_test_cmd_on_mutant(const tmt_config *cfg,
              l2_to, (exec_t0 - setup_t0) / 1000.0, (exec_t1 - exec_t0) / 1000.0,
              (grace_escalated && *grace_escalated) ? ", SIGKILL after --kill-grace" : "");
   }
-  if (!*timed_out && rc == -1) return false;
   if (!*timed_out && tmt_shell_rc_is_signal_or_crash(rc) && abnormal_signal) *abnormal_signal = true;
+  /* cmd.exe reports a missing command as 9009. */
+  if (!*timed_out && (rc == -1 || rc == 126 || rc == 127 || rc == 9009)) {
+    snprintf(detail, detail_cap, "Layer 2 --test-cmd failed to launch (status %d)", rc);
+    return false;
+  }
+#ifndef _WIN32
+  /* The shell may relay a child's SIGKILL as 137. Assertion aborts still kill mutants. */
+  if (!*timed_out && (rc == -(1000 + SIGKILL) || rc == 128 + SIGKILL)) {
+    snprintf(detail, detail_cap, "Layer 2 --test-cmd terminated by SIGKILL");
+    return false;
+  }
+#endif
   *test_failed = (!*timed_out && rc != 0);
   return true;
 }

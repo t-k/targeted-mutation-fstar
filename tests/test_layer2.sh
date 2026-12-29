@@ -202,9 +202,9 @@ d = json.load(open(sys.argv[1]))
 assert d["summary"]["specGap"] == 1 and d["summary"]["survived"] == 0, d
 ' "$SCRATCH/cp_after_edit.json"
 
-# --retest reuses Layer 1 proof verdict without running F* (verified by passing invalid --fstar!)
+# --retest reuses the proof with the same verifier.
 (cd "$CP_DIR" && expect 2 "$REPO_ROOT/$BIN" analyze --quiet --format json --z3rlimit 20 -j 1 \
-  --fstar /nonexistent/fstar.exe \
+  --fstar "$FSTAR_ABS" \
   --only-rule mach-cmp-boundary/v1 --fn is_adult_weak \
   --test-cmd 'sh check.sh' --checkpoint run.jsonl --retest \
   ThresholdDemo.fst > "$SCRATCH/cp_retest.json")
@@ -212,6 +212,7 @@ python3 -c '
 import json, sys
 d = json.load(open(sys.argv[1]))
 assert d["summary"]["specGap"] == 1, d
+assert "reused Layer 1 proof verdict" in d["results"][0]["detail"], d
 ' "$SCRATCH/cp_retest.json"
 
 # 5b. ISSUE-007: --fail-on-timeout and --min-completion-rate exit 3 when a mutant times out.

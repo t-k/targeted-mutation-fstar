@@ -1,0 +1,12 @@
+Input	Output	Alias
+Target	Checkpoint	Direct
+Target	BaselineOut	Hard
+Baseline	Stderr	Direct
+CheckpointInput	Checkpoint	Symbolic
+Prior	BaselineOut	Direct
+Lock	Checkpoint	Direct
+Lock	Checkpoint	Symbolic
+Lock	Checkpoint	Hard
+Verifier	Stderr	Hard
+CFile	BaselineOut	Direct
+Config	Stdout	Symbolic

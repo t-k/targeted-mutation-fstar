@@ -1,0 +1,5 @@
+FSTAR_VERSION=v2026.11.15
+KARAMEL_COMMIT=3384ecaf654baca53b109c2e2665112eaa6d7f00
+169f22ffd92ce8d6a8097fba7ac6f8f2e077327fbd03734f90a019d7ddbca2ee  src/generated/Custard.c
+c6a5bda3ca4a6dccf271316f49464118da6d40e2f10f212b3ecf0613ef5c5477  src/generated/Custard.h
+98f402d50febe2397cbd29f82aeafac770a2d1a65907c84e5c4244bb0e0b83cb  verification/unproved-c-legacy.txt

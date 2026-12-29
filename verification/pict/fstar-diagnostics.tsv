@@ -1,0 +1,17 @@
+Stage	Prelude	Diagnostic
+Baseline	None	Error
+Baseline	Startup	Error
+Fast	Startup	Error
+Full	Long	Error
+Dependent	Long	Error
+Fast	Startup	Empty
+Full	Startup	Plain
+Full	Long	OOM
+Dependent	None	Plain
+Dependent	None	Empty
+Fast	Long	Plain
+Baseline	Long	Empty
+Fast	None	OOM
+Full	None	Empty
+Baseline	Long	Plain
+Dependent	Startup	OOM

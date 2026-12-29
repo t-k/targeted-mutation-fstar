@@ -373,6 +373,14 @@ def check_checkpoint_paths():
             write(root / "closed/cp.jsonl", "")
             (root / "closed").chmod(0)
             paths.append("closed/cp.jsonl")
+            stale = '{"ctx":"stale","id":"previous","verdictCode":1}\n'
+            cp = write(root / "existing.jsonl", stale)
+            res = run(root, *base, *empty, "--checkpoint", cp.name, "--checkpoint-reset-on-mismatch")
+            assert res.returncode == 1 and "cannot open F* input directory" in res.stderr, res
+            assert cp.read_text() == stale
+        # Limit the verifier search to this directory so the unreadable subtree
+        # exercises checkpoint I/O independently of recursive input discovery.
+        write(root / "fstar.include", "# direct modules only\n")
         for path in paths:
             for mode in ([], ["--report-only"]):
                 res = run(root, *base, *empty, *mode, "--checkpoint", path)
@@ -409,6 +417,8 @@ def check_baseline_paths():
             write(root / "closed/known.json", '{"findings": []}')
             (root / "closed").chmod(0)
             paths.append("closed/known.json")
+        # Keep the unreadable baseline directory out of the verifier search.
+        write(root / "fstar.include", "# direct modules only\n")
         try:
             for path in paths:
                 for extra in ([], ["--quiet"], ["--write-baseline", path]):
@@ -545,7 +555,9 @@ def check_version():
               for part in ("major", "minor")]
     shown = subprocess.run([BIN, "--version"], capture_output=True, text=True, check=True).stdout
     assert shown.split()[-1].split(".")[:2] == proved, (shown, proved)
-    print("PASS: version of the proved core")
+    nix = re.search(r'version = "([^"]+)";', Path("flake.nix").read_text()).group(1)
+    assert shown.split()[-1] == nix, (shown, nix)
+    print("PASS: versions of the proved core, CLI and flake")
 
 
 # Mostly waiting for timeouts, so the checks run at the same time.

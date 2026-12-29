@@ -21,6 +21,7 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <strings.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -343,7 +344,7 @@ const char *tmt_suggest_option_name(const char *input) {
     "--c-file", "--c-test-cmd", "--z3rlimit", "--timeout",
     "--baseline-timeout", "--kill-grace", "--exclude",
     "--checkpoint-reset-on-mismatch", "--mutators", "--profile",
-    "--fn", "--since", "--baseline", "--write-baseline",
+    "--fn", "--since", "--baseline", "--baseline-in", "--write-baseline",
     "--checkpoint", "--skip-killed-from", "--sample-prior-killed", "--exclude-rule", "--only-rule",
     "--lines", "--shard", "--format", "--from"
   };
@@ -371,20 +372,26 @@ void tmt_print_rules(FILE *out) {
   }
 }
 
-bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap) {
+bool tmt_check_executable_available(const char *exe, char *resolved, char *err, size_t err_cap) {
   if (!exe || !exe[0]) {
     snprintf(err, err_cap, "F* executable is not configured; pass --fstar PATH or set FSTAR_EXE");
     return false;
   }
 #ifdef _WIN32
   char found[TMT_MAX_PATH];
-  if (SearchPathA(NULL, exe, ".exe", (DWORD)sizeof(found), found, NULL) > 0) return true;
-  if (_access(exe, 0) == 0) return true;
+  DWORD len = SearchPathA(NULL, exe, ".exe", (DWORD)sizeof(found), found, NULL);
+  if ((len && len < sizeof(found)) || _access(exe, 0) == 0) {
+    if (resolved) snprintf(resolved, TMT_MAX_PATH, "%s", len && len < sizeof(found) ? found : exe);
+    return true;
+  }
   snprintf(err, err_cap, "F* executable '%s' not found; pass --fstar PATH or set FSTAR_EXE", exe);
   return false;
 #else
   if (strchr(exe, '/') != NULL) {
-    if (access(exe, X_OK) == 0) return true;
+    if (access(exe, X_OK) == 0 && tmt_file_exists(exe)) {
+      if (resolved) snprintf(resolved, TMT_MAX_PATH, "%s", exe);
+      return true;
+    }
     snprintf(err, err_cap,
              "F* executable '%s' not found or not executable; pass --fstar PATH or set FSTAR_EXE",
              exe);
@@ -393,15 +400,17 @@ bool tmt_check_executable_available(const char *exe, char *err, size_t err_cap) 
   const char *path_env = getenv("PATH");
   if (path_env) {
     const char *p = path_env;
-    while (*p) {
+    for (;;) {
       const char *colon = strchr(p, ':');
       size_t dlen = colon ? (size_t)(colon - p) : strlen(p);
-      if (dlen > 0 && dlen + strlen(exe) + 2 < TMT_MAX_PATH) {
+      if (dlen + strlen(exe) + 2 <= TMT_MAX_PATH) {
         char cand[TMT_MAX_PATH];
-        memcpy(cand, p, dlen);
-        cand[dlen] = '/';
-        strcpy(cand + dlen + 1, exe);
-        if (access(cand, X_OK) == 0) return true;
+        if (dlen) snprintf(cand, sizeof(cand), "%.*s/%s", (int)dlen, p, exe);
+        else snprintf(cand, sizeof(cand), "%s", exe);
+        if (access(cand, X_OK) == 0 && tmt_file_exists(cand)) {
+          if (resolved) snprintf(resolved, TMT_MAX_PATH, "%s", cand);
+          return true;
+        }
       }
       if (!colon) break;
       p = colon + 1;
@@ -1854,6 +1863,31 @@ void tmt_make_finding_id(const char *file, const TmtPulseTypes_candidate *c,
 
 #ifndef _WIN32
 volatile sig_atomic_t g_tmt_interrupted = 0;
+_Atomic int *g_tmt_command_group = NULL;
+
+/* A worker can die between fork and publication. Never exec an untracked
+   command. Only the worker writes this slot, so a late child cannot clobber
+   the next trial's group after the slot has been reused. */
+static pid_t fork_command(void) {
+  pid_t supervisor = getpid();
+  pid_t pid = fork();
+  if (pid > 0) {
+    setpgid(pid, pid);
+    if (g_tmt_command_group) atomic_store(g_tmt_command_group, pid);
+  } else if (pid == 0) {
+    /* Either side may win the setpgid race. Check the actual group. */
+    if (getpgrp() != getpid() && setpgid(0, 0) != 0 && getpgrp() != getpid()) _exit(127);
+    if (g_tmt_command_group) {
+      while (atomic_load(g_tmt_command_group) != getpid()) {
+        if (getppid() != supervisor) _exit(127);
+        struct timespec ts = {0, 100000};
+        nanosleep(&ts, NULL);
+      }
+      if (getppid() != supervisor) _exit(127);
+    }
+  }
+  return pid;
+}
 
 static void drain_fd_nonblock(int fd, char *err_buf, size_t err_cap, size_t *err_used) {
   if (fd < 0) return;
@@ -1912,10 +1946,68 @@ static bool terminate_pgroup_graceful(pid_t pid, uint32_t grace_sec, bool for_in
 }
 #endif
 
+typedef struct {
+  char tail[512];
+  size_t used;
+  bool solver, fatal, failed;
+  char current[512], excerpt[512];
+  size_t length;
+  bool have_error;
+} solver_diagnostics;
+
+/* Scan both streams independently of the short human-readable excerpt.
+   Keep enough overlap for markers crossing a read or buffer boundary. */
+static void scan_solver_diagnostics(solver_diagnostics *d, const char *bytes, size_t len) {
+  for (size_t i = 0; i < len && !d->failed; i++) {
+    unsigned char ch = (unsigned char)bytes[i];
+    bool end = ch == '\n' || ch == '\r';
+    /* Keep the original case and the start of each line, even when the
+       solver scan below slides its window or a pipe read splits the line. */
+    if (end && d->length) {
+      d->current[d->length] = 0;
+      bool startup = strstr(d->current, "Creating new z3proc") != NULL;
+      bool is_error = !strncmp(d->current, "* Error", 7);
+      if (TmtPulseTypes_prefer_diagnostic(d->excerpt[0] != 0, d->have_error, startup, is_error)) {
+        memcpy(d->excerpt, d->current, d->length + 1);
+        d->have_error = is_error;
+      }
+      d->length = 0;
+    } else if (!end && !d->have_error && d->length < sizeof(d->current) - 1 &&
+               (d->length || !isspace(ch))) {
+      d->current[d->length++] = (char)ch;
+    }
+    if (!end) d->tail[d->used++] = (char)tolower(ch);
+    if (!end && d->used < sizeof(d->tail) - 1 && i + 1 < len) continue;
+    d->tail[d->used] = 0;
+    const char *line = d->tail;
+    /* A startup failure can precede the first query. F* prints "Killed"
+       on a separate line following "Unexpected output from Z3:". */
+    d->solver |= strstr(line, "z3") || strstr(line, "smt solver") || strstr(line, "reason-unknown=");
+    d->fatal |= strstr(line, "killed") || strstr(line, "sigkill") || strstr(line, "out of memory") ||
+                strstr(line, "out-of-memory") || strstr(line, " oom") || strstr(line, "signal 9") ||
+                strstr(line, "could not run z3") || strstr(line, "could not start smt solver") ||
+                strstr(line, "exit code 137");
+    bool pipe_error = strstr(line, "unexpected error: sys_error(\"broken pipe\")") ||
+                      strstr(line, "unexpected error: unix.unix_error(unix.epipe,");
+    bool query_killed = strstr(line, "reason-unknown=killed") || strstr(line, "killed (rlimit=");
+    d->failed = pipe_error || TmtPulseTypes_solver_failure(query_killed, d->solver, d->fatal);
+    if (end) {
+      d->used = 0;
+      d->solver = strstr(line, "unexpected output from z3:") != NULL;
+      d->fatal = false;
+    } else if (d->used > 64) {
+      memmove(d->tail, d->tail + d->used - 64, 64);
+      d->used = 64;
+    }
+  }
+}
+
 static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block,
                            uint32_t timeout_sec, uint32_t kill_grace_sec,
                            bool *timed_out, bool *grace_escalated,
                            char *err_buf, size_t err_cap) {
+  bool verifier = argv[1] && !strcmp(argv[1], "--query_stats");
+  solver_diagnostics diagnostics = {0};
   if (timed_out) *timed_out = false;
   if (grace_escalated) *grace_escalated = false;
   if (err_buf && err_cap > 0) err_buf[0] = '\0';
@@ -1923,13 +2015,17 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
 #ifdef _WIN32
   (void)kill_grace_sec;
   /* Build quoted command line for CreateProcessA */
-  char cmdline[8192];
+  char cmdline[32767];
   size_t pos = 0;
-  for (int i = 0; argv[i] && pos + 4 < sizeof(cmdline); i++) {
+  for (int i = 0; argv[i]; i++) {
+    if (pos + 4 >= sizeof(cmdline) || strlen(argv[i]) > (sizeof(cmdline) - pos - 4) / 2) {
+      if (err_buf && err_cap) snprintf(err_buf, err_cap, "Windows command line too long");
+      return -1;
+    }
     if (i > 0) cmdline[pos++] = ' ';
     bool need_q = (strchr(argv[i], ' ') != NULL || strchr(argv[i], '\t') != NULL || argv[i][0] == '\0');
     if (need_q) cmdline[pos++] = '"';
-    for (const char *p = argv[i]; *p && pos + 3 < sizeof(cmdline); p++) {
+    for (const char *p = argv[i]; *p; p++) {
       if (*p == '"') cmdline[pos++] = '\\';
       cmdline[pos++] = *p;
     }
@@ -1949,7 +2045,7 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
   si.cb = sizeof(si);
   si.dwFlags = STARTF_USESTDHANDLES;
   si.hStdInput = nul;
-  si.hStdOutput = nul;
+  si.hStdOutput = verifier ? err_w : nul;
   si.hStdError = err_w;
 
   PROCESS_INFORMATION pi;
@@ -1969,13 +2065,14 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
 
   double deadline = tmt_now_ms() + (double)timeout_sec * 1000.0;
   size_t err_used = 0;
-  char discard[256];
+  char discard[4096];
+  bool exited = false;
   for (;;) {
     DWORD avail = 0;
     size_t win_budget = 8192;
     while (win_budget > 0 && PeekNamedPipe(err_r, NULL, 0, NULL, &avail, NULL) && avail > 0) {
       DWORD got = 0;
-      if (err_buf && err_used + 1 < err_cap) {
+      if (!verifier && err_buf && err_used + 1 < err_cap) {
         size_t want = err_cap - 1 - err_used;
         if (want > win_budget) want = win_budget;
         if (ReadFile(err_r, err_buf + err_used, (DWORD)want, &got, NULL) && got > 0) {
@@ -1986,10 +2083,15 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
       } else {
         size_t want = sizeof(discard) < win_budget ? sizeof(discard) : win_budget;
         if (!ReadFile(err_r, discard, (DWORD)want, &got, NULL) || got == 0) break;
+        if (verifier) scan_solver_diagnostics(&diagnostics, discard, got);
         win_budget -= got;
       }
     }
-    if (WaitForSingleObject(pi.hProcess, 5) == WAIT_OBJECT_0) break;
+    if (exited) {
+      if (win_budget > 0) break;
+      continue;
+    }
+    if (WaitForSingleObject(pi.hProcess, 5) == WAIT_OBJECT_0) { exited = true; continue; }
     if (timeout_sec > 0 && tmt_now_ms() >= deadline) {
       if (timed_out) *timed_out = true;
       if (job) TerminateJobObject(job, 124);
@@ -2005,28 +2107,28 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
   CloseHandle(pi.hProcess);
   if (job) CloseHandle(job);
   if (timed_out && *timed_out) return 124;
-  return (int)exit_code;
+  int rc = (int)exit_code;
 #else
   (void)env_block;
   int err_pipe[2] = {-1, -1};
   if (err_buf && err_cap > 0) {
-    if (pipe(err_pipe) != 0) { err_pipe[0] = err_pipe[1] = -1; }
+    if (pipe(err_pipe) != 0) return -1;
   }
 
-  pid_t pid = fork();
+  pid_t pid = fork_command();
   if (pid < 0) {
     if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
     return -1;
   }
   if (pid == 0) {
-    setpgid(0, 0);
+    if (g_tmt_interrupted) _exit(127);
     if (cwd && cwd[0]) {
       if (chdir(cwd) != 0) _exit(127);
     }
     int devnull = open("/dev/null", O_RDWR);
     if (devnull >= 0) {
       dup2(devnull, STDIN_FILENO);
-      dup2(devnull, STDOUT_FILENO);
+      dup2(verifier && err_pipe[1] >= 0 ? err_pipe[1] : devnull, STDOUT_FILENO);
       if (err_pipe[1] >= 0) dup2(err_pipe[1], STDERR_FILENO);
       else dup2(devnull, STDERR_FILENO);
       close(devnull);
@@ -2037,7 +2139,6 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
     _exit(127);
   }
 
-  setpgid(pid, pid);
   if (err_pipe[1] >= 0) close(err_pipe[1]);
   if (err_pipe[0] >= 0) {
     int flags = fcntl(err_pipe[0], F_GETFL, 0);
@@ -2047,23 +2148,36 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
   double deadline = tmt_now_ms() + (double)timeout_sec * 1000.0;
   int status = 0;
   size_t err_used = 0;
-  char discard[256];
-
+  char chunk[4096];
+  bool exited = false;
   for (;;) {
+    int reads = 0;
     if (err_pipe[0] >= 0) {
-      for (;;) {
-        if (err_used + 1 < err_cap) {
-          ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
-          if (r > 0) { err_used += (size_t)r; err_buf[err_used] = '\0'; continue; }
-        } else {
-          ssize_t r = read(err_pipe[0], discard, sizeof(discard));
-          if (r > 0) continue;
+      for (; reads < 16; reads++) {
+        ssize_t n = read(err_pipe[0], chunk, sizeof(chunk));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (verifier) {
+          scan_solver_diagnostics(&diagnostics, chunk, (size_t)n);
+          continue;
         }
-        break;
+        size_t copy = err_cap - 1 - err_used;
+        if (copy > (size_t)n) copy = (size_t)n;
+        memcpy(err_buf + err_used, chunk, copy);
+        err_used += copy;
+        err_buf[err_used] = 0;
       }
     }
+    if (exited) {
+      if (reads < 16) break;
+      continue;
+    }
     pid_t w = waitpid(pid, &status, WNOHANG);
-    if (w == pid) break;
+    if (w == pid) {
+      if (g_tmt_command_group) atomic_store(g_tmt_command_group, 0);
+      exited = true;
+      continue;
+    }
     if (w < 0) {
       if (errno == EINTR) continue;
       break;
@@ -2085,27 +2199,22 @@ static int run_cmd_with_env(char *const argv[], const char *cwd, char *env_block
     nanosleep(&ts, NULL);
   }
 
-  if (err_pipe[0] >= 0) {
-    for (;;) {
-      if (err_used + 1 < err_cap) {
-        ssize_t r = read(err_pipe[0], err_buf + err_used, err_cap - 1 - err_used);
-        if (r > 0) { err_used += (size_t)r; err_buf[err_used] = '\0'; continue; }
-      } else {
-        ssize_t r = read(err_pipe[0], discard, sizeof(discard));
-        if (r > 0) continue;
-      }
-      break;
-    }
-    close(err_pipe[0]);
-  }
-
+  if (err_pipe[0] >= 0) close(err_pipe[0]);
+  if (g_tmt_command_group) atomic_store(g_tmt_command_group, 0);
   if (g_tmt_interrupted != 0) return -1;
   if (timed_out && *timed_out) return 124;
-  if (WIFEXITED(status)) return WEXITSTATUS(status);
   /* Encode POSIX signal termination as -(1000 + sig) to avoid colliding with -1 launch errors */
-  if (WIFSIGNALED(status)) return -(1000 + WTERMSIG(status));
-  return -1;
+  int rc = WIFEXITED(status) ? WEXITSTATUS(status) :
+           WIFSIGNALED(status) ? -(1000 + WTERMSIG(status)) : -1;
 #endif
+  if (verifier) {
+    /* Flush a final unterminated line before returning the single best diagnostic. */
+    if (diagnostics.length) scan_solver_diagnostics(&diagnostics, "\n", 1);
+    if (err_buf && err_cap) snprintf(err_buf, err_cap, "%s", diagnostics.failed ?
+                                    "Z3 solver killed or out of memory" : diagnostics.excerpt);
+    if (diagnostics.failed) return TMT_SOLVER_FAILURE;
+  }
+  return rc;
 }
 
 int tmt_run_cmd_timeout_ex(char *const argv[], const char *cwd,
@@ -2153,13 +2262,13 @@ static int run_shell_with_env(const char *cmd, const char *cwd,
   if (err_buf && err_cap > 0) {
     if (pipe(err_pipe) != 0) { err_pipe[0] = err_pipe[1] = -1; }
   }
-  pid_t pid = fork();
+  pid_t pid = fork_command();
   if (pid < 0) {
     if (err_pipe[0] >= 0) { close(err_pipe[0]); close(err_pipe[1]); }
     return -1;
   }
   if (pid == 0) {
-    setpgid(0, 0);
+    if (g_tmt_interrupted) _exit(127);
     if (cwd && cwd[0]) {
       if (chdir(cwd) != 0) _exit(127);
     }
@@ -2181,7 +2290,6 @@ static int run_shell_with_env(const char *cmd, const char *cwd,
     _exit(127);
   }
 
-  setpgid(pid, pid);
   if (err_pipe[1] >= 0) close(err_pipe[1]);
   if (err_pipe[0] >= 0) {
     int flags = fcntl(err_pipe[0], F_GETFL, 0);
@@ -2219,6 +2327,7 @@ static int run_shell_with_env(const char *cmd, const char *cwd,
     drain_fd_nonblock(err_pipe[0], err_buf, err_cap, &err_used);
     close(err_pipe[0]);
   }
+  if (g_tmt_command_group) atomic_store(g_tmt_command_group, 0);
   if (g_tmt_interrupted != 0) return -1;
   if (timed_out && *timed_out) return 124;
   if (WIFEXITED(status)) return WEXITSTATUS(status);
@@ -2463,6 +2572,9 @@ void tmt_run_after_abnormal_exit(const tmt_config *cfg, const char *mutant_id, c
 
 void tmt_run_after_failed_trial(const tmt_config *cfg, const char *mutant_id, const char *outcome) {
   if (!cfg || !cfg->after_failed_trial[0]) return;
+#ifndef _WIN32
+  if (g_tmt_interrupted != 0) return;
+#endif
   run_lifecycle_hook(cfg, cfg->after_failed_trial, "--after-failed-trial",
                      "TMT_TRIAL_OUTCOME", mutant_id,
                      (outcome && outcome[0]) ? outcome : "failed", "outcome");
@@ -2653,6 +2765,210 @@ tmt_hash_file_status tmt_hash_file_digest(const char *path, uint64_t *digest_out
   return TMT_HASH_OK;
 }
 
+/* Hash the local F* search space without invoking --dep on a checkpoint hit.
+   Include interfaces and possible callers even when only one target was selected. */
+bool tmt_hash_proof_inputs(tmt_config *cfg, uint64_t *hash, char *err, size_t err_cap) {
+  path_vec dirs = {0}, inputs = {0}, roots = {0};
+  bool ok = false;
+  const char *problem = "out of memory collecting F* inputs";
+  if (hash) {
+    uint64_t digest;
+    if (tmt_hash_file_digest(cfg->fstar_exe, &digest, NULL) != TMT_HASH_OK) {
+      problem = "cannot fingerprint F* executable; pass --fstar PATH or set FSTAR_EXE";
+      goto done;
+    }
+    *hash = tmt_fnv1a64_update(*hash, (const char *)&digest, sizeof(digest));
+    for (uint32_t i = 0; i < cfg->checkpoint_input_count; i++) {
+      digest = 0;
+      tmt_hash_file_status status = tmt_hash_file_digest(cfg->checkpoint_inputs[i], &digest, NULL);
+      if (status == TMT_HASH_ERROR) {
+        snprintf(err, err_cap, "cannot read --checkpoint-input '%s'", cfg->checkpoint_inputs[i]);
+        problem = NULL;
+        goto done;
+      }
+      *hash = tmt_fnv1a64_update(*hash, (const char *)&status, sizeof(status));
+      *hash = tmt_fnv1a64_update(*hash, (const char *)&digest, sizeof(digest));
+    }
+  }
+  /* The implicit working directory is flat. Explicit roots are recursive
+     unless fstar.include supplies a list of new roots relative to that file. */
+  size_t prefix = strlen(cfg->work_root);
+  for (uint32_t i = 0; i < cfg->proof_dir_count; i++) {
+    if (!path_vec_push(&roots, cfg->proof_dirs[i])) goto done;
+  }
+  if (!path_vec_push(&roots, cfg->work_root)) goto done;
+  for (size_t i = 0; i < roots.count; i++) {
+    const char *dir = roots.items[i];
+    bool seen = false;
+    for (size_t j = 0; j < i; j++) {
+      if (!strcmp(dir, roots.items[j])) { seen = true; break; }
+    }
+    if (seen) continue;
+    char manifest[TMT_MAX_PATH];
+    int len = snprintf(manifest, sizeof(manifest), "%s/fstar.include", dir);
+    if (len < 0 || (size_t)len >= sizeof(manifest)) {
+      problem = "F* include path too long";
+      goto done;
+    }
+    if (tmt_file_exists(manifest)) {
+      size_t size;
+      char *data = tmt_read_file(manifest, &size);
+      if (!data || memchr(data, 0, size)) {
+        free(data);
+        problem = "cannot read fstar.include";
+        goto done;
+      }
+      size_t line_no = 0;
+      for (char *line = data; *line;) {
+        line_no++;
+        char *end = line + strcspn(line, "\r\n");
+        char *next = *end ? end + 1 : end;
+        if (*end == '\r' && *next == '\n') next++;
+        while (line < end && isspace((unsigned char)*line)) line++;
+        while (end > line && isspace((unsigned char)end[-1])) end--;
+        *end = 0;
+        if (*line && *line != '#') {
+          char path[TMT_MAX_PATH], resolved[PATH_MAX];
+          int n = snprintf(path, sizeof(path), "%s/%s", dir, line);
+          struct stat st;
+          int error = 0;
+          if (n < 0 || (size_t)n >= sizeof(path)) error = ENAMETOOLONG;
+          else if (stat(path, &st) != 0) error = errno;
+          else if (!S_ISDIR(st.st_mode)) error = ENOTDIR;
+#ifdef _WIN32
+          else if (!_fullpath(resolved, path, sizeof(resolved))) error = errno;
+#else
+          else if (!realpath(path, resolved) || access(resolved, R_OK | X_OK) != 0) error = errno;
+#endif
+          if (TmtPulseTypes_missing_include(error, ENOENT, ENOTDIR)) {
+            /* Even an empty directory appearing later must invalidate reuse. */
+            if (hash) {
+              const char *key = !strncmp(path, cfg->work_root, prefix) && path[prefix] == '/' ? path + prefix + 1 : path;
+              *hash = tmt_fnv1a64_update(*hash, "missing", sizeof("missing"));
+              *hash = tmt_fnv1a64_update(*hash, key, strlen(key) + 1);
+            }
+          } else if (error || !path_vec_push(&roots, resolved)) {
+            snprintf(err, err_cap, "%s:%zu: cannot resolve directory '%s': %s",
+                     manifest, line_no, line, strerror(error ? error : ENOMEM));
+            problem = NULL;
+            free(data);
+            goto done;
+          }
+        }
+        line = next;
+      }
+      free(data);
+    }
+    if (!path_vec_push(&dirs, dir)) goto done;
+  }
+  /* Scan the external cache separately, even if it is also an include. */
+  for (size_t i = 0; i < dirs.count + (cfg->cache_dir[0] != 0); i++) {
+    bool cache = i == dirs.count;
+    const char *dir = cache ? cfg->cache_dir : dirs.items[i];
+    bool recursive = !cache;
+    if (!cache) {
+      bool seen = false;
+      for (size_t j = 0; j < i; j++) {
+        if (!strcmp(dir, dirs.items[j])) { seen = true; break; }
+      }
+      if (seen || (cfg->scratch_dir && !strcmp(dir, cfg->scratch_dir))) continue;
+      for (size_t j = 0; j < roots.count; j++) {
+        if (strcmp(dir, roots.items[j])) continue;
+        char manifest[TMT_MAX_PATH + 16];
+        snprintf(manifest, sizeof(manifest), "%s/fstar.include", dir);
+        recursive = j != cfg->proof_dir_count && !tmt_file_exists(manifest);
+        break;
+      }
+    }
+    bool complete = true;
+#ifdef _WIN32
+    char pattern[TMT_MAX_PATH + 4];
+    snprintf(pattern, sizeof(pattern), "%s/*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE d = FindFirstFileA(pattern, &fd);
+    if (d == INVALID_HANDLE_VALUE) {
+      DWORD code = GetLastError();
+      if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) continue;
+      problem = "cannot open F* input directory";
+      goto done;
+    }
+    do {
+      const char *name = fd.cFileName;
+#else
+    DIR *d = opendir(dir);
+    if (!d) {
+      if (errno == ENOENT) continue;
+      problem = "cannot open F* input directory";
+      goto done;
+    }
+    struct dirent *ent;
+    while ((errno = 0, ent = readdir(d)) != NULL) {
+      const char *name = ent->d_name;
+#endif
+      if (name[0] == '.') continue;
+      bool input = cache ? ends_with(name, ".checked") :
+        ends_with(name, ".fst") || ends_with(name, ".fsti") || !strcmp(name, "fstar.include");
+      if (!recursive && !input) continue;
+      char path[TMT_MAX_PATH];
+      int n = snprintf(path, sizeof(path), "%s/%s", dir, name);
+      if (n < 0 || (size_t)n >= sizeof(path)) { complete = false; break; }
+      if (recursive && tmt_dir_exists(path)) {
+        char resolved[PATH_MAX];
+#ifdef _WIN32
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ||
+            !_fullpath(resolved, path, sizeof(resolved))) { complete = false; break; }
+#else
+        if (!realpath(path, resolved)) { complete = false; break; }
+#endif
+        if (!path_vec_push(&dirs, resolved)) { complete = false; break; }
+      } else if (input && !path_vec_push(&inputs, path)) {
+        complete = false;
+        break;
+      }
+#ifdef _WIN32
+    } while (FindNextFileA(d, &fd));
+    complete = complete && GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(d);
+#else
+    }
+    complete = complete && errno == 0;
+    closedir(d);
+#endif
+    if (!complete) {
+      problem = "incomplete F* input directory scan";
+      goto done;
+    }
+  }
+  if (inputs.count > 1) qsort(inputs.items, inputs.count, sizeof(*inputs.items), cmp_str_ptr);
+  for (size_t i = 0; hash && i < inputs.count; i++) {
+    const char *path = inputs.items[i];
+    uint64_t digest;
+    if (tmt_hash_file_digest(path, &digest, NULL) != TMT_HASH_OK) {
+      snprintf(err, err_cap, "cannot fingerprint F* input '%s'", path);
+      problem = NULL;
+      goto done;
+    }
+    const char *key = !strncmp(path, cfg->work_root, prefix) && path[prefix] == '/' ? path + prefix + 1 : path;
+    *hash = tmt_fnv1a64_update(*hash, key, strlen(key) + 1);
+    *hash = tmt_fnv1a64_update(*hash, (const char *)&digest, sizeof(digest));
+  }
+  if (!cfg->proof_inputs) {
+    cfg->proof_inputs = inputs.items;
+    cfg->proof_input_count = inputs.count;
+    inputs = (path_vec){0};
+  }
+  ok = true;
+done:
+  if (!ok && problem) snprintf(err, err_cap, "%s", problem);
+  for (size_t i = 0; i < roots.count; i++) free(roots.items[i]);
+  free(roots.items);
+  for (size_t i = 0; i < dirs.count; i++) free(dirs.items[i]);
+  for (size_t i = 0; i < inputs.count; i++) free(inputs.items[i]);
+  free(dirs.items);
+  free(inputs.items);
+  return ok;
+}
+
 uint64_t tmt_hash_workspace_test_inputs(uint64_t h, const char *work_root,
                                         const char *skip_path1,
                                         const char *skip_path2,
@@ -2707,6 +3023,17 @@ static bool collect_fst_files_rec(const char *work_root, const char *path,
   if (stat(path, &st) != 0) return false;
   if (S_ISREG(st.st_mode)) {
     if (ends_with(path, ".fst")) {
+      if (stats) stats->fst_count++;
+      if (stats && stats->keys) {
+        char key[TMT_MAX_PATH];
+        tmt_normalize_display_path(work_root, path, key, sizeof(key));
+        for (uint32_t i = 0; i < *count; i++) {
+          if (strcmp(stats->keys[i], key)) continue;
+          if (strcmp(path, files[i]) < 0) snprintf(files[i], TMT_MAX_PATH, "%s", path);
+          return true;
+        }
+        if (*count < max_files) strcpy(stats->keys[*count], key);
+      }
       if (*count < max_files) {
         snprintf(files[*count], TMT_MAX_PATH, "%s", path);
         (*count)++;
@@ -2790,6 +3117,122 @@ static bool wt_path_eq(const char *a, const char *b) {
 #else
   return strcmp(a, b) == 0;
 #endif
+}
+
+/* All report formats share stdout. Compare file identities for existing aliases
+   and resolve parent directories before either output file has been created. */
+bool tmt_validate_output_paths(const tmt_config *cfg, FILE *checkpoint, char *err, size_t err_cap) {
+  /* Keep role numbers in sync with TmtPulseTypes.output_collision. Only the
+     first five endpoints can write, so all input slots reuse one buffer. */
+  enum { CHECKPOINT, BASELINE_OUT, REPORT, DIAGNOSTICS, LOCK, BASELINE_IN, INPUT, SLOTS };
+  char lock_path[TMT_MAX_PATH + 5] = "";
+  if (cfg->baseline_out[0]) snprintf(lock_path, sizeof(lock_path), "%s.lock", cfg->baseline_out);
+  const char *paths[] = {cfg->checkpoint_path, cfg->baseline_out, NULL, NULL, lock_path, cfg->baseline_in,
+                         cfg->c_file, cfg->project_config, cfg->fstar_exe, cfg->krml_exe, cfg->explain_from};
+  const char *labels[] = {"--checkpoint", "--write-baseline", "report stdout", "stderr", "baseline lock", "--baseline",
+                          "--c-file", "project config", "--fstar", "--krml", "--from"};
+  const size_t fixed = sizeof(paths) / sizeof(paths[0]);
+  const size_t prior = fixed + cfg->checkpoint_input_count;
+  const size_t targets = prior + cfg->skip_killed_from_count;
+  const size_t sources = targets + cfg->target_count;
+  const size_t proof = sources + cfg->source_count;
+  uint64_t dev[SLOTS], ino[SLOTS];
+  bool known[SLOTS] = {false};
+  char message[256] = "";
+  bool unsafe_err = false, unsafe_out = false;
+#ifdef _WIN32
+  char names[SLOTS][TMT_MAX_PATH] = {{0}};
+#else
+  char names[SLOTS][PATH_MAX + TMT_MAX_PATH] = {{0}};
+#endif
+  for (size_t k = 0; k < proof + cfg->proof_input_count; k++) {
+    size_t i = k < INPUT ? k : INPUT;
+    const char *path = k < fixed ? paths[k] :
+        k < prior ? cfg->checkpoint_inputs[k - fixed] :
+        k < targets ? cfg->skip_killed_from[k - prior] :
+        k < sources ? cfg->targets[k - targets] :
+        k < proof ? cfg->source_files[k - sources] : cfg->proof_inputs[k - proof];
+    const char *label = k < fixed ? labels[k] : k < prior ? "--checkpoint-input" :
+                        k < targets ? "--skip-killed-from" : "F* input";
+    if (!path && i != REPORT && i != DIAGNOSTICS) continue;
+    names[i][0] = 0;
+    known[i] = false;
+    bool opened = i == CHECKPOINT && checkpoint;
+    if (path && !path[0]) continue;
+#ifdef _WIN32
+    if (path && !_fullpath(names[i], path, sizeof(names[i]))) snprintf(names[i], sizeof(names[i]), "%s", path);
+    HANDLE h = opened ? (HANDLE)_get_osfhandle(_fileno(checkpoint)) : path ? CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                  NULL, OPEN_EXISTING, 0, NULL) :
+                      GetStdHandle(i == REPORT ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
+    BY_HANDLE_FILE_INFORMATION info;
+    if (h != INVALID_HANDLE_VALUE && GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info)) {
+      dev[i] = info.dwVolumeSerialNumber;
+      ino[i] = ((uint64_t)info.nFileIndexHigh << 32) | info.nFileIndexLow;
+      known[i] = true;
+    }
+    if (!opened && path && h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+    struct stat st;
+    if ((opened ? fstat(fileno(checkpoint), &st) : path ? stat(path, &st) : fstat(i == REPORT ? STDOUT_FILENO : STDERR_FILENO, &st)) == 0 &&
+        S_ISREG(st.st_mode)) {
+      dev[i] = st.st_dev;
+      ino[i] = st.st_ino;
+      known[i] = true;
+    }
+#ifdef __APPLE__
+    bool fold_case = false;
+#endif
+    if (path && (i < INPUT || !known[i])) {
+      char parent[TMT_MAX_PATH], resolved[PATH_MAX];
+      const char *slash = strrchr(path, '/');
+      if (slash) snprintf(parent, sizeof(parent), "%.*s", (int)(slash - path + 1), path);
+      else strcpy(parent, ".");
+      if (realpath(parent, resolved)) {
+        snprintf(names[i], sizeof(names[i]), "%s/%s", resolved, slash ? slash + 1 : path);
+#ifdef __APPLE__
+        if (!known[i]) fold_case = pathconf(resolved, _PC_CASE_SENSITIVE) == 0;
+#endif
+      } else {
+        snprintf(names[i], sizeof(names[i]), "%s", path);
+      }
+    }
+#endif
+    if (opened && !known[i]) return false;
+    /* Reserve the lock namespace across invocations as well. A rename
+       over B.lock would split writers between the old and new inodes. */
+    if (i == BASELINE_OUT || i == CHECKPOINT) {
+      size_t n = strlen(path);
+#ifdef __APPLE__
+      if (n >= 5 && !strcasecmp(path + n - 5, ".lock"))
+#else
+      if (n >= 5 && util_dir_name_eq(path + n - 5, ".lock"))
+#endif
+        snprintf(message, sizeof(message), "output collision: .lock is reserved for baseline locks");
+    }
+    for (size_t j = 0; j < i && j < BASELINE_IN; j++) {
+      bool same_name = names[i][0] && wt_path_eq(names[i], names[j]);
+#ifdef __APPLE__
+      if (fold_case && !known[j] && !strcasecmp(names[i], names[j])) same_name = true;
+#endif
+      bool same_file = known[i] && known[j] && dev[i] == dev[j] && ino[i] == ino[j];
+      if (!TmtPulseTypes_output_collision((uint32_t)j, (uint32_t)i, same_name, same_file)) continue;
+      unsafe_err |= i == DIAGNOSTICS || j == DIAGNOSTICS;
+      unsafe_out |= i == REPORT || j == REPORT;
+      snprintf(message, sizeof(message), "output collision between %s and %s", labels[j], label);
+    }
+  }
+  if (!message[0]) return true;
+  /* A late collision can also be followed by progress, error and report writes. */
+#ifdef _WIN32
+  const char *null_device = "NUL";
+#else
+  const char *null_device = "/dev/null";
+#endif
+  if (unsafe_err && !freopen(null_device, "w", stderr)) _Exit(1);
+  if (unsafe_out && !freopen(null_device, "w", stdout)) _Exit(1);
+  if (err) snprintf(err, err_cap, "%s", message);
+  else if (!unsafe_err) fprintf(stderr, "error: %s\n", message);
+  return false;
 }
 
 static bool wt_skip_dir(const char *name, int depth) {
@@ -3257,7 +3700,7 @@ void tmt_wt_snapshot_capture(tmt_wt_snapshot *snap, const tmt_config *cfg, const
     wt_record_raw_skip(snap, cfg->baseline_out);
     wt_add_skip_path(snap, cfg->work_root, cfg->baseline_out);
     char tmp[TMT_MAX_PATH];
-    snprintf(tmp, sizeof(tmp), "%s.tmp", cfg->baseline_out);
+    snprintf(tmp, sizeof(tmp), "%s.lock", cfg->baseline_out);
     wt_record_raw_skip(snap, tmp);
     wt_add_skip_path(snap, cfg->work_root, tmp);
   }

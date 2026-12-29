@@ -1,5 +1,6 @@
 #ifndef _WIN32
 #define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "tmt_internal.h"
@@ -22,10 +23,43 @@
    stat((p), &(st_var)) != 0 && errno == ENOENT)
 #else
 #include <signal.h>
+#include <fcntl.h>
 #include <sys/wait.h>
+#include <sys/mman.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #define TMT_PATH_ABSENT(p, st_var) (lstat((p), &(st_var)) != 0 && errno == ENOENT)
+
+/* Called only after waitpid has accounted for the worker. A command
+   runs in a separate process group so that timeouts can spare the worker. */
+static bool retire_command_group(_Atomic int *slot) {
+  pid_t group = atomic_exchange(slot, 0);
+  if (group <= 1) return true;
+  if (kill(-group, SIGTERM) < 0 && errno != ESRCH) return false;
+  double start = tmt_now_ms();
+  bool escalated = false;
+  for (;;) {
+#ifdef __linux__
+    /* As subreaper we own any orphaned grandchildren, including zombies. */
+    while (waitpid(-group, NULL, WNOHANG) > 0) {}
+#endif
+    if (kill(-group, 0) < 0 && errno == ESRCH) return true;
+    double elapsed = tmt_now_ms() - start;
+    if (!escalated && elapsed >= 100) {
+      if (kill(-group, SIGKILL) < 0 && errno != ESRCH) return false;
+      escalated = true;
+    }
+    if (elapsed >= 3000) {
+      fprintf(stderr, "error: command group %ld did not exit after SIGKILL\n", (long)group);
+      return false;
+    }
+    struct timespec ts = {0, 2000000};
+    nanosleep(&ts, NULL);
+  }
+}
 
 static void handle_interrupt_signal(int sig) {
   g_tmt_interrupted = sig;
@@ -59,27 +93,36 @@ static void list_hint_fields(const tmt_mutant *m) {
   }
 }
 
+typedef struct {
+  char key[TMT_MAX_PATH];
+  char path[TMT_MAX_PATH];
+  uint32_t input_index;
+} target_file;
+
 static int cmp_file_path(const void *a, const void *b) {
-  return strcmp((const char *)a, (const char *)b);
+  const target_file *x = a, *y = b;
+  int order = strcmp(x->key, y->key);
+  return order ? order : strcmp(x->path, y->path);
 }
 
-static const tmt_trial_result *find_checkpoint_result(const tmt_result_list *cp, const char *id) {
-  for (size_t i = cp->count; i > 0; i--) {
-    if (strcmp(cp->items[i - 1].mutant.finding_id, id) == 0) return &cp->items[i - 1];
+static const tmt_trial_result *find_checkpoint_result(const tmt_result_index *cp, const char *id) {
+  if (!cp->rows.count) return NULL;
+  size_t bucket = tmt_fnv1a64(id, strlen(id)) % cp->rows.capacity;
+  for (size_t n = cp->heads[bucket]; n; n = cp->rows.items[n - 1].next_match) {
+    const tmt_trial_result *r = &cp->rows.items[n - 1];
+    if (strcmp(r->mutant.finding_id, id) == 0) return r;
   }
   return NULL;
 }
 
-static const tmt_trial_result *find_prior_killed_result(const tmt_result_list *pk,
+static const tmt_trial_result *find_prior_killed_result(const tmt_result_index *pk,
                                                         const char *id,
                                                         const char *file_hash) {
-  if (!pk || !id || !file_hash || !file_hash[0]) return NULL;
-  for (size_t i = 0; i < pk->count; i++) {
-    if (strcmp(pk->items[i].mutant.finding_id, id) == 0 &&
-        pk->items[i].mutant.file_hash[0] != '\0' &&
-        strcmp(pk->items[i].mutant.file_hash, file_hash) == 0) {
-      return &pk->items[i];
-    }
+  if (!pk || !pk->rows.count || !id || !file_hash || !file_hash[0]) return NULL;
+  uint64_t h = tmt_fnv1a64_update(tmt_fnv1a64(id, strlen(id)), file_hash, strlen(file_hash));
+  for (size_t n = pk->heads[h % pk->rows.capacity]; n; n = pk->rows.items[n - 1].next_match) {
+    const tmt_trial_result *r = &pk->rows.items[n - 1];
+    if (strcmp(r->mutant.finding_id, id) == 0 && strcmp(r->mutant.file_hash, file_hash) == 0) return r;
   }
   return NULL;
 }
@@ -99,14 +142,14 @@ static int cmp_sample_prior_cand(const void *a, const void *b) {
 }
 
 static bool select_sampled_prior_killed(const tmt_mutant *mutants, size_t mutant_count,
-                                        const tmt_result_list *prior_killed,
+                                        const tmt_result_index *prior_killed,
                                         uint32_t sample_limit,
                                         bool *sampled_out,
                                         size_t *count_out) {
   if (count_out) *count_out = 0;
   if (!sampled_out || mutant_count == 0) return true;
   memset(sampled_out, 0, mutant_count * sizeof(bool));
-  if (sample_limit == 0 || !prior_killed || prior_killed->count == 0) return true;
+  if (sample_limit == 0 || !prior_killed || prior_killed->rows.count == 0) return true;
 
   sample_prior_cand *cands = (sample_prior_cand *)calloc(mutant_count, sizeof(*cands));
   if (!cands) return false;
@@ -144,7 +187,7 @@ static bool trial_result_is_conclusive_non_kill(const tmt_trial_result *r) {
   return r->verdict == 3 || r->verdict == 4 || r->verdict == 5 || r->verdict == 6;
 }
 
-static void annotate_sampled_prior(const tmt_result_list *prior_killed,
+static void annotate_sampled_prior(const tmt_result_index *prior_killed,
                                    tmt_trial_result *res,
                                    size_t *disagreed_counter) {
   if (!res || res->unevaluated) return;
@@ -250,16 +293,26 @@ static void run_single_trial(const tmt_config *cfg,
 
   if (!timed_out && proof_passed && !cfg->proof_only && cfg->test_cmd[0]) {
     bool test_failed = false, test_to = false, test_grace_ex = false, test_grace_esc = false, test_abn_sig = false;
-    if (!tmt_c_run_test_cmd_on_mutant(cfg, m, src_bytes, src_len, worker_dir,
-                                      &test_failed, &test_to,
-                                      &test_grace_ex, &test_grace_esc, &test_abn_sig,
-                                      out->detail, sizeof(out->detail))) {
+    char test_error[256] = "";
+    bool ok = tmt_c_run_test_cmd_on_mutant(cfg, m, src_bytes, src_len, worker_dir,
+                                          &test_failed, &test_to,
+                                          &test_grace_ex, &test_grace_esc, &test_abn_sig,
+                                          test_error, sizeof(test_error));
+#ifndef _WIN32
+    if (g_tmt_interrupted != 0) return;
+#endif
+    if (!ok) {
       out->infra_error = true;
-      snprintf(out->detail, sizeof(out->detail), "failed to prepare isolated Layer 2 workspace");
+      out->test_ran = test_abn_sig;
+      snprintf(out->detail, sizeof(out->detail), "%s", test_error[0] ? test_error :
+               "failed to prepare isolated Layer 2 workspace");
+      if (test_abn_sig) tmt_run_after_abnormal_exit(cfg, m->finding_id, "signal");
+      if (test_error[0]) tmt_run_after_failed_trial(cfg, m->finding_id, test_abn_sig ? "signal" : "failed");
       out->verdict = 7;
       out->duration_ms = tmt_now_ms() - t0;
       return;
     }
+    if (test_error[0]) snprintf(out->detail, sizeof(out->detail), "%s", test_error);
     out->test_ran = true;
     out->test_failed = test_failed;
     if (test_to) {
@@ -317,11 +370,12 @@ static bool needs_retest_layer2(const tmt_config *cfg, const tmt_trial_result *p
          (cfg->test_cmd[0] || cfg->c_test_cmd[0]);
 }
 
-static void emit_progress(size_t done, size_t total, const char *verdict, double start_ms) {
+static void emit_progress(size_t done, size_t total, size_t attempts, size_t planned,
+                          const char *verdict, double start_ms) {
   double elapsed_s = (tmt_now_ms() - start_ms) / 1000.0;
   if (elapsed_s < 0.0) elapsed_s = 0.0;
-  if (done > 0 && done < total && elapsed_s >= 0.2) {
-    double eta_s = elapsed_s * (double)(total - done) / (double)done;
+  if (attempts > 0 && attempts < planned && elapsed_s >= 0.2) {
+    double eta_s = elapsed_s * (double)(planned - attempts) / (double)attempts;
     fprintf(stderr, "\r[%zu/%zu] %-14s (%.1fs elapsed, ~%.1fs left)   ",
             done, total, verdict ? verdict : "", elapsed_s, eta_s);
   } else {
@@ -334,8 +388,8 @@ static void resolve_remaining_on_interrupt(const tmt_config *cfg,
                                            const tmt_mutant *mutants,
                                            const bool *sampled_prior,
                                            size_t start_idx, size_t mutant_count,
-                                           const tmt_result_list *prior_killed,
-                                           const tmt_result_list *checkpoint_done,
+                                           const tmt_result_index *prior_killed,
+                                           const tmt_result_index *checkpoint_done,
                                            const tmt_baseline_entry *baseline_entries,
                                            size_t baseline_count,
                                            tmt_result_list *results,
@@ -376,7 +430,7 @@ static void resolve_remaining_on_interrupt(const tmt_config *cfg,
 
 #ifdef _WIN32
 typedef struct {
-  const tmt_config *config;
+  tmt_config *config;
   const tmt_mutant *mutants;
   const uint32_t *mutant_file_idx;
   const loaded_file *loaded;
@@ -385,8 +439,8 @@ typedef struct {
   const tmt_dep_graph *dep_graph;
   const tmt_trace_entry *trace_entries;
   size_t trace_count;
-  const tmt_result_list *checkpoint_done;
-  const tmt_result_list *prior_killed;
+  const tmt_result_index *checkpoint_done;
+  const tmt_result_index *prior_killed;
   const bool *sampled_prior;
   const char *ctx_hex;
   const char *proof_ctx_hex;
@@ -397,6 +451,7 @@ typedef struct {
   size_t mutant_count;
   size_t next_idx;
   size_t completed;
+  size_t attempts, planned;
   size_t evaluated_count;
   size_t checkpoint_reused;
   size_t sampled_prior_killed;
@@ -466,7 +521,7 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
               tr.detail[0] ? tr.detail : "unknown error");
     } else if (!pk && (!prev || retest_l2) && p->allow_checkpoint_write && p->config->checkpoint_path[0]) {
       if (!tmt_checkpoint_append_ex(p->config->checkpoint_path, p->ctx_hex, p->proof_ctx_hex,
-                                    &p->results->items[idx])) {
+                                    &p->results->items[idx], p->config)) {
         if (!p->checkpoint_write_failed) {
           fprintf(stderr, "\nerror: failed to write checkpoint '%s'\n", p->config->checkpoint_path);
         }
@@ -475,10 +530,11 @@ static DWORD WINAPI win_worker_main(LPVOID param) {
     }
     apply_baseline_guard(p->baseline_entries, p->baseline_count, &p->results->items[idx],
                          &p->baseline_mismatched, p->config->quiet);
+    if (!pk && !used_cp && (!tr.mutant.cand.ignored || p->config->audit_ignores)) p->attempts++;
     p->completed++;
     p->evaluated_count++;
     if (!p->config->quiet) {
-      emit_progress(p->completed, p->mutant_count,
+      emit_progress(p->completed, p->mutant_count, p->attempts, p->planned,
                     tmt_verdict_name(p->results->items[idx].verdict), p->start_ms);
     }
     LeaveCriticalSection(&p->lock);
@@ -512,7 +568,12 @@ static bool make_scratch_dir(char *out, size_t cap) {
   }
   char *d = mkdtemp(tpl);
   if (!d) return false;
-  snprintf(out, cap, "%s", d);
+  char absolute[PATH_MAX];
+  if (!realpath(d, absolute) || strlen(absolute) >= cap) {
+    rmdir(d);
+    return false;
+  }
+  strcpy(out, absolute);
   return true;
 #endif
 }
@@ -626,6 +687,7 @@ int main(int argc, char **argv) {
          link, or a file that cannot be examined. */
       struct stat st;
       if (TMT_PATH_ABSENT(config_names[i], st)) continue;
+      cfg.project_config = config_names[i];
       tmt_config_load_project_file(&cfg, config_names[i]);
       break;
     }
@@ -633,6 +695,8 @@ int main(int argc, char **argv) {
 
   char err[512] = "";
   if (!tmt_config_parse_args(&cfg, argc, argv, err, sizeof(err))) {
+    /* Parsing can fail after an input or output has already been named. */
+    tmt_validate_output_paths(&cfg, NULL, NULL, 0);
     fprintf(stderr, "error: %s\n", err);
     return 1;
   }
@@ -658,13 +722,32 @@ int main(int argc, char **argv) {
     return ok ? 0 : 1;
   }
   /* --help, --version, and --list-rules stay available with a broken project config. */
+  tmt_config_autodiscover(&cfg);
+  char exe[TMT_MAX_PATH];
+  bool have_fstar = tmt_check_executable_available(cfg.fstar_exe, exe, err, sizeof(err));
+  if (have_fstar) {
+#ifndef _WIN32
+    if (exe[0] != '/') {
+      int n = snprintf(cfg.fstar_exe, sizeof(cfg.fstar_exe), "%s/%s", cfg.work_root, exe);
+      if (n < 0 || (size_t)n >= sizeof(cfg.fstar_exe)) return 1;
+    } else {
+      strcpy(cfg.fstar_exe, exe);
+    }
+#else
+    strcpy(cfg.fstar_exe, exe);
+#endif
+  }
+  err[0] = 0;
+  if (!tmt_validate_output_paths(&cfg, NULL, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    free(cfg_ptr);
+    return 1;
+  }
   if (cfg.config_load_failed) {
     fprintf(stderr, "error: %s (pass --no-config to ignore the project config)\n", cfg.config_load_error);
     free(cfg_ptr);
     return 1;
   }
-  tmt_config_autodiscover(&cfg);
-
   if (cfg.cmd_explain) {
     if (!cfg.explain_query[0]) {
       fprintf(stderr, "error: explain requires a finding ID or FILE:LINE[:COL] query\n");
@@ -736,13 +819,15 @@ int main(int argc, char **argv) {
   bool files_overflow = false;
   tmt_collect_stats collect_stats;
   memset(&collect_stats, 0, sizeof(collect_stats));
+  collect_stats.keys = calloc(TMT_MAX_FILES, TMT_MAX_PATH);
+  if (!collect_stats.keys) return 1;
   if (cfg.target_count == 0) {
     tmt_collect_fst_files_in_root(cfg.work_root, ".", files, &file_count, TMT_MAX_FILES, &files_overflow, &collect_stats);
   } else {
     for (uint32_t i = 0; i < cfg.target_count; i++) {
-      uint32_t before_cnt = file_count;
       tmt_collect_stats ts;
       memset(&ts, 0, sizeof(ts));
+      ts.keys = collect_stats.keys;
       if (!tmt_collect_fst_files_in_root(cfg.work_root, cfg.targets[i], files, &file_count, TMT_MAX_FILES, &files_overflow, &ts)) {
         fprintf(stderr, "error: cannot access target '%s'\n", cfg.targets[i]);
         free(files);
@@ -751,7 +836,7 @@ int main(int argc, char **argv) {
       collect_stats.fsti_count += ts.fsti_count;
       collect_stats.explicit_fsti_targets += ts.explicit_fsti_targets;
       collect_stats.explicit_non_fst_targets += ts.explicit_non_fst_targets;
-      if (file_count == before_cnt && !files_overflow && cfg.target_count > 1) {
+      if (ts.fst_count == 0 && !files_overflow && cfg.target_count > 1) {
         if (ts.explicit_fsti_targets > 0) {
           fprintf(stderr, "warning: target '%s' skipped (.fsti interface files are not mutated; pass .fst implementation files)\n",
                   cfg.targets[i]);
@@ -767,6 +852,12 @@ int main(int argc, char **argv) {
         }
       }
     }
+  }
+  cfg.source_files = files;
+  cfg.source_count = file_count;
+  if (!tmt_validate_output_paths(&cfg, NULL, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    return 1;
   }
   if (files_overflow) {
     fprintf(stderr, "error: target file count exceeded limit (%d .fst files)\n", TMT_MAX_FILES);
@@ -811,8 +902,45 @@ int main(int argc, char **argv) {
     return 1;
   }
 
-  /* Sort collected files lexicographically for deterministic shard partitioning */
-  qsort(files, file_count, TMT_MAX_PATH, cmp_file_path);
+  /* Keep the original path for --lines, diagnostics and F* include lookup. */
+  target_file *sorted = calloc(file_count, sizeof(*sorted));
+  if (!sorted) {
+    fprintf(stderr, "error: out of memory sorting targets\n");
+    free(files);
+    return 1;
+  }
+  for (uint32_t i = 0; i < file_count; i++) {
+    strcpy(sorted[i].key, collect_stats.keys[i]);
+    memcpy(sorted[i].path, files[i], TMT_MAX_PATH);
+    sorted[i].input_index = i;
+  }
+  free(collect_stats.keys);
+  qsort(sorted, file_count, sizeof(*sorted), cmp_file_path);
+  uint32_t input_index[TMT_MAX_FILES];
+  for (uint32_t i = 0; i < file_count; i++) {
+    input_index[i] = sorted[i].input_index;
+    memcpy(files[i], sorted[i].path, TMT_MAX_PATH);
+  }
+  free(sorted);
+  for (uint32_t k = 0; k < cfg.line_filter_count; k++) {
+    tmt_line_filter *filter = &cfg.line_filters[k];
+    if (tmt_file_exists(filter->file)) {
+      tmt_normalize_display_path(cfg.work_root, filter->file, filter->key, sizeof(filter->key));
+    }
+  }
+  bool monitor_inputs = !cfg.cmd_list && (cfg.checkpoint_path[0] || cfg.baseline_out[0]);
+  if (!have_fstar && !cfg.cmd_list && cfg.checkpoint_path[0] && cfg.checkpoint_reset_on_mismatch && !cfg.report_only) {
+    tmt_check_executable_available(cfg.fstar_exe, NULL, err, sizeof(err));
+    fprintf(stderr, "error: %s\n", err);
+    return 1;
+  }
+  uint64_t proof_inputs = tmt_fnv1a64_init();
+  if (!tmt_fstar_prepare(&cfg, err, sizeof(err)) ||
+      !tmt_hash_proof_inputs(&cfg, monitor_inputs ? &proof_inputs : NULL, err, sizeof(err)) ||
+      !tmt_validate_output_paths(&cfg, NULL, err, sizeof(err))) {
+    fprintf(stderr, "error: %s\n", err);
+    return 1;
+  }
 
   /* Apply --exclude glob patterns (preserve excluded file dirs in F* include paths for dependencies) */
   if (cfg.exclude_pattern_count > 0) {
@@ -822,25 +950,10 @@ int main(int argc, char **argv) {
       tmt_normalize_display_path(cfg.work_root, files[fi], canonical, sizeof(canonical));
       if (!tmt_path_excluded(&cfg, files[fi], canonical)) {
         if (kept_files != fi) {
+          input_index[kept_files] = input_index[fi];
           memcpy(files[kept_files], files[fi], TMT_MAX_PATH);
         }
         kept_files++;
-      } else if (cfg.include_count < TMT_MAX_INCLUDES) {
-        const char *slash = strrchr(files[fi], '/');
-        char dir[TMT_MAX_PATH];
-        if (slash && slash > files[fi]) {
-          size_t dl = (size_t)(slash - files[fi]);
-          if (dl >= sizeof(dir)) dl = sizeof(dir) - 1;
-          memcpy(dir, files[fi], dl);
-          dir[dl] = '\0';
-        } else {
-          snprintf(dir, sizeof(dir), ".");
-        }
-        bool have = false;
-        for (uint32_t k = 0; k < cfg.include_count; k++) {
-          if (strcmp(cfg.includes[k], dir) == 0) { have = true; break; }
-        }
-        if (!have) snprintf(cfg.includes[cfg.include_count++], TMT_MAX_PATH, "%s", dir);
       }
     }
     file_count = kept_files;
@@ -940,7 +1053,8 @@ int main(int argc, char **argv) {
       if (!cfg.line_filters[k].is_explicit) continue;
       const char *lf_file = cfg.line_filters[k].file;
       if (tmt_line_file_matches(files[fi], lf_file) ||
-          tmt_line_file_matches(canonical, lf_file)) {
+          tmt_line_file_matches(canonical, lf_file) ||
+          !strcmp(canonical, cfg.line_filters[k].key)) {
         if (!line_file_matched[k] || actual_lines < line_file_min_lines[k]) {
           line_file_min_lines[k] = actual_lines;
         }
@@ -1075,11 +1189,11 @@ int main(int argc, char **argv) {
   }
 
   /* Validate and load --skip-killed-from reports BEFORE list output or mutating any checkpoint file */
-  tmt_result_list prior_killed = {0};
+  tmt_result_index prior_killed = {0};
   for (uint32_t pi = 0; pi < cfg.skip_killed_from_count; pi++) {
     if (!tmt_prior_report_load_killed(cfg.skip_killed_from[pi], &prior_killed, err, sizeof(err))) {
       fprintf(stderr, "error: %s\n", err);
-      free(prior_killed.items);
+      free(prior_killed.heads); free(prior_killed.rows.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       free(cfg_ptr);
@@ -1090,7 +1204,7 @@ int main(int argc, char **argv) {
   bool *sampled_prior = (bool *)calloc(mutant_count ? mutant_count : 1, sizeof(bool));
   if (!sampled_prior) {
     fprintf(stderr, "error: out of memory allocating sample flags\n");
-    free(prior_killed.items);
+    free(prior_killed.heads); free(prior_killed.rows.items);
     for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
     free(files); free(loaded); free(mutants); free(mutant_file_idx);
     free(cfg_ptr);
@@ -1101,7 +1215,7 @@ int main(int argc, char **argv) {
                                    cfg.sample_prior_killed, sampled_prior, &sampled_prior_count)) {
     fprintf(stderr, "error: out of memory allocating sample candidates\n");
     free(sampled_prior);
-    free(prior_killed.items);
+    free(prior_killed.heads); free(prior_killed.rows.items);
     for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
     free(files); free(loaded); free(mutants); free(mutant_file_idx);
     free(cfg_ptr);
@@ -1113,7 +1227,7 @@ int main(int argc, char **argv) {
     if (cfg.format == TMT_FMT_SARIF) {
       fprintf(stderr, "error: --format sarif is only supported for 'analyze' (list supports: text, json, jsonl, markdown)\n");
       free(sampled_prior);
-      free(prior_killed.items);
+      free(prior_killed.heads); free(prior_killed.rows.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       free(cfg_ptr);
@@ -1258,9 +1372,11 @@ int main(int argc, char **argv) {
     }
     bool list_io_ok = flush_stdout_checked();
     free(sampled_prior);
-    free(prior_killed.items);
+    free(prior_killed.heads); free(prior_killed.rows.items);
     for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
     free(files); free(loaded); free(mutants); free(mutant_file_idx);
+    for (size_t i = 0; i < cfg.proof_input_count; i++) free(cfg.proof_inputs[i]);
+    free(cfg.proof_inputs);
     free(cfg_ptr);
     return list_io_ok ? 0 : 1;
   }
@@ -1273,7 +1389,19 @@ int main(int argc, char **argv) {
     ph = tmt_fnv1a64_update(ph, cpath, strlen(cpath));
     ph = tmt_fnv1a64_update(ph, loaded[fi].bytes, loaded[fi].len);
   }
-  ph = tmt_fnv1a64_update(ph, cfg.fstar_args, strlen(cfg.fstar_args));
+  if (cfg.checkpoint_path[0]) ph = tmt_fnv1a64_update(ph, (const char *)&proof_inputs, sizeof(proof_inputs));
+  for (int i = 0; i < cfg.extra_argc; i++) {
+    const char *arg = cfg.extra_argv[i];
+    size_t root_len = strlen(cfg.work_root);
+    if (!strncmp(arg, cfg.work_root, root_len) && arg[root_len] == '/') arg += root_len + 1;
+    ph = tmt_fnv1a64_update(ph, arg, strlen(arg) + 1);
+  }
+  if (cfg.cache_dir[0]) {
+    ph = tmt_fnv1a64_update(ph, "\0cache:", 7);
+    char cache[TMT_MAX_PATH];
+    tmt_normalize_display_path(cfg.work_root, cfg.cache_dir, cache, sizeof(cache));
+    ph = tmt_fnv1a64_update(ph, cache, strlen(cache) + 1);
+  }
   for (uint32_t ci = 0; ci < cfg.checkpoint_input_count; ci++) {
     const char *ipath = cfg.checkpoint_inputs[ci];
     uint64_t fdigest = 0, fsize = 0;
@@ -1281,7 +1409,7 @@ int main(int argc, char **argv) {
     if (st == TMT_HASH_ERROR) {
       fprintf(stderr, "error: cannot read --checkpoint-input '%s' (must be a readable regular file)\n", ipath);
       free(sampled_prior);
-      free(prior_killed.items);
+      free(prior_killed.heads); free(prior_killed.rows.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       free(cfg_ptr);
@@ -1297,18 +1425,19 @@ int main(int argc, char **argv) {
   }
   char pcfg_bits[128];
   int pcbl = snprintf(pcfg_bits, sizeof(pcfg_bits),
-                      cfg.audit_ignores ? "v7p-audit:%s:%u:%u:%d:%d:%d:%d" : "v7p:%s:%u:%u:%d:%d:%d:%d",
+                      cfg.audit_ignores ? "v9p-audit:%s:%u:%u:%d:%d:%d:%d" : "v9p:%s:%u:%u:%d:%d:%d:%d",
                       TMT_VERSION,
                       cfg.z3rlimit, cfg.timeout_sec,
                       cfg.fast_fn ? 1 : 0, cfg.no_fast_stage ? 1 : 0,
                       cfg.full_mutators ? 1 : 0, cfg.check_dependents ? 1 : 0);
   if (pcbl > 0) ph = tmt_fnv1a64_update(ph, pcfg_bits, (size_t)pcbl);
-  /* Preserve v5p/v6p compatibility when neither -I nor --include-specs is used */
   if (cfg.include_specs) {
     ph = tmt_fnv1a64_update(ph, ":specs=1", 8);
   }
-  for (uint32_t ii = 0; ii < cfg.include_count; ii++) {
-    const char *raw_inc = cfg.includes[ii];
+  for (uint32_t ii = 0; ii < cfg.proof_dir_count; ii++) {
+    char raw_inc[TMT_MAX_PATH];
+    if (!strcmp(cfg.work_root, cfg.proof_dirs[ii])) strcpy(raw_inc, ".");
+    else tmt_normalize_display_path(cfg.work_root, cfg.proof_dirs[ii], raw_inc, sizeof(raw_inc));
     size_t ilen = strlen(raw_inc);
     char hdr[32];
     int hl = snprintf(hdr, sizeof(hdr), ":I[%zu]:", ilen);
@@ -1375,27 +1504,27 @@ int main(int argc, char **argv) {
   if (cfg.report_only) {
     if (!cfg.checkpoint_path[0]) {
       fprintf(stderr, "error: --report-only requires --checkpoint FILE\n");
-      free(prior_killed.items);
+      free(prior_killed.heads); free(prior_killed.rows.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       return 1;
     }
     if (!checkpoint_exists) {
       fprintf(stderr, "error: checkpoint file '%s' does not exist for --report-only\n", cfg.checkpoint_path);
-      free(prior_killed.items);
+      free(prior_killed.heads); free(prior_killed.rows.items);
       for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
       free(files); free(loaded); free(mutants); free(mutant_file_idx);
       return 1;
     }
   }
 
-  tmt_result_list checkpoint_done = {0};
+  tmt_result_index checkpoint_done = {0};
   size_t checkpoint_mismatched = 0, checkpoint_damaged = 0;
   bool checkpoint_read_failed = false, checkpoint_write_failed = false;
   bool reuse_proof_only = !cfg.report_only && cfg.retest && !cfg.proof_only && (cfg.test_cmd[0] || cfg.c_test_cmd[0]);
   if (checkpoint_exists) {
     if (!tmt_checkpoint_load_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, reuse_proof_only,
-                                &checkpoint_done, &checkpoint_mismatched, &checkpoint_damaged, NULL)) {
+                                &checkpoint_done.rows, &checkpoint_mismatched, &checkpoint_damaged, NULL)) {
       fprintf(stderr, "error: failed to read checkpoint '%s'\n", cfg.checkpoint_path);
       checkpoint_read_failed = true;
     }
@@ -1404,12 +1533,16 @@ int main(int argc, char **argv) {
               checkpoint_damaged, cfg.checkpoint_path);
     }
     if (checkpoint_mismatched > 0) {
-      if (cfg.checkpoint_reset_on_mismatch && !cfg.report_only) {
+      if (cfg.checkpoint_reset_on_mismatch && !cfg.report_only && !checkpoint_read_failed) {
+        if (!tmt_check_executable_available(cfg.fstar_exe, NULL, err, sizeof(err))) {
+          fprintf(stderr, "error: %s\n", err);
+          return 1;
+        }
         if (!cfg.quiet) {
           fprintf(stderr, "warning: checkpoint '%s' had %zu stale entries from a different context; resetting\n",
                   cfg.checkpoint_path, checkpoint_mismatched);
         }
-        if (!tmt_checkpoint_reset_stale(cfg.checkpoint_path, ctx_hex)) {
+        if (!tmt_checkpoint_reset_stale(cfg.checkpoint_path, ctx_hex, &cfg)) {
           fprintf(stderr, "error: failed to reset checkpoint '%s'\n", cfg.checkpoint_path);
           checkpoint_write_failed = true;
         }
@@ -1418,6 +1551,22 @@ int main(int argc, char **argv) {
                         "(use --checkpoint-reset-on-mismatch to reset)\n",
                 checkpoint_mismatched);
       }
+    }
+  }
+
+  /* Prepending in file order keeps the last valid record for each ID first. */
+  if (checkpoint_done.rows.count) {
+    tmt_result_list *rows = &checkpoint_done.rows;
+    checkpoint_done.heads = calloc(rows->capacity, sizeof(size_t));
+    if (!checkpoint_done.heads) {
+      fprintf(stderr, "error: out of memory indexing checkpoint\n");
+      return 1;
+    }
+    for (size_t i = 0; i < rows->count; i++) {
+      const char *id = rows->items[i].mutant.finding_id;
+      size_t bucket = tmt_fnv1a64(id, strlen(id)) % rows->capacity;
+      rows->items[i].next_match = checkpoint_done.heads[bucket];
+      checkpoint_done.heads[bucket] = i + 1;
     }
   }
 
@@ -1485,6 +1634,7 @@ int main(int argc, char **argv) {
     install_interrupt_handlers();
 #endif
     if (remaining_proof_trials > 0 || remaining_layer2_trials > 0) {
+      cfg.scratch_dir = scratch_dir;
       tmt_wt_snapshot_capture(&wt_snap, &cfg, scratch_dir);
     }
   }
@@ -1501,7 +1651,7 @@ int main(int argc, char **argv) {
   const char *failed_stage = NULL;
   bool baseline_read_failed = false;
   if (remaining_proof_trials > 0) {
-    if (!tmt_check_executable_available(cfg.fstar_exe, err, sizeof(err))) {
+    if (!tmt_check_executable_available(cfg.fstar_exe, NULL, err, sizeof(err))) {
       failed_stage = "fstar";
       goto failed_run;
     }
@@ -1518,8 +1668,8 @@ int main(int argc, char **argv) {
         goto failed_run;
       }
       if (!cfg.quiet) {
-        fprintf(stderr, "Reusing F* cache '%s', skipping F* baseline verification, timing and timeout auto-scaling. ",
-                cfg.cache_dir);
+        fprintf(stderr, "Reusing F* cache '%s', skipping F* baseline verification%s. ",
+                cfg.cache_dir, cfg.check_dependents ? " for targets" : ", timing and timeout auto-scaling");
         if (cfg.timeout_sec) fprintf(stderr, "F* per-trial timeout: %us\n", cfg.timeout_sec);
         else fprintf(stderr, "F* per-trial timeout: disabled\n");
       }
@@ -1539,8 +1689,8 @@ int main(int argc, char **argv) {
       snprintf(baseline_cache, sizeof(baseline_cache), "%s/baseline-cache", scratch_dir);
       if (!cfg.quiet) fprintf(stderr, "Building baseline F* cache for %u file(s)...\n", file_count);
       int base_abnormal_kind = 0;
-      if (!tmt_fstar_build_baseline_cache(&cfg, files, file_count, baseline_cache,
-                                          &max_base_sec, NULL,
+      if (!tmt_fstar_build_baseline_cache(&cfg, files, file_count, input_index, baseline_cache,
+                                          &max_base_sec, NULL, NULL,
                                           base_timings, TMT_MAX_FILES, &base_timing_count,
                                           &base_abnormal_kind,
                                           err, sizeof(err))) {
@@ -1560,21 +1710,14 @@ int main(int argc, char **argv) {
       }
       if (!baseline_interrupted) {
         has_fstar_baseline = true;
-        uint32_t recommended = (uint32_t)(max_base_sec * 2.0 + 10.0);
-        if (!cfg.timeout_explicit && recommended > cfg.timeout_sec) {
-          if (!cfg.quiet) {
-            fprintf(stderr, "Baseline took %.1fs; auto-scaling per-trial timeout to %us\n",
-                    max_base_sec, recommended);
-          }
-          cfg.timeout_sec = recommended;
-        } else if (cfg.timeout_explicit && max_base_sec > (double)cfg.timeout_sec && !cfg.quiet) {
-          fprintf(stderr, "warning: baseline took %.1fs which exceeds --timeout %us\n",
-                  max_base_sec, cfg.timeout_sec);
-        }
       }
     }
 
+    uint32_t initial_timeout = cfg.timeout_sec;
     if (!baseline_interrupted && cfg.check_dependents) {
+      /* The default downstream baseline budget is six times the target trial budget. */
+      uint32_t target_timeout = (uint32_t)(max_base_sec * 2.0 + 10.0);
+      if (!cfg.timeout_explicit && target_timeout > cfg.timeout_sec) cfg.timeout_sec = target_timeout;
       int dep_abnormal_kind = 0;
       if (!tmt_fstar_build_dep_graph(&cfg, files, file_count, &dep_graph, &dep_abnormal_kind, err, sizeof(err))) {
 #ifndef _WIN32
@@ -1591,18 +1734,58 @@ int main(int argc, char **argv) {
           goto failed_run;
         }
       }
-      if (!baseline_interrupted && !cfg.quiet) {
-        uint32_t max_rev = 0;
-        uint32_t files_with_deps = 0;
+      uint32_t max_rev = 0, files_with_deps = 0;
+      if (!baseline_interrupted) {
         for (uint32_t fi = 0; fi < file_count; fi++) {
-          uint32_t rc_dep = tmt_fstar_count_reverse_dependents(&dep_graph, files[fi]);
-          if (rc_dep > 0) files_with_deps++;
-          if (rc_dep > max_rev) max_rev = rc_dep;
+          uint32_t count = tmt_fstar_count_reverse_dependents(&dep_graph, files[fi]);
+          if (count == UINT32_MAX) {
+            snprintf(err, sizeof(err), "F* dependency graph missing target '%s' for --check-dependents", files[fi]);
+            failed_stage = "dep-graph";
+            goto failed_run;
+          }
+          if (count > 0) files_with_deps++;
+          if (count > max_rev) max_rev = count;
         }
+        /* Never write downstream .checked files into a caller-owned cache. */
+        char downstream_cache[TMT_MAX_PATH];
+        snprintf(downstream_cache, sizeof(downstream_cache), "%s/dependent-cache", scratch_dir);
+        if (!tmt_fstar_build_baseline_cache(&cfg, files, file_count, NULL, downstream_cache,
+                                            &max_base_sec, &dep_graph, baseline_cache, base_timings, TMT_MAX_FILES,
+                                            &base_timing_count, &dep_abnormal_kind, err, sizeof(err))) {
+#ifndef _WIN32
+          if (g_tmt_interrupted != 0) {
+            baseline_interrupted = true;
+          } else
+#endif
+          {
+            if (dep_abnormal_kind) {
+              tmt_run_after_abnormal_exit(&cfg, "baseline-dependents",
+                                          dep_abnormal_kind == 1 ? "timeout" : "signal");
+            }
+            failed_stage = "fstar";
+            goto failed_run;
+          }
+        }
+      }
+      if (!baseline_interrupted && !cfg.quiet) {
         fprintf(stderr,
                 "Dependents scope (--check-dependents): %u/%u target file(s) have reverse dependents "
                 "(max %u downstream module(s); baseline %.1fs/module)\n",
                 files_with_deps, file_count, max_rev, max_base_sec);
+      }
+    }
+    /* Include downstream timings even when the target cache was supplied. */
+    if (!baseline_interrupted && max_base_sec > 0.0) {
+      uint32_t recommended = (uint32_t)(max_base_sec * 2.0 + 10.0);
+      if (!cfg.timeout_explicit && recommended > initial_timeout) {
+        if (!cfg.quiet) {
+          fprintf(stderr, "Baseline took %.1fs; auto-scaling per-trial timeout to %us\n",
+                  max_base_sec, recommended);
+        }
+        cfg.timeout_sec = recommended;
+      } else if (cfg.timeout_explicit && max_base_sec > (double)cfg.timeout_sec && !cfg.quiet) {
+        fprintf(stderr, "warning: baseline took %.1fs which exceeds --timeout %us\n",
+                max_base_sec, cfg.timeout_sec);
       }
     }
   }
@@ -1819,8 +2002,9 @@ int main(int argc, char **argv) {
                            &report_meta.baseline_mismatched, cfg.quiet);
     }
   } else {
+    size_t planned_to_run = remaining_proof_trials + remaining_l2_only_trials;
+    size_t attempts = 0;
     if (!cfg.quiet) {
-      size_t planned_to_run = remaining_proof_trials + remaining_l2_only_trials;
       double min_est_sec = 0.0, max_est_sec = 0.0;
       bool has_eta = tmt_estimate_initial_eta_range(
         remaining_proof_trials, remaining_l2_only_trials,
@@ -1917,7 +2101,7 @@ int main(int argc, char **argv) {
                     mutants[i].finding_id, mutants[i].file, mutants[i].cand.edit.line,
                     results.items[i].detail[0] ? results.items[i].detail : "unknown error");
           } else if (allow_checkpoint_write && cfg.checkpoint_path[0]) {
-            if (!tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[i])) {
+            if (!tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[i], &cfg)) {
               if (!checkpoint_write_failed) {
                 fprintf(stderr, "\nerror: failed to write checkpoint '%s'\n", cfg.checkpoint_path);
               }
@@ -1929,7 +2113,8 @@ int main(int argc, char **argv) {
         apply_baseline_guard(baseline_entries, baseline_count, &results.items[i],
                              &report_meta.baseline_mismatched, cfg.quiet);
         if (!cfg.quiet) {
-          emit_progress(i + 1, mutant_count, tmt_verdict_name(results.items[i].verdict), eval_start_ms);
+          if (!pk && (!prev || retest_l2) && (!mutants[i].cand.ignored || cfg.audit_ignores)) attempts++;
+          emit_progress(i + 1, mutant_count, attempts, planned_to_run, tmt_verdict_name(results.items[i].verdict), eval_start_ms);
         }
       }
       if (!cfg.quiet && mutant_count > 0) fprintf(stderr, "\n");
@@ -1956,6 +2141,7 @@ int main(int argc, char **argv) {
       pool.baseline_count = baseline_count;
       pool.results = &results;
       pool.mutant_count = mutant_count;
+      pool.planned = planned_to_run;
       pool.start_ms = eval_start_ms;
       InitializeCriticalSection(&pool.lock);
 
@@ -1993,19 +2179,29 @@ int main(int argc, char **argv) {
         int pipe_fd;
         size_t mutant_idx;
         char wdir[TMT_MAX_PATH];
-        bool active;
+        bool active, unusable;
       } worker_slot;
 
       worker_slot *slots = (worker_slot *)calloc(workers, sizeof(worker_slot));
-      if (!slots) {
+      size_t group_bytes = workers * sizeof(_Atomic int);
+      _Atomic int *groups = mmap(NULL, group_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+#ifdef __linux__
+      bool can_reap = prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0;
+#else
+      bool can_reap = true;
+#endif
+      if (!slots || groups == MAP_FAILED || !can_reap) {
+        if (groups != MAP_FAILED) munmap(groups, group_bytes);
+        free(slots);
         any_infra_error = true;
       } else {
+        for (uint32_t w = 0; w < workers; w++) atomic_init(&groups[w], 0);
         size_t next_idx = 0, completed = 0;
         uint32_t active_workers = 0;
 
         while (completed < mutant_count && g_tmt_interrupted == 0) {
           for (uint32_t w = 0; w < workers && next_idx < mutant_count && g_tmt_interrupted == 0; w++) {
-            if (slots[w].active) continue;
+            if (slots[w].active || slots[w].unusable) continue;
             size_t idx = next_idx;
             bool is_sampled = sampled_prior[idx];
             const tmt_trial_result *pk = (!mutants[idx].cand.ignored && !is_sampled)
@@ -2042,6 +2238,11 @@ int main(int argc, char **argv) {
               any_infra_error = true;
               break;
             }
+            if (fcntl(pfd[0], F_SETFD, FD_CLOEXEC) < 0 || fcntl(pfd[1], F_SETFD, FD_CLOEXEC) < 0) {
+              close(pfd[0]); close(pfd[1]);
+              any_infra_error = true;
+              break;
+            }
             snprintf(slots[w].wdir, sizeof(slots[w].wdir), "%s/worker-%u", scratch_dir, w);
             pid_t pid = fork();
             if (pid < 0) {
@@ -2050,6 +2251,7 @@ int main(int argc, char **argv) {
               break;
             }
             if (pid == 0) {
+              g_tmt_command_group = &groups[w];
               setpgid(0, 0);
               g_tmt_interrupted = 0;
               close(pfd[0]);
@@ -2083,7 +2285,9 @@ int main(int argc, char **argv) {
           int status = 0;
           pid_t done_pid = 0;
           while (g_tmt_interrupted == 0) {
-            done_pid = waitpid(-1, &status, WNOHANG);
+            for (uint32_t w = 0; w < workers && !done_pid; w++) {
+              if (slots[w].active) done_pid = waitpid(slots[w].pid, &status, WNOHANG);
+            }
             if (done_pid != 0) break;
             struct timespec ts = {0, 5000000};
             nanosleep(&ts, NULL);
@@ -2092,13 +2296,19 @@ int main(int argc, char **argv) {
             /* Always retire a reaped worker slot before interrupt cleanup can signal its PGID. */
             for (uint32_t w = 0; w < workers; w++) {
               if (slots[w].active && slots[w].pid == done_pid) {
+                if (!retire_command_group(&groups[w])) {
+                  any_infra_error = true;
+                  slots[w].unusable = true;
+                }
                 tmt_trial_result tr;
                 memset(&tr, 0, sizeof(tr));
-                ssize_t rd = read(slots[w].pipe_fd, &tr, sizeof(tr));
+                ssize_t rd = WIFEXITED(status) && WEXITSTATUS(status) == 0
+                               ? read(slots[w].pipe_fd, &tr, sizeof(tr)) : -1;
                 close(slots[w].pipe_fd);
                 slots[w].active = false;
                 active_workers--;
                 size_t idx = slots[w].mutant_idx;
+                if (!mutants[idx].cand.ignored || cfg.audit_ignores) attempts++;
                 if (rd == (ssize_t)sizeof(tr)) {
                   results.items[idx] = tr;
                   if (tr.sampled_prior_killed) report_meta.sampled_prior_killed++;
@@ -2110,7 +2320,7 @@ int main(int argc, char **argv) {
                             tr.detail[0] ? tr.detail : "unknown error");
                   }
                   if (!results.items[idx].infra_error && allow_checkpoint_write && cfg.checkpoint_path[0]) {
-                    if (!tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx])) {
+                    if (!tmt_checkpoint_append_ex(cfg.checkpoint_path, ctx_hex, proof_ctx_hex, &results.items[idx], &cfg)) {
                       if (!checkpoint_write_failed) {
                         fprintf(stderr, "\nerror: failed to write checkpoint '%s'\n", cfg.checkpoint_path);
                       }
@@ -2122,7 +2332,7 @@ int main(int argc, char **argv) {
                   completed++;
                   evaluated_count++;
                   if (!cfg.quiet) {
-                    emit_progress(completed, mutant_count,
+                    emit_progress(completed, mutant_count, attempts, planned_to_run,
                                   tmt_verdict_name(results.items[idx].verdict), eval_start_ms);
                   }
                 } else if (g_tmt_interrupted != 0) {
@@ -2153,7 +2363,7 @@ int main(int argc, char **argv) {
                   completed++;
                   evaluated_count++;
                   if (!cfg.quiet) {
-                    emit_progress(completed, mutant_count,
+                    emit_progress(completed, mutant_count, attempts, planned_to_run,
                                   tmt_verdict_name(results.items[idx].verdict), eval_start_ms);
                   }
                 }
@@ -2176,6 +2386,7 @@ int main(int argc, char **argv) {
             int st = 0;
             pid_t wp = waitpid(slots[w].pid, &st, WNOHANG);
             if (wp == slots[w].pid || (wp < 0 && errno != EINTR)) {
+              if (!retire_command_group(&groups[w])) any_infra_error = true;
               close(slots[w].pipe_fd);
               size_t idx = slots[w].mutant_idx;
               results.items[idx].mutant = mutants[idx];
@@ -2195,6 +2406,7 @@ int main(int argc, char **argv) {
               int st = 0;
               pid_t wp = waitpid(slots[w].pid, &st, WNOHANG);
               if (wp == slots[w].pid || (wp < 0 && errno != EINTR)) {
+                if (!retire_command_group(&groups[w])) any_infra_error = true;
                 close(slots[w].pipe_fd);
                 size_t idx = slots[w].mutant_idx;
                 results.items[idx].mutant = mutants[idx];
@@ -2214,6 +2426,7 @@ int main(int argc, char **argv) {
             kill(-slots[w].pid, SIGKILL);
             int st = 0;
             while (waitpid(slots[w].pid, &st, 0) < 0 && errno == EINTR) {}
+            if (!retire_command_group(&groups[w])) any_infra_error = true;
             close(slots[w].pipe_fd);
             size_t idx = slots[w].mutant_idx;
             results.items[idx].mutant = mutants[idx];
@@ -2228,19 +2441,46 @@ int main(int argc, char **argv) {
                                          &results, &evaluated_count, &report_meta);
         }
         if (!cfg.quiet && mutant_count > 0) fprintf(stderr, "\n");
+        munmap(groups, group_bytes);
         free(slots);
       }
 #endif
     }
   }
 
+  bool inputs_changed = false;
+  if (monitor_inputs && !cfg.report_only && (remaining_proof_trials || remaining_layer2_trials)) {
+    uint64_t final_inputs = tmt_fnv1a64_init();
+    inputs_changed = !tmt_hash_proof_inputs(&cfg, &final_inputs, err, sizeof(err)) || final_inputs != proof_inputs;
+    if (inputs_changed) {
+      fprintf(stderr, "warning: F* inputs changed during analysis; discarding this run's records and skipping baseline publication\n");
+      checkpoint_write_failed = true;
+    }
+  }
+  if (cfg.checkpoint_stream) {
+    /* Only this writer can append while the descriptor is locked. Roll back
+       its suffix on the same inode, including after a graceful interrupt. */
+    if (inputs_changed) {
+#ifdef _WIN32
+      int rc = _chsize_s(_fileno(cfg.checkpoint_stream), cfg.checkpoint_start);
+#else
+      int rc = ftruncate(fileno(cfg.checkpoint_stream), cfg.checkpoint_start);
+#endif
+      if (rc) fprintf(stderr, "error: cannot roll back checkpoint '%s'; discard it before resuming\n", cfg.checkpoint_path);
+    }
+    if (fclose(cfg.checkpoint_stream)) checkpoint_write_failed = true;
+    cfg.checkpoint_stream = NULL;
+  }
+#ifndef _WIN32
+  if (!interrupted_sig) interrupted_sig = (int)g_tmt_interrupted;
+#endif
   bool baseline_write_failed = false;
   if (interrupted_sig != 0) {
     fprintf(stderr, "warning: interrupted by signal %d; emitting partial report (%zu/%zu evaluated, %zu unevaluated)\n",
             interrupted_sig, evaluated_count, mutant_count, report_meta.unevaluated_count);
   }
 
-  if (cfg.baseline_out[0] && interrupted_sig == 0) {
+  if (cfg.baseline_out[0] && !inputs_changed && interrupted_sig == 0) {
     bool is_filtered_scope = cfg.has_line_scope || cfg.fn_filter_count > 0 ||
                              cfg.since_rev[0] || cfg.shard_total > 0 ||
                              cfg.only_rule_count > 0 || cfg.exclude_rule_count > 0 ||
@@ -2253,7 +2493,7 @@ int main(int argc, char **argv) {
     bool preserve_full_only = !cfg.full_mutators && !cfg.replace_baseline;
     size_t preserved = 0, removed = 0;
     if (!tmt_baseline_save_scoped(cfg.baseline_out, &results, baseline_entries, baseline_count,
-                                  merge_out_of_scope, preserve_full_only, &preserved, &removed)) {
+                                  merge_out_of_scope, preserve_full_only, &preserved, &removed, &cfg)) {
       fprintf(stderr, "error: failed to write baseline file '%s'\n", cfg.baseline_out);
       baseline_write_failed = true;
     } else if (!cfg.quiet && (preserved > 0 || removed > 0)) {
@@ -2369,6 +2609,8 @@ int main(int argc, char **argv) {
 
   tmt_wt_snapshot_free(&wt_snap);
   tmt_dep_graph_free(&dep_graph);
+  for (size_t i = 0; i < cfg.proof_input_count; i++) free(cfg.proof_inputs[i]);
+  free(cfg.proof_inputs);
   if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
   for (uint32_t fi = 0; fi < file_count; fi++) free(loaded[fi].bytes);
   free(files);
@@ -2379,8 +2621,8 @@ int main(int argc, char **argv) {
   tmt_baseline_free(baseline_entries, baseline_count);
   free(baseline_entries);
   free(results.items);
-  free(checkpoint_done.items);
-  free(prior_killed.items);
+  free(checkpoint_done.heads); free(checkpoint_done.rows.items);
+  free(prior_killed.heads); free(prior_killed.rows.items);
   free(sampled_prior);
   free(cfg_ptr);
   /* Last, so that a signal during the cleanup still takes precedence. */
@@ -2398,6 +2640,8 @@ failed_run:
   }
   tmt_wt_snapshot_free(&wt_snap);
   tmt_dep_graph_free(&dep_graph);
+  for (size_t i = 0; i < cfg.proof_input_count; i++) free(cfg.proof_inputs[i]);
+  free(cfg.proof_inputs);
   if (scratch_dir[0]) tmt_rm_rf(scratch_dir);
   free(planned_proof_per_file);
   free(base_timings);
@@ -2406,8 +2650,8 @@ failed_run:
   free(loaded);
   free(mutants);
   free(mutant_file_idx);
-  free(checkpoint_done.items);
-  free(prior_killed.items);
+  free(checkpoint_done.heads); free(checkpoint_done.rows.items);
+  free(prior_killed.heads); free(prior_killed.rows.items);
   free(sampled_prior);
   free(cfg_ptr);
   uint32_t failure_signal = 0;

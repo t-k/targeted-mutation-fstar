@@ -1,0 +1,9 @@
+source	function	reason	alternative
+src/c/util.c	tmt_hash_proof_inputs	PAL does not model directory enumeration. Directory scans and file reads depend on the host OS.	tests/test_cross_lang.py::test_proof_context
+src/c/util.c	tmt_validate_output_paths	PAL cannot translate indirect path arrays. File identity and redirected streams depend on OS handles and stat.	tests/test_cross_lang.py::test_paths
+src/c/fstar_oracle.c	tmt_fstar_prepare	PAL cannot index the source_files pointer-to-array field. Directory resolution uses realpath and the caller's working directory.	tests/test_cross_lang.py::test_many_target_directories
+src/c/fstar_oracle.c	stage_modules	PAL cannot infer the graph node array through its pointer field. Staging copies host files and interfaces.	tests/test_cross_lang.py::test_include_overlay
+src/c/report.c	baseline_save_locked	PAL cannot translate the allocation and indirect result array in the existing merge body. Publication relies on host file locks and rename.	tests/test_cross_lang.py::test_concurrent_scopes
+src/c/util.c	fork_command	PAL rejects AtomicExpr and cannot model fork, setpgid or parent death before exec.	tests/test_cross_lang.py::test_worker_death
+src/c/main.c	retire_command_group	PAL rejects atomic exchange and the host kill and nanosleep aliases. WorkerInterrupt models the retirement barrier.	tests/test_cross_lang.py::test_worker_death
+src/c/util.c	scan_solver_diagnostics	PAL cannot translate pointer arithmetic on the embedded buffer for memmove. F* decides fatal status from the observed markers.	tests/test_cross_lang.py::test_solver_crash

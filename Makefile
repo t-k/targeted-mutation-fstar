@@ -28,14 +28,16 @@ BIN = build/targeted-mutation-fstar$(EXE)
 TEST_BIN = build/test_core$(EXE)
 SIGNAL_BIN = build/signal_at_exit
 
-.PHONY: all check-proved-c verify-fstar verify-tla verify-lean build test test-core test-host test-cli test-layer2 install uninstall clean
+.PHONY: all check-proved-c check-toolchain-lock verify-fstar verify-tla verify-lean build test test-core test-host test-cli test-layer2 install uninstall clean
 
 all: build
 
-check-proved-c:
-	python3 scripts/check-proved-c.py
+check-proved-c: check-toolchain-lock
 
-verify-fstar:
+check-toolchain-lock:
+	sh scripts/check-toolchain-lock.sh
+
+verify-fstar: check-toolchain-lock
 	sh scripts/verify-fstar.sh
 
 verify-tla:
@@ -71,6 +73,7 @@ test-core: $(TEST_BIN)
 	$(TEST_BIN) verification/pict/lexer-extractor.tsv verification/pict/interval-verdict.tsv
 
 test-host: $(BIN) $(SIGNAL_BIN)
+	python3 tests/test_cross_lang.py $(BIN)
 	python3 tests/test_cache_dir.py $(BIN)
 	python3 tests/test_issue_regressions.py $(BIN)
 	python3 tests/test_exit_codes.py $(BIN) $(SIGNAL_BIN)

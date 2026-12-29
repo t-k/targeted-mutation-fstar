@@ -2,6 +2,25 @@
 
 All notable changes to `targeted-mutation-fstar` are documented in this file.
 
+## [0.23.0] - 2026-12-29
+
+### Changed
+
+- **Checkpoint soundness, speed & output collision protection**:
+  - Indexed checkpoint/prior-report lookups and removed redundant per-append input re-stats (10,000 appends over 1,000 inputs: 310.10s → 0.75s).
+  - Recursive input fingerprinting across `--include` directories and `fstar.include` (ignoring `ENOENT`/`ENOTDIR` entries like F* while recording missing entries so later creation invalidates checkpoints). Refuses `--checkpoint-reset-on-mismatch` if F* cannot be resolved. Detects mid-run input changes (including on interrupt), rolls back tainted records, and blocks baseline publish.
+  - F*-proved output collision policy (`TmtPulseTypes.fst`) protecting target `.fst` files, `--checkpoint-input`, `--skip-killed-from`, `--baseline`, `<baseline>.lock`, `stdout`, and `stderr` (exiting silently without writing diagnostics when `stderr` aliases a protected file).
+  - Serialized concurrent `--write-baseline` read-merge-rename updates via per-target lock files.
+- **Dependency graph & Stage 3 (`--check-dependents`) soundness**:
+  - Shared `--fstar-args` include directories and unified execution context (cwd, `.fsti` staging, cache inheritance) between baseline and mutant trials; rejects incomplete `--dep full` graphs and resolves symlink aliases to real module names.
+- **SIGKILL / Z3 OOM & worker process-group cleanup**:
+  - Classifies Layer 2 `SIGKILL` / exit `137` / `126` / `127` / `9009`, dependency-scan exit `137`, and F* child Z3 OOM/SIGKILL diagnostics as `infraError` (never `proof_killed`, never cached). Extracts F*'s actual `* Error` line for `detail` instead of Z3 startup logs.
+  - Added `FD_CLOEXEC` to worker result pipes and parent PGID tracking so orphaned F*/test process groups are cleaned up even if a worker is `SIGKILL`ed.
+
+### Verification
+
+- Added F*-proved output-collision & diagnostic kernels, TLA+ models (`BaselinePublish`, `WorkerInterrupt`, `CheckpointDrift`, `IncludeFingerprint`; 23 configs including negative), PICT suites (28 tables), and `scripts/check-toolchain-lock.sh`.
+
 ## [0.22.0] - 2026-12-24
 
 ### Changed

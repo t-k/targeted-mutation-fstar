@@ -1,3 +1,5 @@
+#define _DARWIN_C_SOURCE
+#define _DEFAULT_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "tmt_internal.h"
 
@@ -10,9 +12,12 @@
 #include <string.h>
 #include <sys/stat.h>
 #ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 #include <io.h>
 #else
 #include <unistd.h>
+#include <sys/file.h>
 #endif
 
 void tmt_json_escape(FILE *out, const char *s) {
@@ -608,10 +613,10 @@ static void emit_baseline_entry_json(FILE *fp, const char *id, const char *file,
   fprintf(fp, "}");
 }
 
-bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
+static bool baseline_save_locked(const char *path, const tmt_result_list *results,
                               const tmt_baseline_entry *existing, size_t existing_count,
                               bool merge_out_of_scope, bool preserve_full_only_rules,
-                              size_t *preserved_out, size_t *removed_out) {
+                              size_t *preserved_out, size_t *removed_out, const tmt_config *cfg) {
   if (preserved_out) *preserved_out = 0;
   if (removed_out) *removed_out = 0;
 
@@ -667,8 +672,29 @@ bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
   }
 
   char tmp_path[TMT_MAX_PATH];
-  snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
-  FILE *fp = fopen(tmp_path, "w");
+  FILE *fp = NULL;
+#ifdef _WIN32
+  for (unsigned attempt = 0; attempt < 100; attempt++) {
+    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.%lu.%u.tmp", path, GetCurrentProcessId(), attempt);
+    if (n < 0 || (size_t)n >= sizeof(tmp_path)) break;
+    int fd = _open(tmp_path, _O_WRONLY | _O_CREAT | _O_EXCL | _O_TEXT, _S_IREAD | _S_IWRITE);
+    if (fd < 0 && errno == EEXIST) continue;
+    if (fd >= 0 && !(fp = _fdopen(fd, "w"))) {
+      _close(fd);
+      remove(tmp_path);
+    }
+    break;
+  }
+#else
+  int n = snprintf(tmp_path, sizeof(tmp_path), "%s.XXXXXX", path);
+  if (n >= 0 && (size_t)n < sizeof(tmp_path)) {
+    int fd = mkstemp(tmp_path);
+    if (fd >= 0 && !(fp = fdopen(fd, "w"))) {
+      close(fd);
+      remove(tmp_path);
+    }
+  }
+#endif
   if (!fp) {
     tmt_baseline_free(prior, prior_count);
     free(prior);
@@ -768,17 +794,35 @@ bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
   }
 
   fprintf(fp, "\n  ]\n}\n");
-  bool closed_ok = (fclose(fp) == 0);
+  bool closed_ok = !ferror(fp);
+#ifndef _WIN32
+  struct stat st;
+  mode_t mode = 0;
+  if (stat(path, &st) == 0) {
+    mode = st.st_mode & 0777;
+  } else if (errno == ENOENT) {
+    /* Baseline publication runs after the workers have finished. */
+    mode_t mask = umask(0777);
+    umask(mask);
+    mode = 0666 & ~mask;
+  } else {
+    closed_ok = false;
+  }
+  if (closed_ok && (fflush(fp) != 0 || fchmod(fileno(fp), mode) != 0)) closed_ok = false;
+#endif
+  if (fclose(fp) != 0) closed_ok = false;
   tmt_baseline_free(prior, prior_count);
   free(prior);
-  if (!closed_ok) {
+  if (!closed_ok || (cfg && !tmt_validate_output_paths(cfg, NULL, NULL, 0))) {
     remove(tmp_path);
     return false;
   }
 #ifdef _WIN32
-  remove(path);
+  bool replaced = MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+  bool replaced = rename(tmp_path, path) == 0;
 #endif
-  if (rename(tmp_path, path) != 0) {
+  if (!replaced) {
     remove(tmp_path);
     return false;
   }
@@ -787,13 +831,63 @@ bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
   return true;
 }
 
+/* Lock a stable sibling, never the inode that rename replaces. Unlinking the
+   lock file could strand waiters on the old inode and allow two writers in. */
+bool tmt_baseline_save_scoped(const char *path, const tmt_result_list *results,
+                              const tmt_baseline_entry *existing, size_t existing_count,
+                              bool merge_out_of_scope, bool preserve_full_only_rules,
+                              size_t *preserved_out, size_t *removed_out, const tmt_config *cfg) {
+  char lock_path[TMT_MAX_PATH];
+  int n = snprintf(lock_path, sizeof(lock_path), "%s.lock", path);
+  if (n < 0 || (size_t)n >= sizeof(lock_path)) return false;
+#ifdef _WIN32
+  HANDLE lock = CreateFileA(lock_path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+  if (lock == INVALID_HANDLE_VALUE) return false;
+  OVERLAPPED offset = {0};
+  if (!LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &offset)) {
+    CloseHandle(lock);
+    return false;
+  }
+#else
+  int lock = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0666);
+  if (lock < 0) return false;
+  struct stat st;
+  struct stat named;
+  if (fstat(lock, &st) || !S_ISREG(st.st_mode) || flock(lock, LOCK_EX) ||
+      lstat(lock_path, &named) || st.st_dev != named.st_dev || st.st_ino != named.st_ino) {
+    close(lock);
+    return false;
+  }
+#endif
+  /* An in-place input was read before acquiring the lock. Merging it again
+     could resurrect findings a previous writer has already removed. */
+  if (cfg && cfg->baseline_in[0]) {
+    char in[TMT_MAX_PATH], out[TMT_MAX_PATH];
+    tmt_normalize_display_path(cfg->work_root, cfg->baseline_in, in, sizeof(in));
+    tmt_normalize_display_path(cfg->work_root, path, out, sizeof(out));
+    if (!strcmp(in, out)) existing_count = 0;
+  }
+  bool ok = (!cfg || tmt_validate_output_paths(cfg, NULL, NULL, 0)) &&
+            baseline_save_locked(path, results, existing, existing_count,
+                                 merge_out_of_scope, preserve_full_only_rules,
+                                 preserved_out, removed_out, cfg);
+#ifdef _WIN32
+  UnlockFileEx(lock, 0, 1, 0, &offset);
+  CloseHandle(lock);
+#else
+  close(lock);
+#endif
+  return ok;
+}
+
 bool tmt_baseline_save_ex(const char *path, const tmt_result_list *results,
                           const tmt_baseline_entry *existing, size_t existing_count,
                           bool merge_out_of_scope,
                           size_t *preserved_out, size_t *removed_out) {
   return tmt_baseline_save_scoped(path, results, existing, existing_count,
                                   merge_out_of_scope, false,
-                                  preserved_out, removed_out);
+                                  preserved_out, removed_out, NULL);
 }
 
 bool tmt_baseline_save(const char *path, const tmt_result_list *results,
@@ -805,7 +899,7 @@ bool tmt_baseline_save(const char *path, const tmt_result_list *results,
 #define CHECKPOINT_LINE_MAX 4096
 
 /* Keeps the intact records of expected_ctx, chosen by the same reader that loads them. */
-bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx) {
+bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx, const tmt_config *cfg) {
   struct stat st;
   if (stat(path, &st) != 0) return false;
   /* O_EXCL never opens, follows, or waits on something that already has the name. */
@@ -840,7 +934,7 @@ bool tmt_checkpoint_reset_stale(const char *path, const char *expected_ctx) {
   if (ok && (fflush(out) != 0 || fchmod(fileno(out), st.st_mode & 0777) != 0)) ok = false;
 #endif
   if (fclose(out) != 0) ok = false;
-  if (!ok) {
+  if (!ok || (cfg && !tmt_validate_output_paths(cfg, NULL, NULL, 0))) {
     remove(tmp_path);
     return false;
   }
@@ -885,6 +979,17 @@ bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
   if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) return false; /* opening a FIFO would block */
   FILE *fp = fopen(path, "rb"); /* a Windows text stream would end at the first Ctrl-Z */
   if (!fp) return false;
+  /* Readers and reset must not copy an unvalidated suffix while its
+     writer is still checking for drift. */
+#ifdef _WIN32
+  OVERLAPPED offset = {0};
+  offset.OffsetHigh = 0x7fffffff;
+  bool locked = LockFileEx((HANDLE)_get_osfhandle(_fileno(fp)), LOCKFILE_FAIL_IMMEDIATELY,
+                           0, 1, 0, &offset) != 0;
+#else
+  bool locked = flock(fileno(fp), LOCK_SH | LOCK_NB) == 0;
+#endif
+  if (!locked) { fclose(fp); return false; }
   const bool any_ctx = !expected_ctx || !expected_ctx[0];
   bool ok = true;
   int c = 0;
@@ -1019,20 +1124,94 @@ bool tmt_checkpoint_load(const char *path, const char *expected_ctx,
 }
 
 bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *proof_ctx,
-                              const tmt_trial_result *res) {
-  /* Never open a FIFO, which would block, or create the target of a dangling link. */
-  struct stat st;
-  if (lstat(path, &st) == 0 && (stat(path, &st) != 0 || !S_ISREG(st.st_mode))) return false;
-  /* A crash can leave a partial last line. End it so that this record stays readable. */
-  bool partial_line = false;
-  FILE *tail = fopen(path, "rb");
-  if (tail) {
-    partial_line = fseek(tail, -1, SEEK_END) == 0 && fgetc(tail) != '\n';
-    fclose(tail);
+                              const tmt_trial_result *res, tmt_config *cfg) {
+  FILE *fp = cfg ? cfg->checkpoint_stream : NULL;
+  if (fp) {
+    /* The input scan is tied to the open file description. Check the
+       directory entry on every append, and rescan if a hard link appears. */
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, 0, NULL);
+    BY_HANDLE_FILE_INFORMATION current, named;
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool same = GetFileInformationByHandle(h, &named) &&
+                GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(fp)), &current) &&
+                current.dwVolumeSerialNumber == named.dwVolumeSerialNumber &&
+                current.nFileIndexHigh == named.nFileIndexHigh && current.nFileIndexLow == named.nFileIndexLow;
+    CloseHandle(h);
+    if (!same || (current.nNumberOfLinks != 1 && !tmt_validate_output_paths(cfg, fp, NULL, 0))) return false;
+#else
+    struct stat current, named;
+    if (fstat(fileno(fp), &current) || stat(path, &named) || current.st_dev != named.st_dev ||
+        current.st_ino != named.st_ino ||
+        (current.st_nlink != 1 && !tmt_validate_output_paths(cfg, fp, NULL, 0))) return false;
+#endif
+  } else {
+    /* Never open a FIFO, which would block, or create the target of a dangling link. */
+    struct stat st;
+    if (lstat(path, &st) == 0 && (stat(path, &st) != 0 || !S_ISREG(st.st_mode))) return false;
+    /* Check and inspect the same file description that receives the record.
+       A write-only checkpoint still accepts records after a read failure. */
+    bool readable = true;
+#ifdef _WIN32
+    fp = fopen(path, "a+b");
+    if (!fp && errno == EACCES) {
+      readable = false;
+      fp = fopen(path, "ab");
+    }
+#else
+    int fd = open(path, O_RDWR | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC, 0666);
+    if (fd < 0 && errno == EACCES) {
+      readable = false;
+      fd = open(path, O_WRONLY | O_APPEND | O_NONBLOCK | O_CLOEXEC);
+    }
+    if (fd < 0) return false;
+    fp = fdopen(fd, readable ? "a+" : "a");
+    if (!fp) close(fd);
+#endif
+    if (!fp) return false;
+    if (cfg) {
+#ifdef _WIN32
+      OVERLAPPED offset = {0};
+      offset.OffsetHigh = 0x7fffffff;
+      bool locked = LockFileEx((HANDLE)_get_osfhandle(_fileno(fp)), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                               0, 1, 0, &offset) != 0;
+#else
+      bool locked = flock(fileno(fp), LOCK_EX | LOCK_NB) == 0;
+#endif
+      if (!locked) {
+        fclose(fp);
+        return false;
+      }
+    }
+    if (cfg && !tmt_validate_output_paths(cfg, fp, NULL, 0)) {
+      fclose(fp);
+      return false;
+    }
+#ifndef _WIN32
+    struct stat named;
+    if (fstat(fileno(fp), &st) || !S_ISREG(st.st_mode) || stat(path, &named) ||
+        st.st_dev != named.st_dev || st.st_ino != named.st_ino) {
+      fclose(fp);
+      return false;
+    }
+#endif
+    bool partial_line = !readable || (fseek(fp, -1, SEEK_END) == 0 && fgetc(fp) != '\n');
+    if (ferror(fp) || fseek(fp, 0, SEEK_END)) {
+      fclose(fp);
+      return false;
+    }
+    if (cfg) {
+#ifdef _WIN32
+      cfg->checkpoint_start = _ftelli64(fp);
+#else
+      cfg->checkpoint_start = ftello(fp);
+#endif
+      if (cfg->checkpoint_start < 0) { fclose(fp); return false; }
+      cfg->checkpoint_stream = fp;
+    }
+    if (partial_line) fputc('\n', fp);
   }
-  FILE *fp = fopen(path, "a");
-  if (!fp) return false;
-  if (partial_line) fputc('\n', fp);
   fprintf(fp, "{\"ctx\":");
   json_escape(fp, ctx ? ctx : "");
   if (proof_ctx && proof_ctx[0]) {
@@ -1068,11 +1247,12 @@ bool tmt_checkpoint_append_ex(const char *path, const char *ctx, const char *pro
   }
   fputs("}\n", fp);
   bool written = !ferror(fp);
+  if (cfg) return fflush(fp) == 0 && written;
   return fclose(fp) == 0 && written;
 }
 
 bool tmt_checkpoint_append(const char *path, const char *ctx, const tmt_trial_result *res) {
-  return tmt_checkpoint_append_ex(path, ctx, NULL, res);
+  return tmt_checkpoint_append_ex(path, ctx, NULL, res, NULL);
 }
 
 static uint8_t parse_verdict_name(const char *name) {
@@ -1261,31 +1441,50 @@ static bool skip_json_value(const char **pp) {
   return skip_json_value_depth(pp, 0);
 }
 
-static bool add_prior_killed_entry(tmt_result_list *out_killed, const tmt_trial_result *entry) {
-  for (size_t i = 0; i < out_killed->count; i++) {
-    if (strcmp(out_killed->items[i].mutant.finding_id, entry->mutant.finding_id) == 0 &&
-        strcmp(out_killed->items[i].mutant.file_hash, entry->mutant.file_hash) == 0) {
-      /* Prefer proof_killed over Layer 2 test-killed spec_gap when merging multiple reports */
-      if (out_killed->items[i].verdict != 1 && entry->verdict == 1) {
-        out_killed->items[i] = *entry;
+static bool add_prior_killed_entry(tmt_result_index *index, const tmt_trial_result *entry) {
+  tmt_result_list *rows = &index->rows;
+  const tmt_mutant *m = &entry->mutant;
+  uint64_t hash = tmt_fnv1a64_update(tmt_fnv1a64(m->finding_id, strlen(m->finding_id)),
+                                     m->file_hash, strlen(m->file_hash));
+  if (rows->count) {
+    for (size_t n = index->heads[hash % rows->capacity]; n; n = rows->items[n - 1].next_match) {
+      tmt_trial_result *r = &rows->items[n - 1];
+      if (strcmp(r->mutant.finding_id, m->finding_id) || strcmp(r->mutant.file_hash, m->file_hash)) continue;
+      if (r->verdict != 1 && entry->verdict == 1) {
+        size_t next = r->next_match;
+        *r = *entry;
+        r->next_match = next;
       }
       return true;
     }
   }
-  if (out_killed->count >= 65536) return false;
-  if (out_killed->count >= out_killed->capacity) {
-    size_t ncap = out_killed->capacity ? out_killed->capacity * 2 : 64;
-    if (ncap < out_killed->capacity || ncap > SIZE_MAX / sizeof(tmt_trial_result)) return false;
-    tmt_trial_result *ni = (tmt_trial_result *)realloc(out_killed->items, ncap * sizeof(*ni));
-    if (!ni) return false;
-    out_killed->items = ni;
-    out_killed->capacity = ncap;
+  if (rows->count >= 65536) return false;
+  if (rows->count == rows->capacity) {
+    size_t cap = rows->capacity ? rows->capacity * 2 : 64;
+    size_t *heads = calloc(cap, sizeof(*heads));
+    if (!heads) return false;
+    tmt_trial_result *items = realloc(rows->items, cap * sizeof(*items));
+    if (!items) { free(heads); return false; }
+    free(index->heads);
+    index->heads = heads;
+    rows->items = items;
+    rows->capacity = cap;
+    for (size_t i = 0; i < rows->count; i++) {
+      const tmt_mutant *old = &items[i].mutant;
+      uint64_t h = tmt_fnv1a64_update(tmt_fnv1a64(old->finding_id, strlen(old->finding_id)),
+                                      old->file_hash, strlen(old->file_hash));
+      items[i].next_match = heads[h % cap];
+      heads[h % cap] = i + 1;
+    }
   }
-  out_killed->items[out_killed->count++] = *entry;
+  size_t bucket = hash % rows->capacity;
+  rows->items[rows->count] = *entry;
+  rows->items[rows->count].next_match = index->heads[bucket];
+  index->heads[bucket] = ++rows->count;
   return true;
 }
 
-bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
+bool tmt_prior_report_load_killed(const char *path, tmt_result_index *out_killed,
                                   char *err, size_t err_cap) {
   if (!path || !path[0] || !out_killed) {
     if (err && err_cap > 0) snprintf(err, err_cap, "invalid --skip-killed-from path");
@@ -1316,7 +1515,7 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
   }
   p++;
 
-  tmt_result_list staged = {0};
+  tmt_result_index staged = {0};
   bool found_results = false;
   bool syntax_ok = false;
 
@@ -1340,7 +1539,7 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
           if (err && err_cap > 0) {
             snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (\"results\" is not an array)", path);
           }
-          free(staged.items);
+          free(staged.heads); free(staged.rows.items);
           free(data);
           return false;
         }
@@ -1423,7 +1622,7 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
                 snprintf(r.detail, sizeof(r.detail), "killed in prior report");
               }
               if (!add_prior_killed_entry(&staged, &r)) {
-                free(staged.items);
+                free(staged.heads); free(staged.rows.items);
                 free(data);
                 if (err && err_cap > 0) snprintf(err, err_cap, "out of memory loading --skip-killed-from report '%s'", path);
                 return false;
@@ -1454,7 +1653,7 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
   }
 
   if (!syntax_ok) {
-    free(staged.items);
+    free(staged.heads); free(staged.rows.items);
     free(data);
     if (err && err_cap > 0) {
       snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (malformed JSON)", path);
@@ -1463,7 +1662,7 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
   }
 
   if (!found_results) {
-    free(staged.items);
+    free(staged.heads); free(staged.rows.items);
     free(data);
     if (err && err_cap > 0) {
       snprintf(err, err_cap, "invalid --skip-killed-from report '%s' (missing \"results\" array)", path);
@@ -1471,15 +1670,15 @@ bool tmt_prior_report_load_killed(const char *path, tmt_result_list *out_killed,
     return false;
   }
 
-  for (size_t i = 0; i < staged.count; i++) {
-    if (!add_prior_killed_entry(out_killed, &staged.items[i])) {
-      free(staged.items);
+  for (size_t i = 0; i < staged.rows.count; i++) {
+    if (!add_prior_killed_entry(out_killed, &staged.rows.items[i])) {
+      free(staged.heads); free(staged.rows.items);
       free(data);
       if (err && err_cap > 0) snprintf(err, err_cap, "out of memory merging --skip-killed-from report '%s'", path);
       return false;
     }
   }
-  free(staged.items);
+  free(staged.heads); free(staged.rows.items);
   free(data);
   return true;
 }

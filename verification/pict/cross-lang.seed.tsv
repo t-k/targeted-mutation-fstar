@@ -1,0 +1,10 @@
+Outcome	Workers	Checkpoint	Mode	Retest
+Pass	1	No	mutant-file	No
+Kill	1	Yes	mutant-file	No
+Exit137	2	Yes	mutant-file	No
+Exit126	1	Yes	mutant-file	No
+Exit127	2	Yes	mutant-file	No
+Abort	1	Yes	mutant-file	No
+Exit137	2	Yes	isolated	Yes
+Pass	1	Yes	isolated	Yes
+Timeout	2	Yes	mutant-file	No

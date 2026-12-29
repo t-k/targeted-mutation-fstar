@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Reject additions to the pre-existing handwritten C functions in src/."""
+"""Reject unregistered handwritten C functions in src/."""
 
 from collections import Counter
+import csv
 from pathlib import Path
 import re
 import sys
@@ -48,8 +49,17 @@ def inventory():
 
 
 if __name__ == "__main__":
-    extra = Counter(inventory()) - Counter(LEGACY.read_text(encoding="utf-8").splitlines())
-    for entry in sorted(extra.elements()):
+    legacy = Counter(LEGACY.read_text(encoding="utf-8").splitlines())
+    additions = Counter(inventory()) - legacy
+    with (ROOT / "verification/unproved-c.tsv").open(encoding="utf-8") as stream:
+        for row in csv.DictReader(stream, delimiter="\t"):
+            entry = f"{row['source']}\t{row['function']}"
+            path, test = row["alternative"].split("::")
+            if (additions[entry] != 1 or not row["reason"].strip() or
+                    f"def {test}(" not in (ROOT / path).read_text(encoding="utf-8")):
+                sys.exit(f"Invalid or stale host exception: {entry}")
+            del additions[entry]
+    for entry in sorted(additions.elements()):
         print(f"Unregistered C definition: {entry}", file=sys.stderr)
-    if extra:
+    if additions:
         sys.exit("Extract new functions from F*/Pulse or register their proof in the verification gate.")

@@ -1,0 +1,5 @@
+Input: Target, CheckpointInput, Prior, Baseline, Interface, Verifier, CFile, Config, Lock
+Output: Checkpoint, BaselineOut, Stdout, Stderr
+Alias: Direct, Hard, Symbolic
+IF [Input] = "Baseline" THEN [Output] <> "BaselineOut";
+IF [Input] = "Lock" AND [Output] = "BaselineOut" THEN [Alias] = "Direct";

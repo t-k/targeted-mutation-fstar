@@ -21,10 +21,48 @@ static unsigned long test_pid(void) { return (unsigned long)GetCurrentProcessId(
 static unsigned long test_pid(void) { return (unsigned long)getpid(); }
 #endif
 
+/* Test-only destinations have no other writers after a case finishes. */
+#define REMOVE_TEST_BASELINE(path) do { \
+  char lock_path[TMT_MAX_PATH + 6]; \
+  snprintf(lock_path, sizeof(lock_path), "%s.lock", (path)); \
+  remove(lock_path); \
+  remove(path); \
+} while (0)
+
 static void test_astra_review_regressions(void) {
   /* 1. Unsigned 64-bit probe preserves exact comparison semantics (UINT64_MAX > 0 must be true!) */
   assert(tmt_probe_cmp_u64_loc(0, "u64.fst", 1, 3, UINT64_MAX, 0ULL) == true);
   assert(tmt_probe_cmp_u64_loc(0, "u64.fst", 1, 1, 0ULL, UINT64_MAX) == true);
+
+  assert(tmt_probe_sites[0].count == 2 && !tmt_probe_sites[0].rhs_const);
+  tmt_probe_register_loc(1, "u64.fst", 2, 5, 0);
+  assert(tmt_probe_cmp_u64_loc(1, "u64.fst", 2, 5, UINT64_MAX, UINT64_MAX));
+  assert(tmt_probe_sites[1].count == 1 && !tmt_probe_sites[1].has_eq);
+  assert(tmt_probe_cmp_u64_loc(2, "u64.fst", 3, 5, INT64_MAX, INT64_MAX));
+  assert(tmt_probe_sites[2].count == 1 && tmt_probe_sites[2].has_eq);
+  uint64_t high = (uint64_t)INT64_MAX + 1;
+  assert(tmt_probe_cmp_u64_loc(3, "u64.fst", 4, 3, high, 0));
+  assert(tmt_probe_cmp_u64_loc(TMT_MAX_SITES - 1, "u64.fst", 5, 1, 0, high));
+  assert(tmt_probe_sites[3].count == 1 && !tmt_probe_sites[3].has_below);
+  assert(tmt_probe_sites[3].rhs_const && tmt_probe_sites[3].last_rhs == 0);
+  assert(tmt_probe_cmp_u64_loc(4, "u64.fst", 7, 3, high, INT64_MAX));
+  assert(tmt_probe_cmp_u64_loc(4, "u64.fst", 7, 3, UINT64_MAX, INT64_MAX));
+  assert(tmt_probe_sites[4].rhs_const && tmt_probe_sites[4].last_rhs == INT64_MAX);
+  assert(!tmt_probe_sites[4].has_above && !tmt_probe_sites[4].has_eq);
+  assert(tmt_probe_cmp_u64_loc(4, "u64.fst", 7, 3, high, 1));
+  assert(tmt_probe_cmp_u64_loc(4, "u64.fst", 7, 3, high, INT64_MAX));
+  assert(!tmt_probe_sites[4].rhs_const && tmt_probe_sites[4].count == 4);
+  tmt_probe_register_loc(5, "u64.fst", 8, 3, 42);
+  assert(tmt_probe_cmp_u64_loc(5, "u64.fst", 8, 3, high, 42));
+  assert(tmt_probe_sites[5].rhs_const);
+  assert(tmt_probe_cmp_u64_loc(5, "u64.fst", 8, 3, high, 0));
+  assert(!tmt_probe_sites[5].rhs_const);
+  assert(tmt_probe_sites[3].fst_line == 4 && tmt_probe_sites[1].fst_line == 2);
+  assert(tmt_probe_sites[TMT_MAX_SITES - 1].count == 1 && !tmt_probe_sites[TMT_MAX_SITES - 1].has_above);
+  assert(!tmt_probe_sites[TMT_MAX_SITES - 1].rhs_const);
+  assert(tmt_probe_cmp_u64_loc(TMT_MAX_SITES - 1, "u64.fst", 5, 1, 0, 1));
+  assert(!tmt_probe_sites[TMT_MAX_SITES - 1].rhs_const);
+  assert(tmt_probe_cmp_u64_loc(TMT_MAX_SITES, "u64.fst", 6, 3, high, 0));
 
   /* 2. Multiline string in F* preserves line numbers for subsequent candidates */
   const char *ml =
@@ -523,7 +561,7 @@ static void test_v030_dogfood_features(const char *tsv_path) {
     assert(strlen(uloaded[0].reason) == 310);
     assert(memcmp(uloaded[0].reason, "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e-", 10) == 0);
     tmt_baseline_free(uloaded, ucnt);
-    remove(upath);
+    REMOVE_TEST_BASELINE(upath);
   }
 
   /* 3. Graceful SIGTERM before SIGKILL on timeout (POSIX) */
@@ -617,7 +655,7 @@ static void test_v030_dogfood_features(const char *tsv_path) {
         assert(loaded[0].reason && strcmp(loaded[0].reason, "equivalent bound") == 0);
       }
       tmt_baseline_free(loaded, lcnt);
-      remove(bpath);
+      REMOVE_TEST_BASELINE(bpath);
 
       /* Verify exclude pattern */
       tmt_config *ecfg = (tmt_config *)calloc(1, sizeof(tmt_config));
@@ -762,7 +800,7 @@ static void test_v040_dogfood_fixes(const char *tsv_path) {
   assert(tmt_baseline_load(bpath, loaded, &lcnt, 4));
   assert(lcnt == 1);
   tmt_baseline_free(loaded, lcnt);
-  remove(bpath);
+  REMOVE_TEST_BASELINE(bpath);
 
   /* 4. Workspace test input hash changes on C test edit and ignores checkpoint/baseline outputs */
   char wdir[256];
@@ -972,6 +1010,37 @@ static void test_v060_dogfood_fixes(const char *tsv_path) {
   assert(tmt_shell_rc_is_signal_or_crash(127) == false);
   assert(tmt_shell_rc_is_signal_or_crash(-1) == false);
 #endif
+
+  {
+    tmt_config *trial = malloc(sizeof(*trial));
+    assert(trial);
+    tmt_config_init(trial);
+    trial->test_mode = TMT_TEST_MUTANT_FILE;
+    tmt_mutant m = {0};
+    strcpy(m.file, "Demo.fst");
+    m.cand.edit.last = 1;
+    strcpy(m.replacement_text, "b");
+    char worker[100], detail[128] = "unchanged";
+    snprintf(worker, sizeof(worker), "build/layer2-%lu", test_pid());
+    bool failed, timed_out;
+#ifdef _WIN32
+    strcpy(trial->test_cmd, "exit /b 9009");
+#else
+    strcpy(trial->test_cmd, "exit 127");
+    g_tmt_interrupted = SIGTERM;
+#endif
+    assert(!tmt_c_run_test_cmd_on_mutant(trial, &m, "a", 1, worker, &failed, &timed_out,
+                                         NULL, NULL, NULL, detail, sizeof(detail)));
+#ifndef _WIN32
+    g_tmt_interrupted = 0;
+    assert(strcmp(detail, "unchanged") == 0);
+#else
+    assert(strstr(detail, "status 9009"));
+#endif
+    assert(!failed && !timed_out);
+    tmt_rm_rf(worker);
+    free(trial);
+  }
 
   /* Inline trailing ignore on line 1 must not bleed into line 2 */
   const char *src_bleed =
@@ -1212,7 +1281,7 @@ static void test_v070_dogfood_fixes(const char *pict_path) {
 
   const char *tmp_cp = "build/test_v070_cp.jsonl";
   remove(tmp_cp);
-  assert(tmt_checkpoint_append_ex(tmp_cp, "ctx070", "pctx070", &item));
+  assert(tmt_checkpoint_append_ex(tmp_cp, "ctx070", "pctx070", &item, NULL));
   tmt_result_list loaded = {0};
   size_t mis = 0;
   assert(tmt_checkpoint_load_ex(tmp_cp, "ctx070", "pctx070", false, &loaded, &mis, NULL, NULL));
@@ -1363,27 +1432,27 @@ static void test_v080_dogfood_fixes(const char *pict_path) {
     "}\n";
   assert(tmt_write_file(tmp_rep1, rep1_json, strlen(rep1_json)));
 
-  tmt_result_list pk_list = {0};
+  tmt_result_index pk_list = {0};
   assert(tmt_prior_report_load_killed(tmp_rep1, &pk_list, err, sizeof(err)));
-  assert(pk_list.count == 2);
-  assert(strcmp(pk_list.items[0].mutant.finding_id, "tmt-pk1") == 0);
-  assert(pk_list.items[0].verdict == 1 && pk_list.items[0].skipped_from_prior);
-  assert(strcmp(pk_list.items[1].mutant.finding_id, "tmt-tk1") == 0);
-  assert(pk_list.items[1].verdict == 2 && pk_list.items[1].test_ran && pk_list.items[1].test_failed && pk_list.items[1].skipped_from_prior);
+  assert(pk_list.rows.count == 2);
+  assert(strcmp(pk_list.rows.items[0].mutant.finding_id, "tmt-pk1") == 0);
+  assert(pk_list.rows.items[0].verdict == 1 && pk_list.rows.items[0].skipped_from_prior);
+  assert(strcmp(pk_list.rows.items[1].mutant.finding_id, "tmt-tk1") == 0);
+  assert(pk_list.rows.items[1].verdict == 2 && pk_list.rows.items[1].test_ran && pk_list.rows.items[1].test_failed && pk_list.rows.items[1].skipped_from_prior);
 
   /* Loading a second report upgrading tmt-tk1 to proof_killed prefers proof_killed */
   const char *tmp_rep2 = "build/test_v080_rep2.json";
   const char *rep2_json = "{\"results\":[{\"id\":\"tmt-tk1\",\"verdict\":\"proof_killed\",\"proofPassed\":false,\"testRan\":false,\"testFailed\":false}]}\n";
   assert(tmt_write_file(tmp_rep2, rep2_json, strlen(rep2_json)));
   assert(tmt_prior_report_load_killed(tmp_rep2, &pk_list, err, sizeof(err)));
-  assert(pk_list.count == 2);
-  assert(pk_list.items[1].verdict == 1);
-  free(pk_list.items);
+  assert(pk_list.rows.count == 2);
+  assert(pk_list.rows.items[1].verdict == 1);
+  free(pk_list.heads); free(pk_list.rows.items);
   remove(tmp_rep1);
   remove(tmp_rep2);
 
   /* Missing or invalid prior report fails explicitly without mutating out_killed */
-  tmt_result_list bad_list = {0};
+  tmt_result_index bad_list = {0};
   assert(!tmt_prior_report_load_killed("build/does_not_exist_v080.json", &bad_list, err, sizeof(err)));
   assert(strstr(err, "cannot read") != NULL);
   const char *tmp_bad = "build/test_v080_bad.json";
@@ -1399,19 +1468,19 @@ static void test_v080_dogfood_fixes(const char *pict_path) {
   for (size_t bi = 0; bi < sizeof(bad_payloads) / sizeof(bad_payloads[0]); bi++) {
     assert(tmt_write_file(tmp_bad, bad_payloads[bi], strlen(bad_payloads[bi])));
     assert(!tmt_prior_report_load_killed(tmp_bad, &bad_list, err, sizeof(err)));
-    assert(bad_list.count == 0);
+    assert(bad_list.rows.count == 0);
   }
   /* Non-ASCII \u00e9 in verdict must decode to UTF-8 and NOT match "proof_killed" */
   const char *uni_payload = "{\"results\":[{\"id\":\"tmt-uni\",\"verdict\":\"proof_\\u00e9killed\",\"fileHash\":\"0123456789abcdef\"}]}\n";
   assert(tmt_write_file(tmp_bad, uni_payload, strlen(uni_payload)));
   assert(tmt_prior_report_load_killed(tmp_bad, &bad_list, err, sizeof(err)));
-  assert(bad_list.count == 0);
+  assert(bad_list.rows.count == 0);
   const char nul_payload[] = "{\"results\":[]}\0extra";
   assert(tmt_write_file(tmp_bad, nul_payload, sizeof(nul_payload) - 1));
   assert(!tmt_prior_report_load_killed(tmp_bad, &bad_list, err, sizeof(err)));
-  assert(bad_list.count == 0);
+  assert(bad_list.rows.count == 0);
   remove(tmp_bad);
-  free(bad_list.items);
+  free(bad_list.heads); free(bad_list.rows.items);
 
   /* 4. PICT v080-dogfood matrix */
   FILE *fp = fopen(pict_path, "r");
@@ -1454,9 +1523,9 @@ static void test_v080_dogfood_fixes(const char *pict_path) {
 
       /* Exercise InvalidFile factor */
       if (strcmp(pr, "InvalidFile") == 0) {
-        tmt_result_list inv = {0};
+        tmt_result_index inv = {0};
         assert(!tmt_prior_report_load_killed("build/nonexistent_pict_v080.json", &inv, err, sizeof(err)));
-        free(inv.items);
+        free(inv.heads); free(inv.rows.items);
         rows++;
         continue;
       }
@@ -1502,7 +1571,7 @@ static void test_v080_dogfood_fixes(const char *pict_path) {
       if (strcmp(cm, "PerTrialResume") == 0 && !item.unevaluated && !item.skipped_from_prior) {
         const char *cp_p = "build/test_v080_pict_cp.jsonl";
         remove(cp_p);
-        assert(tmt_checkpoint_append_ex(cp_p, "ctx080", "pctx080", &item));
+        assert(tmt_checkpoint_append_ex(cp_p, "ctx080", "pctx080", &item, NULL));
         tmt_result_list cp_ld = {0};
         size_t cp_mis = 0;
         assert(tmt_checkpoint_load_ex(cp_p, "ctx080", "pctx080", false, &cp_ld, &cp_mis, NULL, NULL));
@@ -2377,26 +2446,26 @@ static void test_v110_dogfood_fixes(const char *tsv_path) {
         : "{\"results\":[{\"id\":\"tmt-same1\",\"verdict\":\"proof_killed\",\"fileHash\":\"1111222233334444\"}]}";
       assert(tmt_write_file(r1, j1, strlen(j1)));
       assert(tmt_write_file(r2, j2, strlen(j2)));
-      tmt_result_list pk = {0};
+      tmt_result_index pk = {0};
       char perr[256] = "";
       assert(tmt_prior_report_load_killed(r1, &pk, perr, sizeof(perr)));
       assert(tmt_prior_report_load_killed(r2, &pk, perr, sizeof(perr)));
       if (strcmp(pc, "UnsafeOrStale") == 0) {
         /* Distinct (id, fileHash) entries are preserved so stale/missing hashes never shadow fresh ones */
-        assert(pk.count == 4);
+        assert(pk.rows.count == 4);
         bool found_fresh1 = false, found_fresh2 = false;
-        for (size_t k = 0; k < pk.count; k++) {
-          if (strcmp(pk.items[k].mutant.finding_id, "tmt-same1") == 0 &&
-              strcmp(pk.items[k].mutant.file_hash, "abcdef0123456789") == 0) found_fresh1 = true;
-          if (strcmp(pk.items[k].mutant.finding_id, "tmt-same2") == 0 &&
-              strcmp(pk.items[k].mutant.file_hash, "fedcba9876543210") == 0) found_fresh2 = true;
+        for (size_t k = 0; k < pk.rows.count; k++) {
+          if (strcmp(pk.rows.items[k].mutant.finding_id, "tmt-same1") == 0 &&
+              strcmp(pk.rows.items[k].mutant.file_hash, "abcdef0123456789") == 0) found_fresh1 = true;
+          if (strcmp(pk.rows.items[k].mutant.finding_id, "tmt-same2") == 0 &&
+              strcmp(pk.rows.items[k].mutant.file_hash, "fedcba9876543210") == 0) found_fresh2 = true;
         }
         assert(found_fresh1 && found_fresh2);
       } else {
         /* Same (id, fileHash) deduplicates and upgrades to proof_killed */
-        assert(pk.count == 1 && pk.items[0].verdict == 1);
+        assert(pk.rows.count == 1 && pk.rows.items[0].verdict == 1);
       }
-      free(pk.items);
+      free(pk.heads); free(pk.rows.items);
       remove(r1);
       remove(r2);
     } else if (strcmp(feat, "CheckpointSummary") == 0) {
@@ -2780,7 +2849,7 @@ static void test_v120_dogfood_fixes(const char *tsv_path) {
   cp_in.test_ran = true;
   cp_in.test_failed = true;
   cp_in.test_timed_out = true;
-  assert(tmt_checkpoint_append_ex(cp_p, "ctx120", "pctx120", &cp_in));
+  assert(tmt_checkpoint_append_ex(cp_p, "ctx120", "pctx120", &cp_in, NULL));
   tmt_result_list cp_loaded = {0};
   size_t mis = 0;
   assert(tmt_checkpoint_load_ex(cp_p, "ctx120", "pctx120", false, &cp_loaded, &mis, NULL, NULL));
@@ -3124,7 +3193,7 @@ static void test_v130_dogfood_fixes(const char *pict_tsv) {
   assert(strcmp(loaded_bl[0].source_line, "delay >= 30") == 0);
   assert(loaded_bl[0].reason && loaded_bl[0].reason[0] == '\0');
   tmt_baseline_free(loaded_bl, loaded_cnt);
-  remove(bl_path);
+  REMOVE_TEST_BASELINE(bl_path);
 
   /* 3. Long source line (>160 bytes) differing only after byte 160 MUST NOT match via sourceLineHash */
   const char *long_a = "module L\nlet f (x: int) : bool = x >= 18 && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && true && x < 100\n";
@@ -3196,7 +3265,7 @@ static void test_v130_dogfood_fixes(const char *pict_tsv) {
   assert(mal_cnt == 1 && !mal_entries[0].malformed);
   assert(tmt_baseline_match_mutant(mal_entries, mal_cnt, &m_mal, long_mis, sizeof(long_mis)) == TMT_BASELINE_MATCH);
   tmt_baseline_free(mal_entries, mal_cnt);
-  remove(mal_bl);
+  REMOVE_TEST_BASELINE(mal_bl);
 
   /* Multi-line string literal state is tracked across lines for sourceLineHash */
   const char *mls_a = "module M\nlet s = \"hello\n  a  b c\" in x >= 1\n";
@@ -3233,7 +3302,7 @@ static void test_v130_dogfood_fixes(const char *pict_tsv) {
   assert(mix_cnt == 1);
   assert(mix_loaded[0].reason && mix_loaded[0].reason[0] == '\0');
   tmt_baseline_free(mix_loaded, mix_cnt);
-  remove(mix_bl);
+  REMOVE_TEST_BASELINE(mix_bl);
 
   /* 6. Missing current enclosingFn fails closed when baseline specifies enclosingFn */
   tmt_baseline_entry bl_fn;
@@ -3399,7 +3468,7 @@ static void test_v140_dogfood_fixes(const char *pict_tsv) {
       bool merge_oos = (strcmp(bl_mode, "incomplete_run") == 0);
       bool pres_full = (strcmp(bl_mode, "full_to_targeted") == 0);
       remove(bl_path);
-      assert(tmt_baseline_save_scoped(bl_path, &empty_rl, prior, 2, merge_oos, pres_full, &preserved, &removed));
+      assert(tmt_baseline_save_scoped(bl_path, &empty_rl, prior, 2, merge_oos, pres_full, &preserved, &removed, NULL));
       if (strcmp(bl_mode, "full_to_targeted") == 0) {
         assert(preserved == 1 && removed == 1);
       } else if (strcmp(bl_mode, "incomplete_run") == 0) {
@@ -3407,7 +3476,7 @@ static void test_v140_dogfood_fixes(const char *pict_tsv) {
       } else {
         assert(preserved == 0 && removed == 2);
       }
-      remove(bl_path);
+      REMOVE_TEST_BASELINE(bl_path);
     }
 
     /* 3. Report diagnostics (Markdown empty/incomplete, SARIF notifications, JSON gate) */
@@ -3528,12 +3597,12 @@ static void test_v140_dogfood_fixes(const char *pict_tsv) {
     const char *trunc_raw = "{\"schemaVersion\":1,\"findings\":[{\"id\":\"tmt-0000000000000001\"";
     assert(tmt_write_file(lim_bl, trunc_raw, strlen(trunc_raw)));
     tmt_result_list empty_rl2 = { NULL, 0, 0 };
-    assert(!tmt_baseline_save_scoped(lim_bl, &empty_rl2, NULL, 0, true, false, NULL, NULL));
+    assert(!tmt_baseline_save_scoped(lim_bl, &empty_rl2, NULL, 0, true, false, NULL, NULL, NULL));
     size_t tlen = 0;
     char *tback = tmt_read_file(lim_bl, &tlen);
     assert(tback != NULL && strcmp(tback, trunc_raw) == 0);
     free(tback);
-    remove(lim_bl);
+    REMOVE_TEST_BASELINE(lim_bl);
   }
 
   /* 8. SARIF incomplete fallback counts all unevaluated items (not capped at 1) */
@@ -4435,9 +4504,30 @@ static void test_undecodable_strings(void) {
 }
 
 static void test_exit_gate(void) {
+  /* Rows are checkpoint, baseline output, stdout, stderr, lock and baseline input.
+     Columns add ordinary inputs. Only pairs in encounter order are used. */
+  static const char *reject[] = {"0111111", "0011101", "0000111", "0000111", "0000011", "0000000"};
+  for (uint32_t i = 0; i < 6; i++) {
+    for (uint32_t j = i + 1; j < 7; j++) {
+      for (unsigned match = 0; match < 4; match++) {
+        assert(TmtPulseTypes_output_collision(i, j, match & 1, match & 2) ==
+               (match != 0 && reject[i][j] == '1'));
+      }
+    }
+  }
   /* All inputs against an independent statement of the contract. */
+  for (uint32_t code = 0; code < 32; code++) {
+    assert(TmtPulseTypes_missing_include(code, 2, 20) == (code == 2 || code == 20));
+  }
+  for (unsigned bits = 0; bits < 16; bits++) {
+    /* First ordinary line, or first error, never a startup message. */
+    assert(TmtPulseTypes_prefer_diagnostic(bits & 1, bits & 2, bits & 4, bits & 8) ==
+           (bits == 0 || bits == 8 || bits == 9));
+  }
   for (uint32_t bits = 0; bits < 8; bits++) {
     bool tool = bits & 1, incomplete = bits & 2, gap = bits & 4;
+    static const bool solver_failure[] = {false, true, false, true, false, true, true, true};
+    assert(TmtPulseTypes_solver_failure(bits & 1, bits & 2, bits & 4) == solver_failure[bits]);
     static const uint32_t want[8] = {0, 1, 3, 1, 2, 1, 3, 1};
     assert(TmtPulseTypes_exit_code(0, tool, incomplete, gap) == want[bits]);
     assert(TmtPulseTypes_exit_code(2, tool, incomplete, gap) == 130);
@@ -4455,6 +4545,22 @@ static void test_exit_gate(void) {
   tmt_config *cfg = (tmt_config *)calloc(1, sizeof(tmt_config));
   assert(cfg != NULL);
   char err[256] = "";
+#ifndef _WIN32
+  /* Replace the checkpoint path after open. The actual descriptor is still
+     attached to the protected input even though the new name is harmless. */
+  strcpy(cfg->checkpoint_path, "build/swapped-checkpoint");
+  strcpy(cfg->checkpoint_inputs[0], "build/protected-input");
+  cfg->checkpoint_input_count = 1;
+  FILE *opened = fopen(cfg->checkpoint_path, "w+");
+  assert(opened && rename(cfg->checkpoint_path, cfg->checkpoint_inputs[0]) == 0);
+  assert(tmt_write_file(cfg->checkpoint_path, "new", 3));
+  assert(tmt_validate_output_paths(cfg, NULL, err, sizeof(err)));
+  assert(!tmt_validate_output_paths(cfg, opened, err, sizeof(err)));
+  assert(strstr(err, "collision"));
+  fclose(opened);
+  remove(cfg->checkpoint_path);
+  remove(cfg->checkpoint_inputs[0]);
+#endif
   char *off[] = {"tmfstar", "--fail-on-gaps", "--no-fail-on-gaps", "a.fst"};
   tmt_config_init(cfg);
   assert(cfg->fail_on_gaps);
@@ -4602,7 +4708,7 @@ static void test_checkpoint_records(void) {
     }
     /* A reset keeps exactly the records that load. */
     done.count = 0;
-    assert(tmt_checkpoint_reset_stale(path, "c"));
+    assert(tmt_checkpoint_reset_stale(path, "c", NULL));
     assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
     assert(done.count == cases[i].loaded && damaged == 0 && mismatched == 0);
     free(done.items);
@@ -4655,7 +4761,7 @@ static void test_checkpoint_records(void) {
   next = item;
   snprintf(next.mutant.finding_id, sizeof(next.mutant.finding_id), "tmt-next");
   remove(path);
-  assert(tmt_checkpoint_append_ex(path, "c", "p", &item));
+  assert(tmt_checkpoint_append_ex(path, "c", "p", &item, NULL));
   size_t len = 0;
   char *record = tmt_read_file(path, &len);
   assert(record != NULL && len > 1500);
@@ -4663,7 +4769,7 @@ static void test_checkpoint_records(void) {
   while (body > 0 && (record[body - 1] == '\n' || record[body - 1] == '\r')) body--;
   for (size_t cut = 1; cut < len; cut += cut < len - 40 ? 13 : 1) {
     assert(tmt_write_file(path, record, cut));
-    assert(tmt_checkpoint_append_ex(path, "c", "p", &next));
+    assert(tmt_checkpoint_append_ex(path, "c", "p", &next, NULL));
     tmt_result_list done = {0};
     size_t mismatched = 0, damaged = 0;
     assert(tmt_checkpoint_load_ex(path, "c", "p", false, &done, &mismatched, &damaged, NULL));
@@ -4682,7 +4788,7 @@ static void test_checkpoint_records(void) {
     memset(next.detail, all ? 0xff : 'a', sizeof(next.detail) - 1);
     memcpy(next.detail + sizeof(next.detail) - 3, "\xe2\x88", 2);
     remove(path);
-    assert(tmt_checkpoint_append_ex(path, "c", "p", &next));
+    assert(tmt_checkpoint_append_ex(path, "c", "p", &next, NULL));
     tmt_result_list done = {0};
     size_t mismatched = 0, damaged = 0;
     assert(tmt_checkpoint_load_ex(path, "c", "p", false, &done, &mismatched, &damaged, NULL));
@@ -4738,7 +4844,7 @@ static void test_checkpoint_records(void) {
         done.count = 0;
         assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
         assert(done.count == 1 && damaged == (pass ? 0U : 1U) && mismatched == 0);
-        assert(tmt_checkpoint_reset_stale(path, "c"));
+        assert(tmt_checkpoint_reset_stale(path, "c", NULL));
       }
     }
   }
@@ -4778,7 +4884,7 @@ static void test_checkpoint_records(void) {
   /* Ctrl-Z does not end the file, which it would in a Windows text stream. */
   static const char ctrl_z[] = "{\"ctx\":\"c\",\"id\":\"a\x1a\",\"verdictCode\":1}\r\n\x1a\r\n";
   assert(tmt_write_file(path, ctrl_z, sizeof(ctrl_z) - 1));
-  assert(tmt_checkpoint_append_ex(path, "c", "", &item));
+  assert(tmt_checkpoint_append_ex(path, "c", "", &item, NULL));
   done.count = 0;
   assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
   assert(done.count == 1 && damaged == 2 && mismatched == 0);
@@ -4791,7 +4897,7 @@ static void test_checkpoint_records(void) {
     snprintf(taken, sizeof(taken), "%s.%zu.tmp", path, names);
     assert(tmt_write_file(taken, "keep", 4));
     if (names != 1 && names != 99) continue;
-    assert(tmt_checkpoint_reset_stale(path, "c") == (names == 1));
+    assert(tmt_checkpoint_reset_stale(path, "c", NULL) == (names == 1));
     done.count = 0;
     assert(tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
     assert(done.count == 1 && damaged == 0);
@@ -4809,7 +4915,7 @@ static void test_checkpoint_records(void) {
   const mode_t modes[] = { 0400, 0440, 0600 };
   for (size_t mi = 0; mi < sizeof(modes) / sizeof(modes[0]); mi++) {
     assert(chmod(path, modes[mi]) == 0);
-    assert(tmt_checkpoint_reset_stale(path, "c"));
+    assert(tmt_checkpoint_reset_stale(path, "c", NULL));
     struct stat st_after;
     assert(stat(path, &st_after) == 0);
     assert((st_after.st_mode & 0777) == modes[mi]);
@@ -4823,10 +4929,10 @@ static void test_checkpoint_records(void) {
   done = (tmt_result_list){0};
   remove(path);
   assert(!tmt_checkpoint_load_ex(path, "c", "", false, &done, &mismatched, &damaged, NULL));
-  assert(!tmt_checkpoint_reset_stale(path, "c"));
+  assert(!tmt_checkpoint_reset_stale(path, "c", NULL));
   assert(!tmt_checkpoint_load_ex("build", "c", "", false, &done, &mismatched, &damaged, NULL));
-  assert(!tmt_checkpoint_append_ex("build", "c", "", &item));
-  assert(!tmt_checkpoint_append_ex("build/no/such/dir/cp.jsonl", "c", "", &item));
+  assert(!tmt_checkpoint_append_ex("build", "c", "", &item, NULL));
+  assert(!tmt_checkpoint_append_ex("build/no/such/dir/cp.jsonl", "c", "", &item, NULL));
   puts("PASS: damaged checkpoint records");
 }
 

@@ -339,6 +339,28 @@ static inline bool tmt_probe_cmp_u64_loc(uint32_t site, const char *fst_file, ui
                                          uint8_t op, uint64_t lhs, uint64_t rhs) {
   if (lhs <= (uint64_t)INT64_MAX && rhs <= (uint64_t)INT64_MAX) {
     tmt_probe_record_loc(site, fst_file, fst_line, op, (int64_t)lhs, (int64_t)rhs);
+  } else if (site < TMT_MAX_SITES) {
+    /* Count the visit without fabricating signed operands or a threshold. */
+    tmt_probe_ensure_atexit();
+    tmt_probe_acquire();
+    tmt_site_obs *s = &tmt_probe_sites[site];
+    if (!s->registered) {
+      s->fst_file = fst_file;
+      s->fst_line = fst_line;
+    }
+    s->registered = true;
+    s->op = op;
+    s->count++;
+    if (rhs > (uint64_t)INT64_MAX) {
+      s->rhs_const = false;
+    } else if (!s->rhs_init) {
+      s->last_rhs = (int64_t)rhs;
+      s->rhs_const = true;
+    } else if (s->last_rhs != (int64_t)rhs) {
+      s->rhs_const = false;
+    }
+    s->rhs_init = true;
+    tmt_probe_release();
   }
   switch (op) {
     case 1: return lhs < rhs;

@@ -9,9 +9,11 @@ EXTENDS Naturals, FiniteSets
  *      arriving interrupt immediately clamps the remaining grace window to <= ShortGrace.
  *)
 
-CONSTANTS Workers, LongGrace, ShortGrace
+CONSTANTS Workers, LongGrace, ShortGrace, SuppressHook, CollectGroup
 
 VARIABLES
+  groups,
+  trial,
   slotState,      \* [w \in Workers -> {"running", "reaped_pending", "retired"}]
   pidReused,      \* [w \in Workers -> BOOLEAN]
   interrupted,    \* BOOLEAN
@@ -20,9 +22,12 @@ VARIABLES
   graceRemaining, \* 0..LongGrace (for L)
   graceMode       \* "idle" | "timeout_wait" | "clamped" | "killed"
 
-vars == <<slotState, pidReused, interrupted, cleanupDone, signaledReused, graceRemaining, graceMode>>
+workerVars == <<slotState, pidReused, interrupted, cleanupDone, signaledReused, graceRemaining, graceMode>>
+
+vars == <<workerVars, trial, groups>>
 
 TypeOK ==
+  /\ trial \in {"running", "pending", "hook", "skipped", "lateHook"}
   /\ slotState \in [Workers -> {"running", "reaped_pending", "retired"}]
   /\ pidReused \in [Workers -> BOOLEAN]
   /\ interrupted \in BOOLEAN
@@ -32,6 +37,8 @@ TypeOK ==
   /\ graceMode \in {"idle", "timeout_wait", "clamped", "killed"}
 
 Init ==
+  /\ groups = Workers
+  /\ trial = "running"
   /\ slotState = [w \in Workers |-> "running"]
   /\ pidReused = [w \in Workers |-> FALSE]
   /\ interrupted = FALSE
@@ -109,7 +116,7 @@ Terminated ==
   /\ graceMode \in {"idle", "killed"}
   /\ UNCHANGED vars
 
-Next ==
+WorkerNext ==
   \/ \E w \in Workers : ReapWorker(w) \/ ReuseReapedPid(w) \/ RetireReapedWorker(w)
   \/ InterruptArrives
   \/ RunInterruptCleanup
@@ -117,6 +124,26 @@ Next ==
   \/ ClampGraceOnInterrupt
   \/ TickGrace
   \/ Terminated
+
+FailTrial ==
+  /\ trial = "running"
+  /\ trial' = IF interrupted /\ SuppressHook THEN "skipped" ELSE "pending"
+  /\ UNCHANGED workerVars
+
+\* The child inherits the flag at fork. A later signal can still race exec.
+ForkHook ==
+  /\ trial = "pending"
+  /\ trial' = IF interrupted THEN (IF SuppressHook THEN "skipped" ELSE "lateHook") ELSE "hook"
+  /\ UNCHANGED workerVars
+
+\* The worker may die with a live command group. Slot retirement includes
+\* a group shutdown barrier, also on the interrupt path.
+GroupStep ==
+  IF CollectGroup THEN groups' = {w \in groups : slotState'[w] # "retired"}
+  ELSE UNCHANGED groups
+Next == ((WorkerNext /\ UNCHANGED trial) \/ FailTrial \/ ForkHook) /\ GroupStep
+NoOrphans == \A w \in Workers : slotState[w] = "retired" => w \notin groups
+NoHookAfterInterrupt == trial # "lateHook"
 
 Spec == Init /\ [][Next]_vars
 

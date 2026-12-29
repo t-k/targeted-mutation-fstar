@@ -615,6 +615,26 @@ TmtPulseInterval_synthesize_thresholds(
   TmtPulseInterval_observation obs
 );
 
+bool
+TmtPulseTypes_output_collision(
+  uint32_t earlier,
+  uint32_t later,
+  bool same_name,
+  bool same_file
+);
+
+bool
+TmtPulseTypes_prefer_diagnostic(
+  bool have_excerpt,
+  bool have_error,
+  bool startup,
+  bool is_error
+);
+
+bool TmtPulseTypes_missing_include(uint32_t code, uint32_t enoent, uint32_t enotdir);
+
+bool TmtPulseTypes_solver_failure(bool query_killed, bool solver_named, bool fatal_status);
+
 uint32_t
 TmtPulseTypes_exit_code(uint32_t signal, bool tool_error, bool incomplete, bool gap_found);
 

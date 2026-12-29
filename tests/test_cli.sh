@@ -10,6 +10,9 @@ echo "=== CLI Test 1: --version / --help / --list ==="
 "$BIN" list --format json fixtures/ThresholdDemo.fst | grep -q '"schemaVersion":1'
 "$BIN" list --format text fixtures/ThresholdDemo.fst | grep -q '\[ignored\]'
 
+echo "=== CLI Test 1b: missing include directories and F* diagnostics ==="
+python3 tests/test_fstar_diagnostics.py "$BIN"
+
 echo "=== CLI Test 2: Full F* proof oracle on fixtures/ThresholdDemo.fst ==="
 SCRATCH=$(mktemp -d /tmp/tmt-pulse-cli-test-XXXXXX)
 trap 'rm -rf "$SCRATCH"' EXIT
@@ -317,15 +320,35 @@ assert d_dep["summary"]["proofKilled"] == 1, d_dep
 assert "Caller.fst" in d_dep["results"][0].get("detail", ""), d_dep["results"][0]
 
 # Also verify single-file target discovers sibling Caller.fst under --check-dependents
+fstar = os.environ.get("FSTAR_EXE") or "docs.local/toolchains/fstar/bin/fstar.exe"
+if os.path.isfile(fstar):
+    fstar = os.path.abspath(fstar)
 res_single = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--z3rlimit", "20", "-j", "1",
     "--check-dependents", "--only-rule", "mach-cmp-boundary/v1",
-    os.path.join(dep_dir, "Policy.fst")
-], capture_output=True, text=True)
+    "--fstar", fstar, "Policy.fst"
+], cwd=dep_dir, capture_output=True, text=True)
 assert res_single.returncode == 0, res_single.stderr
 d_single = json.loads(res_single.stdout)
 assert d_single["summary"]["proofKilled"] == 1, d_single
 assert "Caller.fst" in d_single["results"][0].get("detail", ""), d_single["results"][0]
+
+# A downstream interface that remains true for both mutants must not cause a rejection.
+lib = os.path.join(dep_dir, "lib")
+os.makedirs(lib)
+os.rename(os.path.join(dep_dir, "Caller.fst"), os.path.join(lib, "Caller.fst"))
+with open(os.path.join(lib, "Caller.fsti"), "w") as f:
+    f.write("module Caller\nval sanity : unit -> Lemma (Policy.free_ship 6000ul == true)\n")
+with open(os.path.join(lib, "Caller.fst"), "w") as f:
+    f.write("module Caller\nlet sanity () = ()\n")
+res_intf = subprocess.run([
+    bin_path, "analyze", "--quiet", "--format", "json", "--fstar", fstar, "--fstar-args", "--include lib",
+    "--check-dependents", "--only-rule", "mach-cmp-boundary/v1", "Policy.fst"
+], cwd=dep_dir, capture_output=True, text=True)
+assert res_intf.returncode == 2, res_intf.stderr
+d_intf = json.loads(res_intf.stdout)
+assert d_intf["summary"]["specGap"] == 1 and d_intf["summary"]["proofKilled"] == 0, d_intf
+assert "dependent" in d_intf["results"][0]["detail"], d_intf
 
 print("PASS: v0.4.0 dogfood CLI tests")
 ' "$BIN" "$SCRATCH"
@@ -390,7 +413,6 @@ with open(cp_partial, "w") as f:
 
 res_ro = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
-    "--fstar", "/nonexistent/fstar-must-not-run",
     "--checkpoint", cp_partial, "--report-only", "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
 assert res_ro.returncode == 3, res_ro.stderr
@@ -402,7 +424,6 @@ assert d_ro["summary"]["total"] == 1 and len(d_ro["results"]) == 1, d_ro
 # 3b. --report-only with --min-completion-rate 95 must fail (exit 3) when 2/3 are unevaluated
 res_ro_gate = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
-    "--fstar", "/nonexistent/fstar-must-not-run",
     "--checkpoint", cp_partial, "--report-only", "--min-completion-rate", "95",
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
@@ -415,7 +436,6 @@ with open(os.path.join(scratch, "base.json")) as src, open(ro_base, "w") as dst:
 before_cnt = len(json.load(open(ro_base))["findings"])
 res_ro_bl = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--fn", "is_adult_weak",
-    "--fstar", "/nonexistent/fstar-must-not-run",
     "--checkpoint", cp_partial, "--report-only",
     "--baseline", ro_base, "--write-baseline", ro_base,
     "fixtures/ThresholdDemo.fst"
@@ -649,6 +669,7 @@ res_sig_l2 = subprocess.run([
     "fixtures/ThresholdDemo.fst"
 ], capture_output=True, text=True)
 assert res_sig_l2.returncode == 2, res_sig_l2.stderr
+assert json.loads(res_sig_l2.stdout)["summary"]["specGapKilledByTest"] == 1, res_sig_l2.stdout
 sig_lines = open(sig_hook_log).read().strip().splitlines()
 assert len(sig_lines) == 1 and sig_lines[0].endswith(":signal"), sig_lines
 
@@ -808,7 +829,7 @@ assert "stage 1: --admit_except" in d_aud_to["results"][0].get("detail", ""), d_
 
 res_aud_ro = subprocess.run([
     bin_path, "analyze", "--quiet", "--format", "json", "--audit-ignores",
-    "--timeout", "1", "--checkpoint", cp_aud_to, "--report-only",
+    "--fstar", fake_slow_fstar, "--timeout", "1", "--checkpoint", cp_aud_to, "--report-only",
     "--only-rule", "infix-cmp-boundary/v1", ign_fst
 ], capture_output=True, text=True)
 assert res_aud_ro.returncode == 0, res_aud_ro.stderr
@@ -1642,7 +1663,15 @@ os.chmod(log_fstar, 0o755)
 if os.path.exists(fstar_log):
     os.remove(fstar_log)
 
-# First verify cp_v110 alone reuses all 2 mutants with 0 fstar invocations
+# A new verifier invalidates the old checkpoint. Its next run must make no calls.
+res_new = subprocess.run([
+    bin_path, "analyze", "--format", "json", "--fstar", log_fstar,
+    "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
+], cwd=ws_pk, capture_output=True, text=True)
+assert res_new.returncode == 2, res_new.stderr
+assert json.loads(res_new.stdout)["summary"]["reusedFromCheckpoint"] == 0
+os.remove(fstar_log)
+
 res_cp_check = subprocess.run([
     bin_path, "analyze", "--format", "json", "--fstar", log_fstar,
     "-j", "1", "--only-rule", "infix-cmp-boundary/v1", "--checkpoint", cp_v110, "Demo.fst"
@@ -2380,7 +2409,7 @@ assert res_cp2.returncode == 2, res_cp2.stderr
 assert "0 to run" in res_cp2.stderr and "est. ~" not in res_cp2.stderr, res_cp2.stderr
 
 res_retest = subprocess.run([
-    bin_path, "analyze", "--format", "json", "--fstar", "/nonexistent/fstar_must_not_run", "-j", "1",
+    bin_path, "analyze", "--format", "json", "--fstar", fast_fstar, "-j", "1",
     "--checkpoint", cp_path, "--retest", "--test-cmd", "sleep 0.1", "Demo.fst"
 ], cwd=ws, capture_output=True, text=True)
 assert res_retest.returncode == 2, res_retest.stderr

@@ -2,6 +2,7 @@
    memory. A real signal cannot be timed to hit that moment. */
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#include "tmt_internal.h"
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>

@@ -259,3 +259,32 @@ let boolean_edit_length (span_bytes rhs_bytes: U32.t) (single separated: bool)
   else if single && separated then 2ul
   else if U32.lt span_bytes 64ul && U32.lte rhs_bytes 54ul then span_bytes
   else 0ul
+
+// The host compares each new endpoint against earlier outputs in this order:
+// checkpoint, baseline output, stdout, stderr, baseline lock, baseline input, other inputs.
+// Sharing is permitted for combined streams and in-place baseline refresh.
+let output_collision (earlier later: U32.t) (same_name same_file: bool)
+  : Tot (reject:bool{reject <==>
+      ((same_name \/ same_file) /\ U32.v earlier < 5 /\
+       ~(U32.v earlier == 2 /\ U32.v later == 3) /\
+       ~(U32.v earlier == 1 /\ U32.v later == 5))}) =
+  (same_name || same_file) && U32.lt earlier 5ul &&
+  not (earlier = 2ul && later = 3ul) &&
+  not (earlier = 1ul && later = 5ul)
+
+// Query statistics identify the solver directly. In free-form diagnostics
+// require both the solver name and a fatal status on the same line.
+let solver_failure (query_killed solver_named fatal_status: bool)
+  : Tot (infra:bool{infra <==> (query_killed \/ (solver_named /\ fatal_status))}) =
+  query_killed || (solver_named && fatal_status)
+
+// The host supplies the platform's errno values.
+let missing_include (code enoent enotdir: U32.t)
+  : Tot (skip:bool{skip <==> (code == enoent \/ code == enotdir)}) =
+  code = enoent || code = enotdir
+
+// Keep the first error, falling back to the first non-startup diagnostic.
+let prefer_diagnostic (have_excerpt have_error startup is_error: bool)
+  : Tot (replace:bool{replace <==>
+      (~startup /\ ~have_error /\ (~have_excerpt \/ is_error))}) =
+  not startup && not have_error && (not have_excerpt || is_error)
