@@ -10,4 +10,4 @@ open TmtPulseText
 open TmtPulseRecord
 
 let version_major : FStar.UInt32.t = 0ul
-let version_minor : FStar.UInt32.t = 22ul
+let version_minor : FStar.UInt32.t = 23ul
