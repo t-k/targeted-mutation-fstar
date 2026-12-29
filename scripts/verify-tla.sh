@@ -11,8 +11,10 @@ scratch=$(mktemp -d "${TMPDIR:-/tmp}/tmt-tla-XXXXXX")
 # The models are small and independent, so they run at the same time.
 jobs=
 for cfg in *.cfg; do
+  mkdir -p "$scratch/$cfg.tmp"
   # shellcheck disable=SC2086 # the command may contain arguments
-  $tlc -workers 1 -metadir "$scratch/$cfg.states" -config "$cfg" "${cfg%%.*}.tla" > "$scratch/$cfg.log" 2>&1 &
+  JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:-} -Djava.io.tmpdir=$scratch/$cfg.tmp" \
+    $tlc -workers 1 -metadir "$scratch/$cfg.states" -config "$cfg" "${cfg%%.*}.tla" > "$scratch/$cfg.log" 2>&1 &
   jobs="$jobs $cfg:$!"
 done
 

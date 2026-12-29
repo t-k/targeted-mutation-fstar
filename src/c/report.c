@@ -958,21 +958,21 @@ bool tmt_checkpoint_load_ex(const char *path, const char *expected_ctx,
                             const char *expected_proof_ctx, bool reuse_proof_only,
                             tmt_result_list *done, size_t *mismatched_out, size_t *damaged_out,
                             FILE *matching_out) {
-#define TEXT(k, f) { k, &TmtPulseConfig_ty_string, offsetof(tmt_trial_result, f), sizeof(done->items->f) }
-#define BOOL(k, f) { k, &TmtPulseConfig_ty_bool, offsetof(tmt_trial_result, f), 0 }
+#define TMT_CK_TEXT(k, f) { k, &TmtPulseConfig_ty_string, offsetof(tmt_trial_result, f), sizeof(done->items->f) }
+#define TMT_CK_BOOL(k, f) { k, &TmtPulseConfig_ty_bool, offsetof(tmt_trial_result, f), 0 }
   static const struct {
     const char *key;
     const uint8_t *type;
     size_t offset, cap;
   } fields[] = {
-    TEXT("id", mutant.finding_id), TEXT("detail", detail),
-    BOOL("proofPassed", proof_passed), BOOL("testRan", test_ran), BOOL("testFailed", test_failed),
-    BOOL("testTimedOut", test_timed_out), BOOL("hasTrace", has_trace), BOOL("reached", reached),
-    BOOL("diverged", diverged), BOOL("hasWitness", has_witness), BOOL("graceExited", grace_exited),
-    BOOL("graceEscalated", grace_escalated), BOOL("ignoredKillable", ignored_killable)
+    TMT_CK_TEXT("id", mutant.finding_id), TMT_CK_TEXT("detail", detail),
+    TMT_CK_BOOL("proofPassed", proof_passed), TMT_CK_BOOL("testRan", test_ran), TMT_CK_BOOL("testFailed", test_failed),
+    TMT_CK_BOOL("testTimedOut", test_timed_out), TMT_CK_BOOL("hasTrace", has_trace), TMT_CK_BOOL("reached", reached),
+    TMT_CK_BOOL("diverged", diverged), TMT_CK_BOOL("hasWitness", has_witness), TMT_CK_BOOL("graceExited", grace_exited),
+    TMT_CK_BOOL("graceEscalated", grace_escalated), TMT_CK_BOOL("ignoredKillable", ignored_killable)
   };
-#undef TEXT
-#undef BOOL
+#undef TMT_CK_TEXT
+#undef TMT_CK_BOOL
   if (mismatched_out) *mismatched_out = 0;
   if (damaged_out) *damaged_out = 0;
   struct stat st;

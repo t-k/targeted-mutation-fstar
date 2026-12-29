@@ -1966,7 +1966,8 @@ static void scan_solver_diagnostics(solver_diagnostics *d, const char *bytes, si
     if (end && d->length) {
       d->current[d->length] = 0;
       bool startup = strstr(d->current, "Creating new z3proc") != NULL;
-      bool is_error = !strncmp(d->current, "* Error", 7);
+      bool is_error = !strncmp(d->current, "* Error", 7) ||
+                      (!strncmp(d->current, "::error ", 8) && strstr(d->current, "* Error") != NULL);
       if (TmtPulseTypes_prefer_diagnostic(d->excerpt[0] != 0, d->have_error, startup, is_error)) {
         memcpy(d->excerpt, d->current, d->length + 1);
         d->have_error = is_error;
